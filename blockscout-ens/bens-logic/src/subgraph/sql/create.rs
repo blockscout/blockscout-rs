@@ -30,13 +30,16 @@ pub async fn upsert_offchain_domain(
     Ok(())
 }
 
-/// Drops what offchain resolution saved for `domain_id`, once the name no
-/// longer resolves: rows BENS inserted are deleted, and rows indexed by
-/// graph-node get back the address of their own resolver.
+/// Drops what offchain resolution saved for `domain_id`, once the name is
+/// confirmed not to resolve: rows BENS inserted are deleted whatever their
+/// flags, and rows indexed by graph-node get back the address of their own
+/// resolver.
 ///
-/// Rows untouched by offchain resolution are left as they are, since
-/// graph-node always indexes `stored_offchain` and `resolved_with_wildcard`
-/// as false. Returns the number of rows changed.
+/// Indexed rows are restored only when a resolution flag shows BENS changed
+/// them, since graph-node always indexes both flags as false. The restore
+/// relies on ENS-like subgraphs keeping the domain address in `resolver.addr`;
+/// D3 indexes it straight into `domain`, so it must not be used for D3.
+/// Returns the number of rows changed.
 pub async fn forget_offchain_domain(
     pool: &PgPool,
     domain_id: &str,
@@ -51,7 +54,6 @@ pub async fn forget_offchain_domain(
         WHERE
             id = $1
             AND block_range = {OFFCHAIN_ROW_BLOCK_RANGE}
-            AND (stored_offchain OR resolved_with_wildcard)
         "#
     ))
     .bind(domain_id)
@@ -82,6 +84,31 @@ pub async fn forget_offchain_domain(
     .rows_affected();
     tx.commit().await?;
     Ok(deleted + restored)
+}
+
+/// Resolvers graph-node indexed for `domain_ids`, as `(id, resolver)` pairs.
+/// Rows BENS inserted are skipped.
+pub async fn find_indexed_resolvers(
+    pool: &PgPool,
+    protocol: &Protocol,
+    domain_ids: &[String],
+) -> Result<Vec<(String, String)>, DbErr> {
+    let schema = &protocol.subgraph_schema;
+    let resolvers = sqlx::query_as(&format!(
+        r#"
+        SELECT id, resolver
+        FROM {schema}.domain
+        WHERE
+            id = ANY($1)
+            AND {DOMAIN_BLOCK_RANGE_WHERE_CLAUSE}
+            AND block_range <> {OFFCHAIN_ROW_BLOCK_RANGE}
+            AND resolver IS NOT NULL
+        "#
+    ))
+    .bind(domain_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(resolvers)
 }
 
 pub async fn create_or_update_reverse_record_in_addr2name(
@@ -152,6 +179,10 @@ async fn create_domain(
 }
 
 /// Updates the current row of the domain, returns the number of rows updated.
+///
+/// The resolver of an indexed row is left as graph-node indexed it: the
+/// resolver that answered may be a parent's, and writing it onto the row
+/// would pin the name to it.
 async fn update_domain(
     tx: &mut Transaction<'_, Postgres>,
     schema: &str,
@@ -165,7 +196,10 @@ async fn update_domain(
             stored_offchain = $3,
             resolved_with_wildcard = $4,
             expiry_date = COALESCE($5, expiry_date),
-            resolver = COALESCE($6, resolver)
+            resolver = CASE
+                WHEN block_range = {OFFCHAIN_ROW_BLOCK_RANGE} THEN COALESCE($6, resolver)
+                ELSE resolver
+            END
         WHERE id = $1 AND {DOMAIN_BLOCK_RANGE_WHERE_CLAUSE}
         "#
     ))
@@ -187,14 +221,18 @@ mod tests {
 
     const VITALIK_ID: &str = "0xee6c4522aab0003e8d14cd40a6af439055fd2577951148c14b6cea9a53475835";
     const VITALIK_ADDR: &str = "0xd8da6bf26964af9d7eed9e03e53415d37aa96045";
+    const VITALIK_RESOLVER: &str = "0x4976fb03c32e5b8cfe2b6ccb31c09ba78ebaba41-0xee6c4522aab0003e8d14cd40a6af439055fd2577951148c14b6cea9a53475835";
     const NEW_ID: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
     const ADDR_A: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const ADDR_B: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const RESOLVER_A: &str = "0x2222222222222222222222222222222222222222-0x11";
+    const RESOLVER_B: &str = "0x3333333333333333333333333333333333333333-0x11";
 
     #[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
     struct Row {
         block_range: String,
         resolved_address: Option<String>,
+        resolver: Option<String>,
         stored_offchain: bool,
         resolved_with_wildcard: bool,
     }
@@ -215,11 +253,13 @@ mod tests {
             .unwrap();
     }
 
-    fn offchain_domain(id: &str, addr: &str) -> CreationDomain {
+    /// A wildcard answer served by a parent's resolver.
+    fn offchain_domain(id: &str, addr: &str, resolver: &str) -> CreationDomain {
         CreationDomain {
             id: id.to_string(),
             name: Some("sub.offchain.eth".to_string()),
             resolved_address: Some(addr.to_string()),
+            resolver: Some(resolver.to_string()),
             owner: "0x0000000000000000000000000000000000000000".to_string(),
             stored_offchain: true,
             resolved_with_wildcard: true,
@@ -229,7 +269,8 @@ mod tests {
 
     async fn rows(pool: &PgPool, id: &str) -> Vec<Row> {
         sqlx::query_as(
-            "SELECT block_range::text, resolved_address, stored_offchain, resolved_with_wildcard \
+            "SELECT block_range::text, resolved_address, resolver, stored_offchain, \
+             resolved_with_wildcard \
              FROM sgd1.domain WHERE id = $1 AND block_range @> 2147483647 ORDER BY vid",
         )
         .bind(id)
@@ -238,10 +279,11 @@ mod tests {
         .unwrap()
     }
 
-    fn offchain_row(block_range: &str, addr: &str) -> Row {
+    fn saved_row(block_range: &str, addr: &str, resolver: &str) -> Row {
         Row {
             block_range: block_range.to_string(),
             resolved_address: Some(addr.to_string()),
+            resolver: Some(resolver.to_string()),
             stored_offchain: true,
             resolved_with_wildcard: true,
         }
@@ -251,28 +293,31 @@ mod tests {
         Row {
             block_range: "[13695732,)".to_string(),
             resolved_address: Some(VITALIK_ADDR.to_string()),
+            resolver: Some(VITALIK_RESOLVER.to_string()),
             stored_offchain: false,
             resolved_with_wildcard: false,
         }
     }
 
+    async fn upsert(pool: &PgPool, domain: CreationDomain) {
+        upsert_offchain_domain(pool, domain, &protocol())
+            .await
+            .unwrap();
+    }
+
     #[sqlx::test(migrations = "tests/migrations")]
     async fn upsert_inserts_once_then_updates(pool: PgPool) {
         sync_vid_sequence(&pool).await;
-        upsert_offchain_domain(&pool, offchain_domain(NEW_ID, ADDR_A), &protocol())
-            .await
-            .unwrap();
+        upsert(&pool, offchain_domain(NEW_ID, ADDR_A, RESOLVER_A)).await;
         assert_eq!(
             rows(&pool, NEW_ID).await,
-            vec![offchain_row("[0,)", ADDR_A)]
+            vec![saved_row("[0,)", ADDR_A, RESOLVER_A)]
         );
 
-        upsert_offchain_domain(&pool, offchain_domain(NEW_ID, ADDR_B), &protocol())
-            .await
-            .unwrap();
+        upsert(&pool, offchain_domain(NEW_ID, ADDR_B, RESOLVER_B)).await;
         assert_eq!(
             rows(&pool, NEW_ID).await,
-            vec![offchain_row("[0,)", ADDR_B)]
+            vec![saved_row("[0,)", ADDR_B, RESOLVER_B)]
         );
     }
 
@@ -282,14 +327,23 @@ mod tests {
         // another replica is between its UPDATE and INSERT of the same id
         let mut other = pool.begin().await.unwrap();
         lock_domain(&mut other, "sgd1", NEW_ID).await.unwrap();
-        create_domain(&mut other, "sgd1", &offchain_domain(NEW_ID, ADDR_A))
-            .await
-            .unwrap();
+        create_domain(
+            &mut other,
+            "sgd1",
+            &offchain_domain(NEW_ID, ADDR_A, RESOLVER_A),
+        )
+        .await
+        .unwrap();
 
         let upsert = {
             let pool = pool.clone();
             tokio::spawn(async move {
-                upsert_offchain_domain(&pool, offchain_domain(NEW_ID, ADDR_B), &protocol()).await
+                upsert_offchain_domain(
+                    &pool,
+                    offchain_domain(NEW_ID, ADDR_B, RESOLVER_A),
+                    &protocol(),
+                )
+                .await
             })
         };
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -300,27 +354,29 @@ mod tests {
         // it saw the committed row and updated it instead of inserting another
         assert_eq!(
             rows(&pool, NEW_ID).await,
-            vec![offchain_row("[0,)", ADDR_B)]
+            vec![saved_row("[0,)", ADDR_B, RESOLVER_A)]
         );
     }
 
     #[sqlx::test(migrations = "tests/migrations")]
-    async fn upsert_updates_indexed_row_in_place(pool: PgPool) {
-        upsert_offchain_domain(&pool, offchain_domain(VITALIK_ID, ADDR_A), &protocol())
-            .await
-            .unwrap();
+    async fn upsert_keeps_resolver_of_indexed_row(pool: PgPool) {
+        upsert(&pool, offchain_domain(VITALIK_ID, ADDR_A, RESOLVER_A)).await;
         assert_eq!(
             rows(&pool, VITALIK_ID).await,
-            vec![offchain_row("[13695732,)", ADDR_A)]
+            vec![saved_row("[13695732,)", ADDR_A, VITALIK_RESOLVER)]
         );
     }
 
     #[sqlx::test(migrations = "tests/migrations")]
-    async fn forget_deletes_inserted_row(pool: PgPool) {
+    async fn forget_deletes_inserted_rows_whatever_their_flags(pool: PgPool) {
         sync_vid_sequence(&pool).await;
-        upsert_offchain_domain(&pool, offchain_domain(NEW_ID, ADDR_A), &protocol())
-            .await
-            .unwrap();
+        // a direct lookup ahead of the subgraph uses neither CCIP Read nor a wildcard
+        let direct = CreationDomain {
+            stored_offchain: false,
+            resolved_with_wildcard: false,
+            ..offchain_domain(NEW_ID, ADDR_A, RESOLVER_A)
+        };
+        upsert(&pool, direct).await;
         let changed = forget_offchain_domain(&pool, NEW_ID, &protocol())
             .await
             .unwrap();
@@ -330,9 +386,7 @@ mod tests {
 
     #[sqlx::test(migrations = "tests/migrations")]
     async fn forget_restores_address_of_indexed_row(pool: PgPool) {
-        upsert_offchain_domain(&pool, offchain_domain(VITALIK_ID, ADDR_A), &protocol())
-            .await
-            .unwrap();
+        upsert(&pool, offchain_domain(VITALIK_ID, ADDR_A, RESOLVER_A)).await;
         let changed = forget_offchain_domain(&pool, VITALIK_ID, &protocol())
             .await
             .unwrap();
@@ -347,5 +401,19 @@ mod tests {
             .unwrap();
         assert_eq!(changed, 0);
         assert_eq!(rows(&pool, VITALIK_ID).await, vec![indexed_vitalik()]);
+    }
+
+    #[sqlx::test(migrations = "tests/migrations")]
+    async fn indexed_resolvers_skip_rows_bens_inserted(pool: PgPool) {
+        sync_vid_sequence(&pool).await;
+        upsert(&pool, offchain_domain(NEW_ID, ADDR_A, RESOLVER_A)).await;
+        let ids = [VITALIK_ID.to_string(), NEW_ID.to_string()];
+        let resolvers = find_indexed_resolvers(&pool, &protocol(), &ids)
+            .await
+            .unwrap();
+        assert_eq!(
+            resolvers,
+            vec![(VITALIK_ID.to_string(), VITALIK_RESOLVER.to_string())]
+        );
     }
 }

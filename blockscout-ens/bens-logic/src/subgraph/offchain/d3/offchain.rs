@@ -9,7 +9,7 @@ use crate::{
         self,
         offchain::{
             offchain_resolution_to_resolve_result, reader_from_protocol,
-            DomainInfoFromOffchainResolution, Reader, ResolveResult,
+            DomainInfoFromOffchainResolution, OffchainResolution, Reader, ResolveResult,
         },
         ResolverInSubgraph,
     },
@@ -23,12 +23,16 @@ pub async fn maybe_offchain_resolution(
     name: &DomainNameOnProtocol<'_>,
     d3: &D3ConnectProtocol,
     address_resolve_technique: &AddressResolveTechnique,
-) -> Option<ResolveResult> {
+) -> OffchainResolution {
     metrics::D3_OFFCHAIN_RESOLVE_ATTEMPTS.inc();
+    // D3 has no confirmed negative: a zero address is saved as the answer.
+    // Its saved rows are never dropped, because graph-node indexes D3
+    // addresses straight into `domain`, so they cannot be restored from
+    // the resolver.
     match resolve_d3_name(db, name, d3, address_resolve_technique).await {
         Ok(result) => {
             metrics::D3_OFFCHAIN_RESOLVE_SUCCESS.inc();
-            Some(result)
+            OffchainResolution::Resolved(Box::new(result))
         }
         Err(err) => {
             tracing::error!(
@@ -36,7 +40,7 @@ pub async fn maybe_offchain_resolution(
                 error = err.to_string(),
                 "failed to resolve d3 name"
             );
-            None
+            OffchainResolution::Unknown
         }
     }
 }

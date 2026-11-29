@@ -20,6 +20,19 @@ pub struct DomainInfoFromOffchainResolution {
     pub addr_to_name: Option<String>,
 }
 
+/// Outcome of one offchain resolution of a name.
+#[derive(Debug, Clone)]
+pub enum OffchainResolution {
+    /// The name resolves: save the answer.
+    Resolved(Box<ResolveResult>),
+    /// Confirmed negative: no resolver serves the name, or its resolver
+    /// returns no address. An answer saved earlier is dropped.
+    NotFound,
+    /// Nothing is confirmed: the resolution failed (RPC, gateway or database
+    /// error) or the protocol has none. An answer saved earlier stays.
+    Unknown,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ResolveResult {
     pub domain: CreationDomain,

@@ -6,7 +6,7 @@ use crate::{
     protocols::{DomainNameOnProtocol, EnsLikeProtocol},
     subgraph::{
         self,
-        offchain::{offchain_resolution_to_resolve_result, ResolveResult},
+        offchain::{offchain_resolution_to_resolve_result, OffchainResolution, ResolveResult},
         ResolverInSubgraph,
     },
 };
@@ -23,22 +23,21 @@ pub async fn maybe_wildcard_resolution(
     db: &PgPool,
     from_user: &DomainNameOnProtocol<'_>,
     ens: &EnsLikeProtocol,
-) -> Option<ResolveResult> {
+) -> OffchainResolution {
     metrics::WILDCARD_RESOLVE_ATTEMPTS.inc();
     match try_wildcard_resolution(db, from_user, ens).await {
-        Ok(result) => {
-            if result.is_some() {
-                metrics::WILDCARD_RESOLVE_SUCCESS.inc();
-            }
-            result
+        Ok(Some(result)) => {
+            metrics::WILDCARD_RESOLVE_SUCCESS.inc();
+            OffchainResolution::Resolved(Box::new(result))
         }
+        Ok(None) => OffchainResolution::NotFound,
         Err(err) => {
             tracing::error!(
                 name = from_user.inner.name(),
                 error = ?err,
                 "error while trying wildcard resolution"
             );
-            None
+            OffchainResolution::Unknown
         }
     }
 }
@@ -76,13 +75,13 @@ async fn any_resolver(
         .map(|name| DomainNameOnProtocol::new(name, from_user.deployed_protocol))
         .collect::<Vec<_>>();
     // try to find resolver in db
-    let maybe_domain_with_resolver = any_resolver_in_db(db, name_options.clone()).await?;
+    let maybe_domain_with_resolver = any_resolver_in_db(db, &name_options).await?;
     if let Some(resolver) = maybe_domain_with_resolver {
         return Ok(Some(resolver.resolver_address));
     } else if ens.registry_contract.is_some() {
         // try to find resolver on chain.
         // if custom registry is set, we can try to find resolver in registry
-        if let Some(resolver_address) = any_resolver_rpc(name_options, ens).await {
+        if let Some(resolver_address) = any_resolver_rpc(name_options, ens).await? {
             return Ok(Some(resolver_address));
         }
     };
@@ -90,44 +89,46 @@ async fn any_resolver(
     Ok(None)
 }
 
+/// An RPC error is returned as an error, not as "no resolver": only a
+/// confirmed negative may drop an answer saved earlier.
 async fn any_resolver_rpc(
     names: Vec<DomainNameOnProtocol<'_>>,
     ens: &EnsLikeProtocol,
-) -> Option<Address> {
+) -> Result<Option<Address>, anyhow::Error> {
     for name in names {
-        let resolver = ccip_read::get_resolver(&name, ens).await.ok()?;
+        let resolver = ccip_read::get_resolver(&name, ens).await?;
         if !resolver.is_zero() {
-            return Some(resolver);
+            return Ok(Some(resolver));
         }
     }
-    None
+    Ok(None)
 }
 
+/// Looks only at resolvers graph-node indexed. A row BENS saved carries the
+/// resolver that answered last time, possibly a parent's, and must not pin
+/// the name to it once the parent switches resolvers.
 async fn any_resolver_in_db(
     db: &PgPool,
-    names: Vec<DomainNameOnProtocol<'_>>,
+    names: &[DomainNameOnProtocol<'_>],
 ) -> Result<Option<ResolverInSubgraph>, anyhow::Error> {
-    let found_parent_domains = {
-        let input = subgraph::sql::FindDomainsInput::Names(names.clone());
-        let only_active = false;
-        let pagination = None;
-        subgraph::sql::find_domains(db, input, only_active, pagination)
-            .await
-            .context("searching parents in db")?
+    let Some(first) = names.first() else {
+        return Ok(None);
     };
+    let ids = names
+        .iter()
+        .map(|name| name.inner.id().to_string())
+        .collect::<Vec<_>>();
+    let indexed = subgraph::sql::find_indexed_resolvers(db, first.deployed_protocol.protocol, &ids)
+        .await
+        .context("searching parents in db")?;
 
     for name in names {
-        let maybe_domain = found_parent_domains
+        let maybe_resolver = indexed
             .iter()
-            .find(|d| d.name.as_deref() == Some(name.inner.name()));
-        if let Some(domain) = maybe_domain {
-            let maybe_resolver = domain
-                .resolver
-                .as_ref()
-                .and_then(|r| ResolverInSubgraph::from_str(r).ok());
-            if let Some(resolver) = maybe_resolver {
-                return Ok(Some(resolver));
-            }
+            .filter(|(id, _)| id == name.inner.id())
+            .find_map(|(_, resolver)| ResolverInSubgraph::from_str(resolver).ok());
+        if let Some(resolver) = maybe_resolver {
+            return Ok(Some(resolver));
         }
     }
     Ok(None)
