@@ -34,6 +34,8 @@ pub async fn offchain_resolve(
                 timeout =? OFFCHAIN_RESOLUTION_TIMEOUT,
                 "offchain resolution timed out"
             );
+            // not cached, so the next request tries again
+            forget_saved_resolution(db, from_user).await?;
             return Ok(());
         }
     };
@@ -46,10 +48,9 @@ pub async fn offchain_resolve(
             tracing::info!(
                 id = result.domain.id,
                 name = result.domain.name,
-                vid =? result.domain.vid,
                 "found domain with offchain resolution, save it"
             );
-            sql::create_or_update_domain(db, result.domain, protocol).await?;
+            sql::upsert_offchain_domain(db, result.domain, protocol).await?;
             if protocol.info.address_resolve_technique == AddressResolveTechnique::Addr2Name {
                 if let Some(reverse_record) = result.maybe_reverse_record {
                     sql::create_or_update_reverse_record_in_addr2name(db, reverse_record, protocol)
@@ -66,9 +67,29 @@ pub async fn offchain_resolve(
             );
         }
         cached::Return { value: None, .. } => {
-            tracing::debug!("domain not found with wildcard resolution");
+            // no resolver, a zero address or a failed resolution: nothing
+            // confirms an answer saved earlier any more
+            tracing::debug!("domain not found with offchain resolution");
+            forget_saved_resolution(db, from_user).await?;
         }
     };
+    Ok(())
+}
+
+async fn forget_saved_resolution(
+    db: &PgPool,
+    from_user: &DomainNameOnProtocol<'_>,
+) -> Result<(), anyhow::Error> {
+    let protocol = from_user.deployed_protocol.protocol;
+    let changed = sql::forget_offchain_domain(db, from_user.inner.id(), protocol).await?;
+    if changed > 0 {
+        tracing::info!(
+            id = from_user.inner.id(),
+            name = from_user.inner.name(),
+            rows = changed,
+            "domain no longer resolves offchain, dropped the saved resolution"
+        );
+    }
     Ok(())
 }
 

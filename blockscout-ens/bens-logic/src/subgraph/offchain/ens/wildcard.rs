@@ -7,7 +7,7 @@ use crate::{
     subgraph::{
         self,
         offchain::{offchain_resolution_to_resolve_result, ResolveResult},
-        sql, ResolverInSubgraph,
+        ResolverInSubgraph,
     },
 };
 use alloy::primitives::Address;
@@ -56,14 +56,8 @@ async fn try_wildcard_resolution(
         .await
         .context("resolve using ccip call")?;
     if !result.addr.is_zero() {
-        let only_active = false;
-        let maybe_existing_domain_vid = sql::get_domain(db, from_user, only_active)
-            .await?
-            .map(|d| d.vid);
         Ok(Some(offchain_resolution_to_resolve_result(
-            from_user,
-            result,
-            maybe_existing_domain_vid,
+            from_user, result,
         )))
     } else {
         Ok(None)
