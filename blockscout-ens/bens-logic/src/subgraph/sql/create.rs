@@ -10,6 +10,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 /// Block range of the rows BENS inserts itself. Rows written by graph-node
 /// start at the block of the event that created them, never at 0.
 const OFFCHAIN_ROW_BLOCK_RANGE: &str = "int4range(0, null)";
+const ZERO_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
 
 /// Saves an offchain resolution of `domain` into the subgraph table: the
 /// current row of the domain is updated if there is one, otherwise a row is
@@ -32,13 +33,16 @@ pub async fn upsert_offchain_domain(
 
 /// Drops what offchain resolution saved for `domain_id`, once the name is
 /// confirmed not to resolve: rows BENS inserted are deleted whatever their
-/// flags, and rows indexed by graph-node get back the address of their own
-/// resolver.
+/// flags, and rows indexed by graph-node get back their indexed resolver and
+/// its address.
 ///
 /// Indexed rows are restored only when a resolution flag shows BENS changed
-/// them, since graph-node always indexes both flags as false. The restore
-/// relies on ENS-like subgraphs keeping the domain address in `resolver.addr`;
-/// D3 indexes it straight into `domain`, so it must not be used for D3.
+/// them, since graph-node always indexes both flags as false. The resolver
+/// comes from the latest `NewResolver` event, because older BENS versions
+/// overwrote `domain.resolver`; an event that unset it, or no event at all,
+/// leaves the domain with no resolver and no address, as graph-node does. The
+/// address relies on ENS-like subgraphs keeping it in `resolver.addr`; D3
+/// indexes it straight into `domain`, so this must not be used for D3.
 /// Returns the number of rows changed.
 pub async fn forget_offchain_domain(
     pool: &PgPool,
@@ -64,14 +68,25 @@ pub async fn forget_offchain_domain(
         r#"
         UPDATE {schema}.domain d
         SET
+            resolver = indexed.resolver,
             resolved_address = (
                 SELECT r.addr
                 FROM {schema}.resolver r
-                WHERE r.id = d.resolver AND r.{DOMAIN_BLOCK_RANGE_WHERE_CLAUSE}
+                WHERE r.id = indexed.resolver AND r.{DOMAIN_BLOCK_RANGE_WHERE_CLAUSE}
                 LIMIT 1
             ),
             stored_offchain = false,
             resolved_with_wildcard = false
+        FROM (
+            SELECT (
+                -- the subgraph records an unset resolver as the zero address
+                SELECT NULLIF(e.resolver, '{ZERO_ADDRESS}')
+                FROM {schema}.new_resolver e
+                WHERE e.domain = $1
+                ORDER BY e.block_number DESC, e.vid DESC
+                LIMIT 1
+            ) AS resolver
+        ) indexed
         WHERE
             d.id = $1
             AND d.{DOMAIN_BLOCK_RANGE_WHERE_CLAUSE}
@@ -401,6 +416,57 @@ mod tests {
             .unwrap();
         assert_eq!(changed, 1);
         assert_eq!(rows(&pool, VITALIK_ID).await, vec![indexed_vitalik()]);
+    }
+
+    /// What older BENS versions left on an indexed row: a parent's resolver
+    /// and its answer.
+    async fn legacy_overwrite(pool: &PgPool) {
+        sqlx::query(
+            "UPDATE sgd1.domain SET resolver = $1, resolved_address = $2, \
+             resolved_with_wildcard = true WHERE id = $3",
+        )
+        .bind(RESOLVER_A)
+        .bind(ADDR_A)
+        .bind(VITALIK_ID)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[sqlx::test(migrations = "tests/migrations")]
+    async fn forget_restores_resolver_overwritten_by_older_versions(pool: PgPool) {
+        legacy_overwrite(&pool).await;
+        let changed = forget_offchain_domain(&pool, VITALIK_ID, &protocol())
+            .await
+            .unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(rows(&pool, VITALIK_ID).await, vec![indexed_vitalik()]);
+    }
+
+    #[sqlx::test(migrations = "tests/migrations")]
+    async fn forget_follows_event_that_unset_resolver(pool: PgPool) {
+        legacy_overwrite(&pool).await;
+        sqlx::query(
+            "INSERT INTO sgd1.new_resolver \
+             (vid, block_range, id, domain, block_number, transaction_id, resolver) \
+             VALUES (1000, '[20000000,)', '20000000-1', $1, 20000000, '\\x01', $2)",
+        )
+        .bind(VITALIK_ID)
+        .bind(ZERO_ADDRESS)
+        .execute(&pool)
+        .await
+        .unwrap();
+        forget_offchain_domain(&pool, VITALIK_ID, &protocol())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&pool, VITALIK_ID).await,
+            vec![Row {
+                resolved_address: None,
+                resolver: None,
+                ..indexed_vitalik()
+            }]
+        );
     }
 
     #[sqlx::test(migrations = "tests/migrations")]
