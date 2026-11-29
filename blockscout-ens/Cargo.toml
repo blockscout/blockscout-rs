@@ -12,7 +12,7 @@ actix-prost-build = { version = "0.3.1" }
 actix-prost-macros = { version = "0.3.1" }
 actix-web = { version = "4" }
 alloy = { version = "0.5.4", default-features = false }
-alloy-ccip-read = { version = "0.3.0" }
+alloy-ccip-read = { git = "https://github.com/blockscout/alloy-ccip-read", rev = "5c17f250debe45a162b9d067d167a99f614e0d1f" }
 anyhow = { version = "1" }
 async-trait = { version = "0.1" }
 bigdecimal = { version = "0.4" }

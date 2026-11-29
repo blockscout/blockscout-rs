@@ -386,8 +386,7 @@ dependencies = [
 [[package]]
 name = "alloy-ccip-read"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8a1538eca71a796e7e4c2a52cb7fd60287c8b99212de5eca89865f37a9b6761"
+source = "git+https://github.com/blockscout/alloy-ccip-read?rev=5c17f250debe45a162b9d067d167a99f614e0d1f#5c17f250debe45a162b9d067d167a99f614e0d1f"
 dependencies = [
  "alloy",
  "anyhow",
@@ -400,8 +399,10 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+ "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
