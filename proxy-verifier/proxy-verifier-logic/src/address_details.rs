@@ -182,6 +182,7 @@ mod tests {
 
     #[traced_test]
     #[tokio::test]
+    #[ignore = "hits live base.blockscout.com, which serves a Cloudflare challenge to CI runners"]
     async fn test_retrieve_address_details() {
         let client = blockscout::Client::new(
             Url::parse("https://base.blockscout.com").unwrap(),
