@@ -11,6 +11,14 @@ use sqlx::{PgPool, Postgres, Transaction};
 /// start at the block of the event that created them, never at 0.
 const OFFCHAIN_ROW_BLOCK_RANGE: &str = "int4range(0, null)";
 const ZERO_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
+/// Orders events of alias `e` latest first. graph-node writes the entities of
+/// a block in no particular order, so `vid` cannot break ties within a block;
+/// the log index can: it is the last part of every event id in these
+/// subgraphs (`block-logIndex` or `block-txIndex-logIndex`), and numbers the
+/// logs of the whole block.
+const LATEST_EVENT_FIRST: &str = "e.block_number DESC, \
+     substring(e.id from '-([0-9]+)$')::bigint DESC NULLS LAST, \
+     e.vid DESC";
 
 /// Saves an offchain resolution of `domain` into the subgraph table: the
 /// current row of the domain is updated if there is one, otherwise a row is
@@ -83,7 +91,7 @@ pub async fn forget_offchain_domain(
                 SELECT NULLIF(e.resolver, '{ZERO_ADDRESS}')
                 FROM {schema}.new_resolver e
                 WHERE e.domain = $1
-                ORDER BY e.block_number DESC, e.vid DESC
+                ORDER BY {LATEST_EVENT_FIRST}
                 LIMIT 1
             ) AS resolver
         ) indexed
@@ -124,7 +132,7 @@ pub async fn find_indexed_resolvers(
             SELECT e.resolver
             FROM {schema}.new_resolver e
             WHERE e.domain = ids.id
-            ORDER BY e.block_number DESC, e.vid DESC
+            ORDER BY {LATEST_EVENT_FIRST}
             LIMIT 1
         ) latest
         "#
@@ -456,6 +464,54 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        forget_offchain_domain(&pool, VITALIK_ID, &protocol())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&pool, VITALIK_ID).await,
+            vec![Row {
+                resolved_address: None,
+                resolver: None,
+                ..indexed_vitalik()
+            }]
+        );
+    }
+
+    /// In one later block the resolver is set (log 9) and then unset (log 10).
+    /// The unset event is written first, so it has the lower vid, and `10`
+    /// sorts before `9` as text.
+    async fn set_then_unset_in_one_block(pool: &PgPool) {
+        sqlx::query(
+            "INSERT INTO sgd1.new_resolver \
+             (vid, block_range, id, domain, block_number, transaction_id, resolver) VALUES \
+             (1000, '[20000000,)', '20000000-10', $1, 20000000, '\\x01', $2), \
+             (1001, '[20000000,)', '20000000-9', $1, 20000000, '\\x01', $3)",
+        )
+        .bind(VITALIK_ID)
+        .bind(ZERO_ADDRESS)
+        .bind(RESOLVER_A)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[sqlx::test(migrations = "tests/migrations")]
+    async fn indexed_resolvers_order_events_by_log_index(pool: PgPool) {
+        set_then_unset_in_one_block(&pool).await;
+        let ids = [VITALIK_ID.to_string()];
+        let resolvers = find_indexed_resolvers(&pool, &protocol(), &ids)
+            .await
+            .unwrap();
+        assert_eq!(
+            resolvers,
+            vec![(VITALIK_ID.to_string(), ZERO_ADDRESS.to_string())]
+        );
+    }
+
+    #[sqlx::test(migrations = "tests/migrations")]
+    async fn forget_orders_events_by_log_index(pool: PgPool) {
+        legacy_overwrite(&pool).await;
+        set_then_unset_in_one_block(&pool).await;
         forget_offchain_domain(&pool, VITALIK_ID, &protocol())
             .await
             .unwrap();
