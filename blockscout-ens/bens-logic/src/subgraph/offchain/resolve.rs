@@ -57,6 +57,12 @@ pub async fn offchain_resolve(
     Ok(())
 }
 
+/// Known limitation: replicas resolve before taking the per-domain lock, so
+/// the last writer wins even with an older outcome. A slow miss on one replica
+/// can drop an answer another replica has just saved, or a slow answer can
+/// overwrite a fresh miss. The other replica has its outcome cached and will
+/// not write again for up to the cache lifetime. The window is a single
+/// resolution of the same name on two replicas at once.
 async fn save_resolution(
     db: &PgPool,
     from_user: &DomainNameOnProtocol<'_>,
