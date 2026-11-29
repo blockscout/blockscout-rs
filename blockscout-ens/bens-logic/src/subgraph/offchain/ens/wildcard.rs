@@ -43,44 +43,44 @@ pub async fn maybe_wildcard_resolution(
     }
 }
 
-/// Resolves through the indexed resolver first. A miss is confirmed only by
-/// the registry, since the index may lag behind it: a resolver it no longer
-/// points to returning nothing proves nothing. Any error is returned as an
-/// error, never as a miss.
+/// With a custom registry, the registry alone picks the resolver: the index
+/// may lag behind it, and a resolver it no longer points to proves nothing,
+/// neither an answer nor a miss. Without one, the indexed resolver is used,
+/// and it cannot confirm a miss. Any error is returned as an error, never as
+/// a miss.
 #[instrument(level = "DEBUG", skip_all, fields(name = %from_user.inner.name()), ret)]
 async fn try_wildcard_resolution(
     db: &PgPool,
     from_user: &DomainNameOnProtocol<'_>,
     ens: &EnsLikeProtocol,
 ) -> Result<OffchainResolution, anyhow::Error> {
+    if ens.registry_contract.is_some() {
+        let resolver = ccip_read::get_resolver(from_user, ens)
+            .await
+            .context("get resolver from registry")?;
+        if resolver.is_zero() {
+            return Ok(OffchainResolution::NotFound);
+        }
+        return Ok(match resolve_with(from_user, resolver).await? {
+            Some(result) => OffchainResolution::Resolved(Box::new(result)),
+            None => OffchainResolution::NotFound,
+        });
+    }
+
     let name_options = from_user
         .inner
         .iter_parents_with_self()
         .map(|name| DomainNameOnProtocol::new(name, from_user.deployed_protocol))
         .collect::<Vec<_>>();
-    let indexed = any_resolver_in_db(db, &name_options)
-        .await?
-        .map(|resolver| resolver.resolver_address);
-    if let Some(resolver) = indexed {
-        if let Some(result) = resolve_with(from_user, resolver).await? {
-            return Ok(OffchainResolution::Resolved(Box::new(result)));
-        }
-    }
-
-    // without a custom registry there is nothing to confirm a miss against
-    if ens.registry_contract.is_none() {
+    let Some(indexed) = any_resolver_in_db(db, &name_options).await? else {
         return Ok(OffchainResolution::Unknown);
-    }
-    let current = ccip_read::get_resolver(from_user, ens)
-        .await
-        .context("get resolver from registry")?;
-    if current.is_zero() || indexed == Some(current) {
-        return Ok(OffchainResolution::NotFound);
-    }
-    Ok(match resolve_with(from_user, current).await? {
-        Some(result) => OffchainResolution::Resolved(Box::new(result)),
-        None => OffchainResolution::NotFound,
-    })
+    };
+    Ok(
+        match resolve_with(from_user, indexed.resolver_address).await? {
+            Some(result) => OffchainResolution::Resolved(Box::new(result)),
+            None => OffchainResolution::Unknown,
+        },
+    )
 }
 
 /// `None` when the resolver returns no address for the name.

@@ -210,24 +210,32 @@ async fn create_domain(
     Ok(())
 }
 
-/// Updates the current row of the domain, returns the number of rows updated.
+/// Updates the current row of the domain, returns the number of current rows,
+/// changed or not.
 ///
 /// The resolver of an indexed row is left as graph-node indexed it: the
 /// resolver that answered may be a parent's, and writing it onto the row
-/// would pin the name to it.
+/// would pin the name to it. A direct answer, with neither CCIP Read nor a
+/// wildcard, leaves an indexed row untouched altogether: graph-node indexes
+/// that address itself from the resolver's events, and nothing would mark
+/// the value as BENS's for cleanup to undo.
 async fn update_domain(
     tx: &mut Transaction<'_, Postgres>,
     schema: &str,
     domain: &CreationDomain,
 ) -> Result<u64, DbErr> {
+    // an indexed row receiving a direct answer
+    let keep = format!("(block_range <> {OFFCHAIN_ROW_BLOCK_RANGE} AND NOT ($3 OR $4))");
     let result = sqlx::query(&format!(
         r#"
         UPDATE {schema}.domain
         SET
-            resolved_address = $2,
-            stored_offchain = $3,
-            resolved_with_wildcard = $4,
-            expiry_date = COALESCE($5, expiry_date),
+            resolved_address = CASE WHEN {keep} THEN resolved_address ELSE $2 END,
+            stored_offchain = CASE WHEN {keep} THEN stored_offchain ELSE $3 END,
+            resolved_with_wildcard =
+                CASE WHEN {keep} THEN resolved_with_wildcard ELSE $4 END,
+            expiry_date = CASE WHEN {keep} THEN expiry_date
+                ELSE COALESCE($5, expiry_date) END,
             resolver = CASE
                 WHEN block_range = {OFFCHAIN_ROW_BLOCK_RANGE} THEN COALESCE($6, resolver)
                 ELSE resolver
@@ -397,6 +405,19 @@ mod tests {
             rows(&pool, VITALIK_ID).await,
             vec![saved_row("[13695732,)", ADDR_A, VITALIK_RESOLVER)]
         );
+    }
+
+    #[sqlx::test(migrations = "tests/migrations")]
+    async fn direct_answer_leaves_indexed_row_untouched(pool: PgPool) {
+        sync_vid_sequence(&pool).await;
+        let direct = CreationDomain {
+            stored_offchain: false,
+            resolved_with_wildcard: false,
+            ..offchain_domain(VITALIK_ID, ADDR_A, RESOLVER_A)
+        };
+        upsert(&pool, direct).await;
+        // neither changed nor duplicated by an insert
+        assert_eq!(rows(&pool, VITALIK_ID).await, vec![indexed_vitalik()]);
     }
 
     #[sqlx::test(migrations = "tests/migrations")]

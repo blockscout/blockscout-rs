@@ -156,6 +156,8 @@ mod tests {
     use wiremock::{matchers::method, Mock, MockServer, Request, Respond, ResponseTemplate};
 
     const REGISTRY: Address = address!("00000000000c2e074ec69a0dfb2997ba6c7d2e1e");
+    /// The resolver vitalik.eth has in the fixture.
+    const INDEXED_RESOLVER: Address = address!("4976fb03c32e5b8cfe2b6ccb31c09ba78ebaba41");
     const NEW_RESOLVER: Address = address!("2222222222222222222222222222222222222222");
     const SAVED_ADDR: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const NEW_ADDR: Address = address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
@@ -318,6 +320,19 @@ mod tests {
             saved_addresses(&pool, &name).await,
             vec![NEW_ADDR.to_string().to_lowercase()]
         );
+    }
+
+    #[sqlx::test(migrations = "tests/migrations")]
+    async fn stale_indexed_resolver_cannot_keep_an_answer(pool: PgPool) {
+        // the subgraph is behind: the registry already removed the resolver,
+        // which still answers for the name
+        let rpc = rpc_answering(&[((INDEXED_RESOLVER, ADDR), NEW_ADDR)]).await;
+        let (protocol, network) = setup("ens-stale-index", Some(REGISTRY), &rpc).await;
+        let name = subname(&protocol, &network);
+        save(&pool, &name).await;
+
+        offchain_resolve(&pool, &name).await.unwrap();
+        assert_eq!(saved_addresses(&pool, &name).await, Vec::<String>::new());
     }
 
     #[sqlx::test(migrations = "tests/migrations")]
