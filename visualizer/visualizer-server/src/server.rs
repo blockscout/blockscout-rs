@@ -39,7 +39,7 @@ impl launcher::HttpRouter for Router {
 pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
     tracing::init_logs(SERVICE_NAME, &settings.tracing, &settings.jaeger)?;
 
-    let visualizer = Arc::new(SolidityVisualizerService::default());
+    let visualizer = Arc::new(SolidityVisualizerService::new(&settings.sol2uml));
     let health = Arc::new(HealthService::default());
 
     let router = Router { visualizer, health };

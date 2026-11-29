@@ -434,3 +434,61 @@ mod failure_tests {
         )
     }
 }
+
+mod limits_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A long inheritance chain with extra diamond edges. sol2uml 2.5.26 needs
+    /// about a minute and several GiB of memory to lay out this graph.
+    fn slow_to_render_source() -> String {
+        let mut source = String::from("pragma solidity ^0.8.0;\n");
+        for i in 0..1000 {
+            let bases = match i {
+                0 => String::new(),
+                1 | 2 => format!(" is C{}", i - 1),
+                _ if i / 2 == i - 1 => format!(" is C{}", i - 1),
+                _ => format!(" is C{}, C{}", i - 1, i / 2),
+            };
+            let functions: String = (0..5)
+                .map(|j| {
+                    format!("function f{i}_{j}(uint a) public returns (uint) {{ return a; }} ")
+                })
+                .collect();
+            source.push_str(&format!(
+                "contract C{i}{bases} {{ uint public v{i}; {functions}}}\n"
+            ));
+        }
+        source
+    }
+
+    #[actix_web::test]
+    async fn uml_times_out() {
+        let mut url = crate::init_server_with(|settings| {
+            settings.sol2uml.timeout = Duration::from_secs(1);
+        })
+        .await;
+        url.set_path("/api/v1/solidity:visualize-contracts");
+        let request = json!({ "sources": { "main.sol": slow_to_render_source() } });
+
+        let started = Instant::now();
+        let response = reqwest::Client::new()
+            .post(url)
+            .json(&request)
+            .send()
+            .await
+            .expect("failed to send request");
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::GATEWAY_TIMEOUT,
+            "response: {:?}",
+            response.text().await
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the request was not cut at the timeout: {elapsed:?}"
+        );
+    }
+}

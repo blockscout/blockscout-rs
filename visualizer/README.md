@@ -15,10 +15,10 @@ Here, we describe variables specific to this service. Variables common to all se
 
 [anchor]: <> (anchors.envs.start)
 
-| Variable                                          | Required | Description                                                          | Default value                                      |
-|---------------------------------------------------|----------|----------------------------------------------------------------------|----------------------------------------------------|
-
-_* There are no service specific variables for the service_
+| Variable                                      | Required | Description                                                                                                     | Default value                 |
+|-----------------------------------------------|----------|-----------------------------------------------------------------------------------------------------------------|-------------------------------|
+| `VISUALIZER__SOL2UML__MAX_CONCURRENT_PROCESSES` |          | Maximum number of sol2uml processes running at the same time. Requests over the limit wait for a free slot.    | number of CPUs available      |
+| `VISUALIZER__SOL2UML__TIMEOUT`                  |          | Seconds a request may spend waiting for a slot and running sol2uml. On expiry the process is killed and the request fails with 504. | `30`                          |
 
 [anchor]: <> (anchors.envs.end)
 
