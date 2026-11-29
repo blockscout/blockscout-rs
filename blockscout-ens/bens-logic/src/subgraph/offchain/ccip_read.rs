@@ -21,6 +21,7 @@ fn gateway_policy() -> GatewayPolicy {
         max_redirects: 2,
         max_response_bytes: 256 * 1024,
         request_timeout: Duration::from_secs(5),
+        max_concurrent_dns_lookups: 8,
     }
 }
 

@@ -166,28 +166,38 @@ fn update_domain_name_in_background(pool: Arc<PgPool>, domain_name: DomainNameOn
 }
 
 /// One async lock per key, removed once nobody holds or waits for it.
+///
+/// Every holder or waiter is counted in `users`; the count only changes under
+/// the map mutex, so the last one out always removes the entry.
 #[derive(Debug, Default)]
 struct KeyedLocks {
-    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    locks: Mutex<HashMap<String, KeyedLock>>,
+}
+
+#[derive(Debug, Default)]
+struct KeyedLock {
+    lock: Arc<tokio::sync::Mutex<()>>,
+    users: usize,
 }
 
 impl KeyedLocks {
     async fn lock(&self, key: String) -> KeyedGuard<'_> {
-        let lock = self.map().entry(key.clone()).or_default().clone();
-        // created before waiting so that a cancelled wait cleans up as well
-        let entry = KeyedEntry {
-            owner: self,
-            key,
-            lock: lock.clone(),
+        let lock = {
+            let mut map = self.map();
+            let entry = map.entry(key.clone()).or_default();
+            entry.users += 1;
+            entry.lock.clone()
         };
+        // created before waiting so that a cancelled wait is counted out too
+        let user = KeyedUser { owner: self, key };
         let guard = lock.lock_owned().await;
         KeyedGuard {
             _guard: guard,
-            _entry: entry,
+            _user: user,
         }
     }
 
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, KeyedLock>> {
         self.locks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -195,24 +205,23 @@ impl KeyedLocks {
 }
 
 struct KeyedGuard<'a> {
-    // field order matters: the mutex guard (and its Arc) is dropped before the
-    // entry checks whether anyone else still uses the lock
     _guard: OwnedMutexGuard<()>,
-    _entry: KeyedEntry<'a>,
+    _user: KeyedUser<'a>,
 }
 
-struct KeyedEntry<'a> {
+struct KeyedUser<'a> {
     owner: &'a KeyedLocks,
     key: String,
-    lock: Arc<tokio::sync::Mutex<()>>,
 }
 
-impl Drop for KeyedEntry<'_> {
+impl Drop for KeyedUser<'_> {
     fn drop(&mut self) {
         let mut map = self.owner.map();
-        // the map and this entry are the only references left
-        if Arc::strong_count(&self.lock) == 2 {
-            map.remove(&self.key);
+        if let Some(entry) = map.get_mut(&self.key) {
+            entry.users -= 1;
+            if entry.users == 0 {
+                map.remove(&self.key);
+            }
         }
     }
 }
@@ -258,6 +267,28 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             drop(held);
             waiter.await.unwrap();
+        }
+        assert!(locks.map().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn keyed_locks_concurrent_release_leaves_no_entries() {
+        let locks = Arc::new(KeyedLocks::default());
+        for round in 0..200 {
+            let tasks: Vec<_> = (0..16)
+                .map(|i| {
+                    let locks = locks.clone();
+                    tokio::spawn(async move {
+                        let key = format!("{round}-{}", i % 2);
+                        // some waiters give up, some get the lock
+                        let _ =
+                            tokio::time::timeout(Duration::from_micros(50), locks.lock(key)).await;
+                    })
+                })
+                .collect();
+            for task in tasks {
+                task.await.unwrap();
+            }
         }
         assert!(locks.map().is_empty());
     }

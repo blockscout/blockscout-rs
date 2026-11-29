@@ -386,7 +386,7 @@ dependencies = [
 [[package]]
 name = "alloy-ccip-read"
 version = "0.3.0"
-source = "git+https://github.com/blockscout/alloy-ccip-read?rev=5c17f250debe45a162b9d067d167a99f614e0d1f#5c17f250debe45a162b9d067d167a99f614e0d1f"
+source = "git+https://github.com/blockscout/alloy-ccip-read?rev=0e40a55aa3f1cb9595e832547e1c8b412caabf6a#0e40a55aa3f1cb9595e832547e1c8b412caabf6a"
 dependencies = [
  "alloy",
  "anyhow",
