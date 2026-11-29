@@ -68,9 +68,7 @@ async fn fetch_and_apply_address_endpoint_response(
                 source = std::error::Error::source(&err),
                 "internal error while retrieving address details: {err}"
             );
-            return Err(Error::internal(format!(
-                "Error while retrieving address details: {err}"
-            )));
+            return Err(Error::internal("Error while retrieving address details"));
         }
     };
     match (
@@ -154,7 +152,7 @@ async fn fetch_and_apply_transaction_endpoint_response(
             transaction_hash = hash.to_hex(),
             "internal error while retrieving transaction details: {err}"
         );
-        Error::internal(format!("Error while retrieving transaction details: {err}"))
+        Error::internal("Error while retrieving transaction details")
     })?;
     address_details.block_number = Some(transaction.block_number);
     address_details.transaction_index = Some(transaction.position.into());
@@ -184,6 +182,7 @@ mod tests {
 
     #[traced_test]
     #[tokio::test]
+    #[ignore = "hits live base.blockscout.com, which serves a Cloudflare challenge to CI runners"]
     async fn test_retrieve_address_details() {
         let client = blockscout::Client::new(
             Url::parse("https://base.blockscout.com").unwrap(),
@@ -250,5 +249,72 @@ mod tests {
             .await;
             assert_eq!(expected, actual, "{name}; invalid address details");
         }
+    }
+
+    /// Starts a server that answers every request with HTTP 500 and `body`.
+    async fn start_failing_server(body: &'static str) -> Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        Url::parse(&format!("http://{addr}")).unwrap()
+    }
+
+    #[traced_test]
+    #[tokio::test]
+    async fn upstream_error_body_is_not_returned_to_client() {
+        const UPSTREAM_BODY: &str = "upstream-secret-error-body";
+        let base_url = start_failing_server(UPSTREAM_BODY).await;
+        let client = blockscout::Client::new(base_url, "".to_string()).await;
+
+        let mut details = AddressDetails {
+            chain_id: "1".to_string(),
+            address: to_address("0x13b0D85CcB8bf860b6b79AF3029fCA081AE9beF2"),
+            transaction_hash: Some(to_tx_hash(
+                "0x0000000000000000000000000000000000000000000000000000000000000001",
+            )),
+            block_number: None,
+            transaction_index: None,
+            deployer: None,
+            creation_code: None,
+            runtime_code: Default::default(),
+        };
+
+        let address_error = fetch_and_apply_address_endpoint_response(&mut details, &client)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            Error::internal("Error while retrieving address details"),
+            address_error
+        );
+
+        let transaction_error =
+            fetch_and_apply_transaction_endpoint_response(&mut details, &client)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            Error::internal("Error while retrieving transaction details"),
+            transaction_error
+        );
+
+        // The upstream body is still available to operators through the logs.
+        assert!(logs_contain(UPSTREAM_BODY));
     }
 }
