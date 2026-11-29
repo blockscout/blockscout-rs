@@ -10,13 +10,33 @@ use crate::{
 };
 use cached::proc_macro::cached;
 use sqlx::PgPool;
+use std::time::Duration;
+
+/// Upper bound for the network part of one offchain resolution: resolver
+/// lookup, eth_calls and all CCIP gateway requests.
+const OFFCHAIN_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub async fn offchain_resolve(
     db: &PgPool,
     from_user: &DomainNameOnProtocol<'_>,
 ) -> Result<(), anyhow::Error> {
     let protocol = from_user.deployed_protocol.protocol;
-    let maybe_domain_cached = offchain_resolve_cached(db, from_user).await;
+    let maybe_domain_cached = match tokio::time::timeout(
+        OFFCHAIN_RESOLUTION_TIMEOUT,
+        offchain_resolve_cached(db, from_user),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!(
+                name = from_user.inner.name(),
+                timeout =? OFFCHAIN_RESOLUTION_TIMEOUT,
+                "offchain resolution timed out"
+            );
+            return Ok(());
+        }
+    };
     match maybe_domain_cached {
         cached::Return {
             value: Some(result),
@@ -59,7 +79,9 @@ pub async fn offchain_resolve(
         }"#,
     time = 900, // 15 * 60 seconds = 15 minutes
     size = 500,
-    sync_writes = true,
+    // no `sync_writes`: it holds the cache lock for the whole resolution and
+    // serializes all of them; duplicates are deduplicated per name by the
+    // caller instead
     with_cached_flag = true,
 )]
 async fn offchain_resolve_cached(
