@@ -26,11 +26,12 @@ pub async fn maybe_wildcard_resolution(
 ) -> OffchainResolution {
     metrics::WILDCARD_RESOLVE_ATTEMPTS.inc();
     match try_wildcard_resolution(db, from_user, ens).await {
-        Ok(Some(result)) => {
-            metrics::WILDCARD_RESOLVE_SUCCESS.inc();
-            OffchainResolution::Resolved(Box::new(result))
+        Ok(resolution) => {
+            if matches!(resolution, OffchainResolution::Resolved(_)) {
+                metrics::WILDCARD_RESOLVE_SUCCESS.inc();
+            }
+            resolution
         }
-        Ok(None) => OffchainResolution::NotFound,
         Err(err) => {
             tracing::error!(
                 name = from_user.inner.name(),
@@ -42,71 +43,59 @@ pub async fn maybe_wildcard_resolution(
     }
 }
 
+/// Resolves through the indexed resolver first. A miss is confirmed only by
+/// the registry, since the index may lag behind it: a resolver it no longer
+/// points to returning nothing proves nothing. Any error is returned as an
+/// error, never as a miss.
 #[instrument(level = "DEBUG", skip_all, fields(name = %from_user.inner.name()), ret)]
 async fn try_wildcard_resolution(
     db: &PgPool,
     from_user: &DomainNameOnProtocol<'_>,
     ens: &EnsLikeProtocol,
-) -> Result<Option<ResolveResult>, anyhow::Error> {
-    let Some(resolver_address) = any_resolver(db, from_user, ens).await? else {
-        return Ok(None);
-    };
-    let result = ccip_read::call_to_resolver(from_user, resolver_address)
-        .await
-        .context("resolve using ccip call")?;
-    if !result.addr.is_zero() {
-        Ok(Some(offchain_resolution_to_resolve_result(
-            from_user, result,
-        )))
-    } else {
-        Ok(None)
-    }
-}
-
-#[instrument(level = "DEBUG", skip_all, fields(name = %from_user.inner.name()), ret)]
-async fn any_resolver(
-    db: &PgPool,
-    from_user: &DomainNameOnProtocol<'_>,
-    ens: &EnsLikeProtocol,
-) -> Result<Option<Address>, anyhow::Error> {
+) -> Result<OffchainResolution, anyhow::Error> {
     let name_options = from_user
         .inner
         .iter_parents_with_self()
         .map(|name| DomainNameOnProtocol::new(name, from_user.deployed_protocol))
         .collect::<Vec<_>>();
-    // try to find resolver in db
-    let maybe_domain_with_resolver = any_resolver_in_db(db, &name_options).await?;
-    if let Some(resolver) = maybe_domain_with_resolver {
-        return Ok(Some(resolver.resolver_address));
-    } else if ens.registry_contract.is_some() {
-        // try to find resolver on chain.
-        // if custom registry is set, we can try to find resolver in registry
-        if let Some(resolver_address) = any_resolver_rpc(name_options, ens).await? {
-            return Ok(Some(resolver_address));
-        }
-    };
-
-    Ok(None)
-}
-
-/// An RPC error is returned as an error, not as "no resolver": only a
-/// confirmed negative may drop an answer saved earlier.
-async fn any_resolver_rpc(
-    names: Vec<DomainNameOnProtocol<'_>>,
-    ens: &EnsLikeProtocol,
-) -> Result<Option<Address>, anyhow::Error> {
-    for name in names {
-        let resolver = ccip_read::get_resolver(&name, ens).await?;
-        if !resolver.is_zero() {
-            return Ok(Some(resolver));
+    let indexed = any_resolver_in_db(db, &name_options)
+        .await?
+        .map(|resolver| resolver.resolver_address);
+    if let Some(resolver) = indexed {
+        if let Some(result) = resolve_with(from_user, resolver).await? {
+            return Ok(OffchainResolution::Resolved(Box::new(result)));
         }
     }
-    Ok(None)
+
+    // without a custom registry there is nothing to confirm a miss against
+    if ens.registry_contract.is_none() {
+        return Ok(OffchainResolution::Unknown);
+    }
+    let current = ccip_read::get_resolver(from_user, ens)
+        .await
+        .context("get resolver from registry")?;
+    if current.is_zero() || indexed == Some(current) {
+        return Ok(OffchainResolution::NotFound);
+    }
+    Ok(match resolve_with(from_user, current).await? {
+        Some(result) => OffchainResolution::Resolved(Box::new(result)),
+        None => OffchainResolution::NotFound,
+    })
 }
 
-/// Looks only at resolvers graph-node indexed. A row BENS saved carries the
-/// resolver that answered last time, possibly a parent's, and must not pin
-/// the name to it once the parent switches resolvers.
+/// `None` when the resolver returns no address for the name.
+async fn resolve_with(
+    from_user: &DomainNameOnProtocol<'_>,
+    resolver: Address,
+) -> Result<Option<ResolveResult>, anyhow::Error> {
+    let result = ccip_read::call_to_resolver(from_user, resolver)
+        .await
+        .context("resolve using ccip call")?;
+    Ok((!result.addr.is_zero()).then(|| offchain_resolution_to_resolve_result(from_user, result)))
+}
+
+/// Looks only at resolvers graph-node indexed, see
+/// [`subgraph::sql::find_indexed_resolvers`].
 async fn any_resolver_in_db(
     db: &PgPool,
     names: &[DomainNameOnProtocol<'_>],
