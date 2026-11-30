@@ -1,4 +1,4 @@
-SELECT transaction_id, block_number, array_agg(table_name) as actions
+SELECT transaction_id, block_number, array_agg(table_name ORDER BY table_name) as actions
 FROM (
     SELECT distinct on (transaction_id, table_name) *
     FROM (
@@ -31,5 +31,9 @@ FROM (
     ORDER BY transaction_id
 ) unique_events
 GROUP BY transaction_id, block_number
-ORDER BY {{sort}} {{order}}
+{% if has_cursor -%}
+HAVING (block_number, transaction_id) {% if order == "desc" %}<{% else %}>{% endif %} ($3, $4)
+{% endif -%}
+ORDER BY {{sort}} {{order}}, transaction_id {{order}}
+LIMIT $2
 

@@ -12,7 +12,7 @@ use anyhow::Context;
 use bens_logic::{
     blockscout::BlockscoutClient,
     protocols::{Network, ProtocolInfo},
-    subgraph::SubgraphReader,
+    subgraph::{DomainHistoryLimits, SubgraphReader},
 };
 use bens_proto::blockscout::bens::v1::{
     domains_extractor_actix::route_domains_extractor,
@@ -22,7 +22,7 @@ use bens_proto::blockscout::bens::v1::{
 };
 use blockscout_endpoint_swagger::route_swagger;
 use blockscout_service_launcher::{database::ReadWriteRepo, launcher, launcher::LaunchSettings};
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio_cron_scheduler::JobScheduler;
 
 const SERVICE_NAME: &str = "bens";
@@ -84,6 +84,10 @@ pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
         bens_logic::migrations::run(db_repo.main_db().get_postgres_connection_pool()).await?;
     }
     let max_protocols_from_user_input = settings.subgraphs_reader.max_protocols_from_user_input;
+    let history_limits = DomainHistoryLimits {
+        request_timeout: Duration::from_secs(settings.subgraphs_reader.history_request_timeout),
+        max_concurrent_requests: settings.subgraphs_reader.max_concurrent_history_requests,
+    };
     let networks = settings
         .subgraphs_reader
         .networks
@@ -145,7 +149,8 @@ pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
         max_protocols_from_user_input,
     )
     .await
-    .context("failed to initialize subgraph-reader")?;
+    .context("failed to initialize subgraph-reader")?
+    .with_history_limits(history_limits);
     let subgraph_reader = Arc::new(subgraph_reader);
     let domains_extractor = Arc::new(DomainsExtractorService::new(subgraph_reader.clone()));
     let multichain_domains = Arc::new(MultichainDomainsService::new(subgraph_reader.clone()));

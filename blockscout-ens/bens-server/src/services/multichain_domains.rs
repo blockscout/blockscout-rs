@@ -48,16 +48,22 @@ impl MultichainDomains for MultichainDomainsService {
         let chain_id = request.chain_id;
         let input = conversion::multichain_list_domain_events_from_proto(request)
             .map_err(conversion::map_convertion_error)?;
-        let items: Vec<DomainEvent> = self
+        let page_size = input.pagination.page_size;
+        let result = self
             .subgraph_reader
             .get_domain_history(input)
             .await
-            .map_err(|e| conversion::map_subgraph_error(e, Some(self.subgraph_reader.pg_pool())))?
+            .map_err(|e| conversion::map_subgraph_error(e, Some(self.subgraph_reader.pg_pool())))?;
+        let items: Vec<DomainEvent> = result
+            .items
             .into_iter()
             .map(|e| conversion::event_from_logic(e, chain_id))
             .collect::<Result<_, _>>()
             .map_err(conversion::map_convertion_error)?;
-        let response = ListDomainEventsResponse { items };
+        let response = ListDomainEventsResponse {
+            items,
+            next_page_params: conversion::pagination_from_logic(result.next_page_token, page_size),
+        };
         Ok(tonic::Response::new(response))
     }
 

@@ -69,10 +69,15 @@ message ListDomainEventsRequest {
   Order order = 5;
   // Protocol id of domain, default is first priority protocol on that chain
   optional string protocol_id = 6;
+  // Optional. Max number of items in single response. Default is 50, max is 100
+  optional uint32 page_size = 7;
+  // Optional. Value of `.next_page_params.page_token` from previous response
+  optional string page_token = 8;
 }
 
 message ListDomainEventsResponse {
   repeated DomainEvent items = 1;
+  Pagination next_page_params = 2;
 }
 
 message LookupDomainNameRequest {

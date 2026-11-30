@@ -13,6 +13,14 @@ pub fn map_subgraph_error(err: SubgraphReadError, pool: Option<&sqlx::PgPool>) -
             tracing::error!(err =? err, "error during request handle");
             tonic::Status::internal("internal error")
         }
+        SubgraphReadError::Timeout(_) => {
+            tracing::warn!(err =? err, "request timed out");
+            tonic::Status::deadline_exceeded(err.to_string())
+        }
+        SubgraphReadError::TooManyRequests => {
+            tracing::warn!(err =? err, "request rejected by concurrency limit");
+            tonic::Status::resource_exhausted(err.to_string())
+        }
     }
 }
 

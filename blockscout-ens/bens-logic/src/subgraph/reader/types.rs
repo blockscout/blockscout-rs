@@ -3,7 +3,7 @@
 use crate::{
     entity::subgraph::domain::{DetailedDomain, Domain},
     protocols::{Network, Protocol, ProtocolError},
-    subgraph::{sql::DbErr, DomainPaginationInput, Order},
+    subgraph::{sql::DbErr, DomainEventPaginationInput, DomainPaginationInput, Order},
 };
 use alloy::primitives::Address;
 use nonempty::NonEmpty;
@@ -20,6 +20,10 @@ pub enum SubgraphReadError {
     DbErr(#[from] DbErr),
     #[error("internal error: {0}")]
     Internal(#[from] anyhow::Error),
+    #[error("request timed out after {0:?}")]
+    Timeout(std::time::Duration),
+    #[error("too many concurrent requests, try again later")]
+    TooManyRequests,
 }
 
 impl SubgraphReadError {
@@ -103,6 +107,7 @@ pub struct GetDomainHistoryInput {
     pub protocol_id: Option<String>,
     pub sort: EventSort,
     pub order: Order,
+    pub pagination: DomainEventPaginationInput,
 }
 
 #[derive(Debug, Clone)]
