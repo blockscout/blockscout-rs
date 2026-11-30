@@ -111,6 +111,7 @@ impl SubgraphReader {
                 name.deployed_protocol.protocol,
                 &name.inner,
                 &input,
+                timeout,
             )
             .await?;
             let page_size = input.pagination.page_size as usize;

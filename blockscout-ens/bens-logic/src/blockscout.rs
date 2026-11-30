@@ -98,10 +98,12 @@ where
     time = 86_400, // 24 * 60 * 60 seconds
     size = 50_000,
 )]
-pub async fn cached_transaction(
+/// Only successful lookups are cached (`Err` is not), so a failed concurrent
+/// fetch of the same transaction cannot overwrite a cached success.
+async fn cached_transaction(
     client: &BlockscoutClient,
     transaction_hash: &alloy::primitives::TxHash,
-) -> reqwest_middleware::Result<Response<Transaction>> {
+) -> Result<Transaction, UncachedResponse> {
     // No `sync_writes` above: it would hold the cache-wide lock for the whole
     // upstream request and serialize every cache miss of the service behind it.
     let _permit = client
@@ -119,7 +121,30 @@ pub async fn cached_transaction(
         )
         .send()
         .await?;
-    Response::try_from_reqwest_response(response).await
+    match Response::try_from_reqwest_response(response).await? {
+        Response::Ok(transaction) => Ok(transaction),
+        Response::NotFound(message) => Err(UncachedResponse::NotFound(message)),
+        Response::Error(message) => Err(UncachedResponse::Error(message)),
+    }
+}
+
+#[derive(Debug)]
+enum UncachedResponse {
+    Request(reqwest_middleware::Error),
+    NotFound(String),
+    Error(String),
+}
+
+impl From<reqwest_middleware::Error> for UncachedResponse {
+    fn from(e: reqwest_middleware::Error) -> Self {
+        Self::Request(e)
+    }
+}
+
+impl From<reqwest::Error> for UncachedResponse {
+    fn from(e: reqwest::Error) -> Self {
+        reqwest_middleware::Error::from(e).into()
+    }
 }
 
 impl BlockscoutClient {
@@ -128,7 +153,12 @@ impl BlockscoutClient {
         &self,
         transaction_hash: &alloy::primitives::TxHash,
     ) -> reqwest_middleware::Result<Response<Transaction>> {
-        cached_transaction(self, transaction_hash).await
+        match cached_transaction(self, transaction_hash).await {
+            Ok(transaction) => Ok(Response::Ok(transaction)),
+            Err(UncachedResponse::NotFound(message)) => Ok(Response::NotFound(message)),
+            Err(UncachedResponse::Error(message)) => Ok(Response::Error(message)),
+            Err(UncachedResponse::Request(e)) => Err(e),
+        }
     }
 
     pub async fn transactions_batch(

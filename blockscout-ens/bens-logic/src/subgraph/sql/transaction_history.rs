@@ -8,6 +8,7 @@ use crate::{
 use anyhow::Context;
 use lazy_static::lazy_static;
 use sqlx::postgres::PgPool;
+use std::time::Duration;
 use tera::Tera;
 use tracing::instrument;
 
@@ -22,6 +23,7 @@ pub async fn find_transaction_events(
     protocol: &Protocol,
     name: &DomainName,
     input: &GetDomainHistoryInput,
+    statement_timeout: Duration,
 ) -> Result<Vec<DomainEventTransaction>, DbErr> {
     let sort = input.sort;
     let order = input.order;
@@ -36,7 +38,18 @@ pub async fn find_transaction_events(
             .bind(cursor.block_number)
             .bind(cursor.transaction_id.as_slice().to_vec());
     }
-    let transactions: Vec<DomainEventTransaction> = query.fetch_all(pool).await?;
+    // Dropping the future on the request deadline does not stop the statement
+    // on the server, so the database enforces the same budget. `SET LOCAL`
+    // keeps the setting scoped to this transaction, not the pooled connection.
+    let mut tx = pool.begin().await?;
+    sqlx::query(&format!(
+        "SET LOCAL statement_timeout = {}",
+        statement_timeout.as_millis().max(1)
+    ))
+    .execute(&mut *tx)
+    .await?;
+    let transactions: Vec<DomainEventTransaction> = query.fetch_all(&mut *tx).await?;
+    tx.commit().await?;
     Ok(transactions)
 }
 
