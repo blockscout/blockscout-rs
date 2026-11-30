@@ -1,4 +1,4 @@
-SELECT transaction_id, block_number, array_agg(table_name) as actions
+SELECT transaction_id, block_number, array_agg(table_name ORDER BY table_name) as actions
 FROM (
     SELECT distinct on (transaction_id, table_name) *
     FROM (
@@ -119,5 +119,6 @@ FROM (
     ORDER BY transaction_id
 ) unique_events
 GROUP BY transaction_id, block_number
-ORDER BY block_number asc
+ORDER BY block_number asc, transaction_id asc
+LIMIT $2
 

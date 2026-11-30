@@ -82,7 +82,7 @@ async fn eth_protocol_scenario(base: Url, settings: &Settings) {
         "/api/v1/1/domains/vitalik.eth/events",
         Default::default(),
         expected_events.clone(),
-        None,
+        Some((50, None)),
     )
     .await;
     assert_eq!(actual, expected);
@@ -91,10 +91,38 @@ async fn eth_protocol_scenario(base: Url, settings: &Settings) {
         "/api/v1/1/domains/vitalik.eth/events",
         HashMap::from_iter([("sort".to_owned(), "timestamp".to_owned())]),
         expected_events.clone(),
-        None,
+        Some((50, None)),
     )
     .await;
     assert_eq!(actual, expected);
+    // events pagination: walking pages of 2 yields the same list
+    let mut paged_events = vec![];
+    let mut page_token: Option<String> = None;
+    for _ in 0..expected_events.len() {
+        let mut params = HashMap::from_iter([("page_size".to_owned(), "2".to_owned())]);
+        if let Some(token) = page_token.take() {
+            params.insert("page_token".to_owned(), token);
+        }
+        let route = build_query("/api/v1/1/domains/vitalik.eth/events", &params);
+        let page: Value = send_get_request(&base, &route).await;
+        let items = page["items"].as_array().unwrap();
+        assert!(items.len() <= 2, "page is larger than page_size: {page}");
+        paged_events.extend(items.iter().cloned());
+        match page["next_page_params"]["page_token"].as_str() {
+            Some(token) => page_token = Some(token.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(page_token, None, "pagination does not terminate");
+    assert_eq!(paged_events, expected_events);
+    // invalid page token is a client error
+    let response = reqwest::get(
+        base.join("/api/v1/1/domains/vitalik.eth/events?page_token=garbage")
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
 
     // all domains lookup + check pagination
     let expected_domains = data_file_as_json!("domains/lookup_ens.json", &context)

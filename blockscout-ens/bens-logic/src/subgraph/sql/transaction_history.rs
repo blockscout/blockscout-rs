@@ -25,10 +25,18 @@ pub async fn find_transaction_events(
 ) -> Result<Vec<DomainEventTransaction>, DbErr> {
     let sort = input.sort;
     let order = input.order;
-    let sql = sql_events_of_domain(&protocol.subgraph_schema, sort, order)
+    let cursor = input.pagination.cursor;
+    let sql = sql_events_of_domain(&protocol.subgraph_schema, sort, order, cursor.is_some())
         .context("building sql from template")?;
-    let transactions: Vec<DomainEventTransaction> =
-        sqlx::query_as(&sql).bind(name.id()).fetch_all(pool).await?;
+    // One extra row tells whether there is a next page.
+    let limit = i64::from(input.pagination.page_size) + 1;
+    let mut query = sqlx::query_as(&sql).bind(name.id()).bind(limit);
+    if let Some(cursor) = cursor {
+        query = query
+            .bind(cursor.block_number)
+            .bind(cursor.transaction_id.as_slice().to_vec());
+    }
+    let transactions: Vec<DomainEventTransaction> = query.fetch_all(pool).await?;
     Ok(transactions)
 }
 
@@ -81,11 +89,13 @@ fn sql_events_of_domain(
     schema: &str,
     sort: EventSort,
     order: Order,
+    has_cursor: bool,
 ) -> Result<String, tera::Error> {
     let mut context = DEFAULT_HISTORY_CONTEXT.clone();
     context.insert("schema", schema);
     context.insert("sort", &sort.to_string());
     context.insert("order", &order.to_string());
+    context.insert("has_cursor", &has_cursor);
     TEMPLATES.render("history.sql", &context)
 }
 
@@ -96,9 +106,22 @@ mod tests {
 
     #[test]
     fn events_sql_works() {
-        let sql = sql_events_of_domain("sgd1", EventSort::BlockNumber, Order::Asc)
+        let sql = sql_events_of_domain("sgd1", EventSort::BlockNumber, Order::Asc, false)
             .expect("failed to render history.sql");
         let expected = include_str!("history_expected.sql");
         assert_eq!(sql, expected);
+    }
+
+    #[test]
+    fn events_sql_with_cursor_works() {
+        let asc = sql_events_of_domain("sgd1", EventSort::BlockNumber, Order::Asc, true)
+            .expect("failed to render history.sql");
+        assert!(asc.contains("HAVING (block_number, transaction_id) > ($3, $4)\n"));
+        assert!(asc.contains("ORDER BY block_number asc, transaction_id asc\nLIMIT $2\n"));
+
+        let desc = sql_events_of_domain("sgd1", EventSort::BlockNumber, Order::Desc, true)
+            .expect("failed to render history.sql");
+        assert!(desc.contains("HAVING (block_number, transaction_id) < ($3, $4)\n"));
+        assert!(desc.contains("ORDER BY block_number desc, transaction_id desc\nLIMIT $2\n"));
     }
 }

@@ -180,6 +180,8 @@ components:
           items:
             $ref: '#/components/schemas/v1DomainEvent'
           type: array
+        next_page_params:
+          $ref: '#/components/schemas/v1Pagination'
       type: object
     v1LookupAddressResponse:
       properties:
@@ -506,6 +508,19 @@ paths:
           - ORDER_UNSPECIFIED
           - ASC
           - DESC
+          type: string
+      - description: Optional. Max number of items in single response. Default is
+          50, max is 100
+        in: query
+        name: page_size
+        schema:
+          format: int64
+          type: integer
+      - description: Optional. Value of `.next_page_params.page_token` from previous
+          response
+        in: query
+        name: page_token
+        schema:
           type: string
       responses:
         '200':
@@ -856,6 +871,19 @@ paths:
           that chain
         in: query
         name: protocol_id
+        schema:
+          type: string
+      - description: Optional. Max number of items in single response. Default is
+          50, max is 100
+        in: query
+        name: page_size
+        schema:
+          format: int64
+          type: integer
+      - description: Optional. Value of `.next_page_params.page_token` from previous
+          response
+        in: query
+        name: page_token
         schema:
           type: string
       responses:

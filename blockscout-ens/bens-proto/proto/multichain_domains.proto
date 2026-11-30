@@ -51,6 +51,10 @@ message ListDomainEventsMultichainRequest {
   string sort = 4 [(google.api.field_behavior) = OPTIONAL];
   // Order direction. Default is DESC
   Order order = 5 [(google.api.field_behavior) = OPTIONAL];
+  // Optional. Max number of items in single response. Default is 50, max is 100
+  optional uint32 page_size = 6;
+  // Optional. Value of `.next_page_params.page_token` from previous response
+  optional string page_token = 7;
 }
 
 message LookupDomainNameMultichainRequest {

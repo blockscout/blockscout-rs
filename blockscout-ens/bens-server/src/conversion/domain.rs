@@ -238,7 +238,7 @@ fn name_from_inner(name: String) -> Result<String, ConversionError> {
     Ok(name)
 }
 
-fn page_size_from_inner(page_size: Option<u32>) -> u32 {
+pub(super) fn page_size_from_inner(page_size: Option<u32>) -> u32 {
     page_size.unwrap_or(DEFAULT_PAGE_SIZE).clamp(1, 100)
 }
 
