@@ -233,6 +233,43 @@ docs still describe them.
   - RPC: `eth_getLogs` up to 100000 blocks; ~2.5 calls per second drew no
     HTTP 429 (no burst test). Lag at check time: `safe` ~250 blocks (~8 min)
     on demo-0, `finalized` ~790 blocks (~26 min).
+- **[V] Update 2026-12-01:** OP Labs replaced `sepolia-devnet-4/5` (both
+  RPCs refuse connections) with staging replicas `op-int-0` (chain 420130023,
+  2 s blocks, `https://op-int-0.optimism.io/rpc`) and `uni-int-0` (420130024,
+  1 s blocks, `https://uni-int-0.optimism.io/rpc`), both op-reth
+  v2.11.0-rc.1. superchain-ops `sep/126` upgraded them to op-contracts v10
+  (U22) and `sep/128` migrated them into one dependency set. The
+  superchain-registry (`superchain/configs/sepolia-devnets/`) lists both chains
+  as the dependencies of each. Config set `config/op-interop/*-staging.json`,
+  bridge `2006`. Checked 2026-12-01 against every log at `0x42…22`–`0x42…25`
+  from activation to head (~6 hours of chain time):
+  - Lagoon activation (`lagoon_time` 1796054401, 2026-11-30 16:00:01 UTC) is
+    one bundled upgrade: blocks 509695 and 1017085, 32 deposits, 22 proxies
+    emit `Upgraded`, including all four interop proxies. Their
+    implementations and `version()` (1.1.0 / 2.1.0 / 2.0.0, `ETHLiquidity`
+    2.0.0) are the same on both chains, which is exactly grammar `version` 1.
+  - Load-test traffic: ~25000 `SentMessage` per chain, all to the peer, but
+    only ~36 `RelayedMessage` per chain (with matching `SendETH` /
+    `RelayETH`). ~2200 `ExecutingMessage` per chain name the messenger as
+    origin and the peer chain, but they come from EOAs calling
+    `CrossL2Inbox.validateMessage` (`0xab4d6f75`) directly, with no relay in
+    the transaction. `plan_transaction` keeps them in the relay window and
+    drops them at the end of the transaction, so they create no message.
+    One uni-int-0 `ExecutingMessage` has a non-messenger origin (a pull read).
+  - RPC: `eth_getLogs` at most 1000 blocks, and the gateway also caps the
+    response size (`-32020 backend response too large`, HTTP 400). Interop
+    logs reach 144 per block; a 500-block window on op-int-0 hit the cap,
+    while 250-block windows passed. HTTP 429 appeared at ~2.5 calls per
+    second. Lag at check time: `safe` 200 to 600 blocks, `finalized` 600 to
+    1600 blocks.
+- **[V] Update 2026-12-01:** `sepolia-devnet-2` (420130015), `-3`
+  (420130018) and `-6` (420130021) activated Lagoon at the same time (blocks
+  6259153, 4705993, 1114123), but they were not migrated into an interop set.
+  The registry's dependency set of each one is itself, the upgrade block
+  upgrades 17 to 19 proxies but none of `0x42…22`–`25`, and those proxies
+  still have no implementation (`version()` reverts `Proxy: implementation not
+  initialized`) and no logs. superchain-ops `sep/127` says devnet-6 uses a
+  custom gas token and so cannot join an interop set.
 - **[V]** Explorers for the first pairs are Blockscout instances:
   `explorer.optimism.io`, `testnet-explorer.optimism.io`,
   `unichain.blockscout.com`, `unichain-sepolia.blockscout.com`.

@@ -1,9 +1,12 @@
 # ENVs — `config/op-interop`
 
-OP Stack native interop only, in two independent two-chain sets, each its own dependency set and bridge. The indexer reads `L2ToL2CrossDomainMessenger` messages between the two chains of a set, up to the `finalized` block tag by default.
+OP Stack native interop only, in three independent two-chain sets, each its own dependency set and bridge. The indexer reads `L2ToL2CrossDomainMessenger` messages between the two chains of a set, up to the `finalized` block tag by default.
 
-- [Devnet set](#devnet-set): OP Labs `sepolia-devnet-4` (chain `420130019`) and `sepolia-devnet-5` (chain `420130020`), `bridge_id` `2004`. Lagoon is active; a test message was sent there, but it could not be executed on the destination.
+- [Devnet set](#devnet-set): OP Labs `sepolia-devnet-4` (chain `420130019`) and `sepolia-devnet-5` (chain `420130020`), `bridge_id` `2004`. Lagoon is active; a test message was sent there, but it could not be executed on the destination. Superseded by the staging set: on 2026-12-01 neither RPC accepted connections.
 - [Demo set](#demo-set): OP Labs `interop-demo-0` (chain `420120232`) and `interop-demo-1` (chain `420120233`), `bridge_id` `2005`. Carries real traffic in both directions.
+- [Staging set](#staging-set): OP Labs `op-int-0` (chain `420130023`) and `uni-int-0` (chain `420130024`), `bridge_id` `2006`. The OP and Unichain staging replicas that replace `sepolia-devnet-4/5`; heavy load-test traffic in both directions.
+
+`sepolia-devnet-2`, `-3` and `-6` (chains `420130015`, `420130018`, `420130021`) have no set here on purpose. Lagoon activated on them on 2026-11-30, but they were not migrated into an interop set: each chain's dependency set is itself, and their `0x42…22`–`25` proxies have no implementation.
 
 Load one set per run: the files of each set list only its own chains.
 
@@ -272,6 +275,141 @@ INTERCHAIN_INDEXER_BRIDGES__2005__CONTRACTS__420120233__0x4200000000000000000000
 INTERCHAIN_INDEXER_BRIDGES__2005__CONTRACTS__420120233__0x4200000000000000000000000000000000000024__1__KIND=superchain_eth_bridge
 ```
 
+## Staging set
+
+| Chain | Name | RPC providers |
+| --- | --- | --- |
+| `420130023` | OP Staging op-int-0 | `optimism` |
+| `420130024` | OP Staging uni-int-0 | `optimism` |
+
+| Bridge | Name | `type` / `indexer_type` | Contracts |
+| --- | --- | --- | --- |
+| `2006` | OP Interop (op-int-0/uni-int-0) | `op_interop` / `op_interop` | 6 |
+
+superchain-ops task `sep/128` migrated the pair into one dependency set; the
+superchain-registry lists exactly these two chains as its dependencies. Lagoon
+activated at 2026-11-30 16:00:01 UTC (`lagoon_time` `1796054401`): block
+`509695` on op-int-0 (2 s blocks) and block `1017085` on uni-int-0 (1 s
+blocks), the first block where the interop proxies have an implementation. The
+predeploys report `CrossL2Inbox` 1.1.0, `L2ToL2CrossDomainMessenger` 2.1.0 and
+`SuperchainETHBridge` 2.0.0, which is exactly grammar `version` `1`.
+
+`BATCH_SIZE` is `100`, set by `just run-op-staging`. Do not raise it. Each
+chain emitted ~25000 `SentMessage` in the first ~6 hours after activation, up
+to 144 interop logs in a single block. The endpoint caps the response size: at the default `500` an
+`eth_getLogs` window on op-int-0 failed with `-32020 backend response too
+large`. The indexer retries a failed window unchanged and never splits it, so
+that chain would stall there for good. `eth_getLogs` also allows at most 1000
+blocks per call. HTTP 429 appears at about 2.5 calls per second, hence
+`max_rps` `2`. Use one RPC backend per chain, as above.
+
+### Config files
+
+```bash
+INTERCHAIN_INDEXER__CHAINS_CONFIG=config/op-interop/chains-staging.json
+INTERCHAIN_INDEXER__BRIDGES_CONFIG=config/op-interop/bridges-staging.json
+INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__BATCH_SIZE=100
+INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__OPTIMISTIC_OVERLAY=true
+```
+
+`just run-op-staging` starts the service with exactly these values.
+
+### Chains
+
+#### Chain `420130023` — OP Staging op-int-0
+
+One variable:
+
+```bash
+INTERCHAIN_INDEXER_CHAINS__420130023='{"name":"OP Staging op-int-0","icon":"","rpcs":[{"optimism":{"url":"https://op-int-0.optimism.io/rpc","max_rps":2}}]}'
+```
+
+Field by field:
+
+```bash
+INTERCHAIN_INDEXER_CHAINS__420130023__NAME='OP Staging op-int-0'
+INTERCHAIN_INDEXER_CHAINS__420130023__ICON=''
+# rpc provider "optimism"
+INTERCHAIN_INDEXER_CHAINS__420130023__RPCS__OPTIMISM__URL=https://op-int-0.optimism.io/rpc
+INTERCHAIN_INDEXER_CHAINS__420130023__RPCS__OPTIMISM__MAX_RPS=2
+```
+
+#### Chain `420130024` — OP Staging uni-int-0
+
+One variable:
+
+```bash
+INTERCHAIN_INDEXER_CHAINS__420130024='{"name":"OP Staging uni-int-0","icon":"","rpcs":[{"optimism":{"url":"https://uni-int-0.optimism.io/rpc","max_rps":2}}]}'
+```
+
+Field by field:
+
+```bash
+INTERCHAIN_INDEXER_CHAINS__420130024__NAME='OP Staging uni-int-0'
+INTERCHAIN_INDEXER_CHAINS__420130024__ICON=''
+# rpc provider "optimism"
+INTERCHAIN_INDEXER_CHAINS__420130024__RPCS__OPTIMISM__URL=https://uni-int-0.optimism.io/rpc
+INTERCHAIN_INDEXER_CHAINS__420130024__RPCS__OPTIMISM__MAX_RPS=2
+```
+
+### Bridges
+
+#### Bridge `2006` — OP Interop (op-int-0/uni-int-0)
+
+As for bridge `2004`, prefer the field-by-field contract blocks for a pinpoint
+change once the bridge exists.
+
+```bash
+INTERCHAIN_INDEXER_BRIDGES__2006__NAME='OP Interop (op-int-0/uni-int-0)'
+INTERCHAIN_INDEXER_BRIDGES__2006__TYPE=op_interop
+INTERCHAIN_INDEXER_BRIDGES__2006__INDEXER_TYPE=op_interop
+INTERCHAIN_INDEXER_BRIDGES__2006__ENABLED=true
+INTERCHAIN_INDEXER_BRIDGES__2006__API_URL=null
+INTERCHAIN_INDEXER_BRIDGES__2006__UI_URL=null
+INTERCHAIN_INDEXER_BRIDGES__2006__DOCS_URL='https://specs.optimism.io/interop/messaging.html'
+```
+
+##### Contracts of bridge `2006`
+
+Same kinds, addresses and `version` as bridge `2004`; `started_at_block` is
+the activation block above.
+
+```bash
+# chain 420130023 (op-int-0), CrossL2Inbox
+INTERCHAIN_INDEXER_BRIDGES__2006__CONTRACTS__420130023__0x4200000000000000000000000000000000000022__1__STARTED_AT_BLOCK=509695
+INTERCHAIN_INDEXER_BRIDGES__2006__CONTRACTS__420130023__0x4200000000000000000000000000000000000022__1__KIND=cross_l2_inbox
+```
+
+```bash
+# chain 420130023 (op-int-0), L2ToL2CrossDomainMessenger
+INTERCHAIN_INDEXER_BRIDGES__2006__CONTRACTS__420130023__0x4200000000000000000000000000000000000023__1__STARTED_AT_BLOCK=509695
+INTERCHAIN_INDEXER_BRIDGES__2006__CONTRACTS__420130023__0x4200000000000000000000000000000000000023__1__KIND=l2_to_l2_messenger
+```
+
+```bash
+# chain 420130023 (op-int-0), SuperchainETHBridge
+INTERCHAIN_INDEXER_BRIDGES__2006__CONTRACTS__420130023__0x4200000000000000000000000000000000000024__1__STARTED_AT_BLOCK=509695
+INTERCHAIN_INDEXER_BRIDGES__2006__CONTRACTS__420130023__0x4200000000000000000000000000000000000024__1__KIND=superchain_eth_bridge
+```
+
+```bash
+# chain 420130024 (uni-int-0), CrossL2Inbox
+INTERCHAIN_INDEXER_BRIDGES__2006__CONTRACTS__420130024__0x4200000000000000000000000000000000000022__1__STARTED_AT_BLOCK=1017085
+INTERCHAIN_INDEXER_BRIDGES__2006__CONTRACTS__420130024__0x4200000000000000000000000000000000000022__1__KIND=cross_l2_inbox
+```
+
+```bash
+# chain 420130024 (uni-int-0), L2ToL2CrossDomainMessenger
+INTERCHAIN_INDEXER_BRIDGES__2006__CONTRACTS__420130024__0x4200000000000000000000000000000000000023__1__STARTED_AT_BLOCK=1017085
+INTERCHAIN_INDEXER_BRIDGES__2006__CONTRACTS__420130024__0x4200000000000000000000000000000000000023__1__KIND=l2_to_l2_messenger
+```
+
+```bash
+# chain 420130024 (uni-int-0), SuperchainETHBridge
+INTERCHAIN_INDEXER_BRIDGES__2006__CONTRACTS__420130024__0x4200000000000000000000000000000000000024__1__STARTED_AT_BLOCK=1017085
+INTERCHAIN_INDEXER_BRIDGES__2006__CONTRACTS__420130024__0x4200000000000000000000000000000000000024__1__KIND=superchain_eth_bridge
+```
+
 ## Indexer settings
 
 Applies to whichever set is loaded. The values are the defaults.
@@ -285,7 +423,7 @@ INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__OPTIMISTIC_OVERLAY=false
 
 `OPTIMISTIC_OVERLAY=true` also reads above the confirmation tag and shows
 messages as provisional within seconds; it roughly doubles `eth_getLogs` per
-chain. `just run-op-demo` and `just run-op-devnet` turn it on. On the Lagoon
+chain. `just run-op-demo`, `just run-op-devnet` and `just run-op-staging` turn it on. On the Lagoon
 devnets, whose tags have stalled for days, every relayed message then stays
 `pending_finality`.
 

@@ -3498,3 +3498,20 @@ first commit, so no indexer metric was ever exported until the pin moved.
 When bumping `blockscout-service-launcher`, bump the workspace `prometheus` to
 the version it uses (`cargo tree -d -e normal` must not list `prometheus`).
 `tests/metrics_endpoint.rs` in the server crate fails when they diverge.
+
+## A Failed `eth_getLogs` Window Is Retried Unchanged, Forever
+
+The catch-up and realtime streams (`log_stream.rs`) and the OP overlay retry a
+failed `eth_getLogs` call with the same `from`/`to` after `poll_interval`.
+They never split the window, and the failure never reaches the failure ledger,
+whose retry scheduler is the only code that halves a range. An error that
+depends on the window size, such as a gateway's response-size cap (`-32020
+backend response too large`), therefore stalls that chain at that height for
+good. The only sign is a repeating `failed to fetch catchup logs batch,
+retrying`, `failed to fetch realtime logs` or `overlay failed to fetch logs`
+with the same `from_block`/`to_block`.
+
+Size `batch_size` from the densest blocks on the busiest chain of the set, not
+from the RPC's block-range limit. The OP staging pair (`config/op-interop`,
+staging set) needs `100`: a 500-block window there already hit the cap.
+

@@ -1176,27 +1176,28 @@ mod tests {
         }
     }
 
-    /// The committed OP interop devnet config: both files load through the
-    /// real loaders and plan to the two Lagoon activation floors.
-    #[test]
-    fn test_op_interop_devnet_config_loads_and_plans_floors() {
-        let chains =
-            crate::load_chains_from_file(repo_config_path("config/op-interop/chains-devnet.json"))
-                .expect("the devnet chains config must load");
+    /// A committed OP interop config set: both files load through the real
+    /// loaders and plan one bridge to the given Lagoon activation floors
+    /// (`(chain_id, floor)`, in config order).
+    fn assert_op_interop_config_plans_floors(set: &str, bridge_id: i32, floors: [(i64, u64); 2]) {
+        let chains = crate::load_chains_from_file(repo_config_path(&format!(
+            "config/op-interop/chains-{set}.json"
+        )))
+        .unwrap_or_else(|e| panic!("the {set} chains config must load: {e:#}"));
         assert_eq!(
             chains
                 .iter()
                 .map(|chain| chain.chain_id)
                 .collect::<Vec<_>>(),
-            vec![420130019, 420130020]
+            floors.map(|(chain_id, _)| chain_id).to_vec()
         );
 
-        let bridges = crate::load_bridges_from_file(repo_config_path(
-            "config/op-interop/bridges-devnet.json",
-        ))
-        .expect("the devnet bridges config must load");
+        let bridges = crate::load_bridges_from_file(repo_config_path(&format!(
+            "config/op-interop/bridges-{set}.json"
+        )))
+        .unwrap_or_else(|e| panic!("the {set} bridges config must load: {e:#}"));
         assert_eq!(bridges.len(), 1);
-        assert_eq!(bridges[0].bridge_id, 2004);
+        assert_eq!(bridges[0].bridge_id, bridge_id);
         assert_eq!(bridges[0].bridge_type, BridgeType::OpInterop);
         assert_eq!(bridges[0].indexer_type, IndexerType::OpInterop);
 
@@ -1206,7 +1207,9 @@ mod tests {
                 .iter()
                 .map(|plan| (plan.chain_id, plan.start_block()))
                 .collect::<Vec<_>>(),
-            vec![(420130019, Some(465679)), (420130020, Some(829213))]
+            floors
+                .map(|(chain_id, floor)| (chain_id, Some(floor)))
+                .to_vec()
         );
 
         let targets = enumerate_indexing_targets(&bridges);
@@ -1217,7 +1220,27 @@ mod tests {
         pairs.sort_unstable();
         assert_eq!(
             pairs,
-            vec![(2004, 420130019, 465679), (2004, 420130020, 829213)]
+            floors
+                .map(|(chain_id, floor)| (bridge_id, chain_id, floor))
+                .to_vec()
+        );
+    }
+
+    #[test]
+    fn test_op_interop_devnet_config_loads_and_plans_floors() {
+        assert_op_interop_config_plans_floors(
+            "devnet",
+            2004,
+            [(420130019, 465679), (420130020, 829213)],
+        );
+    }
+
+    #[test]
+    fn test_op_interop_staging_config_loads_and_plans_floors() {
+        assert_op_interop_config_plans_floors(
+            "staging",
+            2006,
+            [(420130023, 509695), (420130024, 1017085)],
         );
     }
 

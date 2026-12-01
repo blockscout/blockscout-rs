@@ -806,7 +806,7 @@ just new-migration <name>
     ```bash
     just generate-entities
     ```
-+ Run against the OP Labs interop devnets (`config/op-interop/`) with `just run-op-devnet`.
++ Run against the OP Labs interop networks (`config/op-interop/`) with `just run-op-staging` (`op-int-0` / `uni-int-0`), `just run-op-demo` or `just run-op-devnet`.
 + Now you ready to start API server! Just run it:
     ```
     just run

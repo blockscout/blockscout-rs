@@ -1,0 +1,28 @@
+[
+  {
+    "chain_id": 420130023,
+    "name": "OP Staging op-int-0",
+    "icon": "",
+    "rpcs": [
+      {
+        "optimism": {
+          "url": "https://op-int-0.optimism.io/rpc",
+          "max_rps": 2
+        }
+      }
+    ]
+  },
+  {
+    "chain_id": 420130024,
+    "name": "OP Staging uni-int-0",
+    "icon": "",
+    "rpcs": [
+      {
+        "optimism": {
+          "url": "https://uni-int-0.optimism.io/rpc",
+          "max_rps": 2
+        }
+      }
+    ]
+  }
+]

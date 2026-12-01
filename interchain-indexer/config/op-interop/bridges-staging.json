@@ -1,0 +1,56 @@
+[
+  {
+    "bridge_id": 2006,
+    "name": "OP Interop (op-int-0/uni-int-0)",
+    "type": "op_interop",
+    "indexer_type": "op_interop",
+    "enabled": true,
+    "api_url": null,
+    "ui_url": null,
+    "docs_url": "https://specs.optimism.io/interop/messaging.html",
+    "contracts": [
+      {
+        "chain_id": 420130023,
+        "address": "0x4200000000000000000000000000000000000022",
+        "version": 1,
+        "started_at_block": 509695,
+        "kind": "cross_l2_inbox"
+      },
+      {
+        "chain_id": 420130023,
+        "address": "0x4200000000000000000000000000000000000023",
+        "version": 1,
+        "started_at_block": 509695,
+        "kind": "l2_to_l2_messenger"
+      },
+      {
+        "chain_id": 420130023,
+        "address": "0x4200000000000000000000000000000000000024",
+        "version": 1,
+        "started_at_block": 509695,
+        "kind": "superchain_eth_bridge"
+      },
+      {
+        "chain_id": 420130024,
+        "address": "0x4200000000000000000000000000000000000022",
+        "version": 1,
+        "started_at_block": 1017085,
+        "kind": "cross_l2_inbox"
+      },
+      {
+        "chain_id": 420130024,
+        "address": "0x4200000000000000000000000000000000000023",
+        "version": 1,
+        "started_at_block": 1017085,
+        "kind": "l2_to_l2_messenger"
+      },
+      {
+        "chain_id": 420130024,
+        "address": "0x4200000000000000000000000000000000000024",
+        "version": 1,
+        "started_at_block": 1017085,
+        "kind": "superchain_eth_bridge"
+      }
+    ]
+  }
+]
