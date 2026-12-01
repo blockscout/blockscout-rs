@@ -68,6 +68,7 @@ mod s3_storage {
             .credentials_provider(credentials)
             .region(Some(region))
             .force_path_style(true)
+            .http_client(crate::s3_storage::https_client())
             .build();
 
         let client = s3::Client::from_conf(config);
