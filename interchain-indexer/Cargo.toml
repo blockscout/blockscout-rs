@@ -14,7 +14,7 @@ actix-prost = { version = "0.3.0" }
 actix-prost-build = { version = "0.3.0" }
 actix-prost-macros = { version = "0.3.0" }
 actix-web = { version = "4.2" }
-alloy = { version = "1.0", features = ["full", "node-bindings"] }
+alloy = { version = "1.0", default-features = false, features = ["std", "reqwest", "essentials", "consensus", "eips", "k256", "network", "provider-anvil-api", "node-bindings"] }
 alloy-json-rpc = { version = "1.0.41" }
 anyhow = { version = "1.0" }
 async-std = { version = "1.12.0" }
