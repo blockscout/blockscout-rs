@@ -1,0 +1,121 @@
+# cargo audit ignore list for da-indexer, enforced by .github/workflows/cargo-audit.yml.
+# Every entry below has no semver-compatible fix. Remove it once the dependency
+# that pulls it in is upgraded.
+
+[advisories]
+ignore = [
+    # rsa 0.9.8: Marvin Attack: potential key recovery through timing sidechannels
+    # via sqlx-mysql <- sqlx <- sea-orm
+    # Marvin timing attack; no fixed rsa release. Only used for MySQL auth; services connect
+    # to PostgreSQL only.
+    "RUSTSEC-2023-0071",
+    # protobuf 2.28.0: Crash due to uncontrolled recursion in protobuf crate
+    # via prometheus <- blockscout-service-launcher
+    # Recursion crash when parsing protobuf; prometheus only encodes metrics. Fixed by
+    # prometheus 0.14.
+    "RUSTSEC-2024-0437",
+    # ring 0.16.20: Some AES functions may panic when overflow checking is enabled.
+    # via jsonwebtoken <- ethers-providers <- ethers
+    # AES may panic with overflow checks on; release builds have them off. Goes away with
+    # the ethers -> alloy migration.
+    "RUSTSEC-2025-0009",
+    # rustls-webpki 0.101.7: Name constraints for URI names were incorrectly accepted
+    # via rustls <- reqwest <- ethers-etherscan <- ethers
+    # rustls-webpki 0.101 name-constraint bug; no 0.101.x fix. Outbound TLS only, to
+    # configured endpoints.
+    "RUSTSEC-2026-0098",
+    # rustls-webpki 0.101.7: Name constraints were accepted for certificates asserting a wildcard name
+    # via rustls <- reqwest <- ethers-etherscan <- ethers
+    # rustls-webpki 0.101 wildcard name-constraint bug; no 0.101.x fix. Outbound TLS only,
+    # to configured endpoints.
+    "RUSTSEC-2026-0099",
+    # rustls-webpki 0.101.7: Reachable panic in certificate revocation list parsing
+    # via rustls <- reqwest <- ethers-etherscan <- ethers
+    # rustls-webpki 0.101 CRL parsing panic; we don't load CRLs. No 0.101.x fix.
+    "RUSTSEC-2026-0104",
+    # h2 0.3.27: h2 unbounded empty DATA frames
+    # via actix-http <- actix-prost
+    # HTTP/2 empty DATA frame DoS; no h2 0.3.x fix (actix-http 3 and reqwest 0.11 need h2
+    # 0.3). actix serves HTTP/2 only over TLS or auto-h2c, which no service binds; reqwest
+    # 0.11 only calls configured endpoints; tonic uses the patched h2 0.4.
+    "RUSTSEC-2026-0258",
+    # rustls 0.21.12: `Debug` impls for client session values expose TLS secrets
+    # via reqwest <- ethers-etherscan <- ethers
+    # rustls 0.21 Debug output can expose session secrets; we don't log TLS session values.
+    # No 0.21.x fix.
+    "RUSTSEC-2026-0346",
+    # rustls 0.21.12: Unauthenticated ServerHello can downgrade later connections to classical key exchange
+    # via reqwest <- ethers-etherscan <- ethers
+    # rustls 0.21 key-exchange downgrade; no 0.21.x fix. Outbound TLS only, to configured
+    # endpoints.
+    "RUSTSEC-2026-0349",
+    # zip 0.6.6: Insecure Preservation of SUID/SGID Bits during ZIP Extraction Leading to Potential Privilege Escalation
+    # via svm-rs <- ethers-solc <- ethers
+    # Archive extraction issue; zip is only used by the svm-rs solc installer, never on
+    # untrusted archives. Fixed in zip 9.
+    "RUSTSEC-2026-0367",
+    # zip 0.6.6: zip: `ZipArchive::extract` creates symbolic links whose attacker-controlled targets are outside the destination directory
+    # via svm-rs <- ethers-solc <- ethers
+    # Archive extraction issue; zip is only used by the svm-rs solc installer, never on
+    # untrusted archives. Fixed in zip 9.
+    "RUSTSEC-2026-0368",
+    # zip 0.6.6: ZipStreamReader::extract() and ZipArchive::extract() apply Unix permissions through symlinks without confining the target
+    # via svm-rs <- ethers-solc <- ethers
+    # Archive extraction issue; zip is only used by the svm-rs solc installer, never on
+    # untrusted archives. Fixed in zip 9.
+    "RUSTSEC-2026-0369",
+    # webpki-roots 0.25.4: Bundled root certificates allow trust in distrusted emSign intermediates
+    # via reqwest <- ethers-etherscan <- ethers
+    # webpki-roots 0.25 trusts distrusted emSign intermediates; no 0.25.x fix. Outbound TLS
+    # only, to configured endpoints.
+    "RUSTSEC-2026-0381",
+    # rustls-webpki 0.101.7: Certificate verification may accept distrusted intermediates
+    # via rustls <- reqwest <- ethers-etherscan <- ethers
+    # rustls-webpki 0.101 may accept distrusted intermediates; no 0.101.x fix. Outbound TLS
+    # only, to configured endpoints.
+    "RUSTSEC-2026-0382",
+    # crypto-bigint 0.5.5: Multiple timing variability issues in operations intended to be constant-time
+    # via elliptic-curve <- ethers-core <- ethers
+    # Timing variability in constant-time ops, fixed only in 0.7. Matters for secret-key
+    # operations; no service signs with elliptic-curve keys.
+    "RUSTSEC-2026-0387",
+    # zstd-safe 5.0.2+zstd.1.5.2: Uninitialized memory exposed when streaming decompression of a legacy frame fails
+    # via zstd <- zip <- svm-rs <- ethers-solc <- ethers
+    # Legacy-frame decompression; only reached through zip 0.6 in the solc installer, never
+    # on untrusted input.
+    "RUSTSEC-2026-0403",
+    # zip 0.6.6: zip: `ZipArchive::extract` aborts the process on a symlink entry with a large declared size
+    # via svm-rs <- ethers-solc <- ethers
+    # Archive extraction issue; zip is only used by the svm-rs solc installer, never on
+    # untrusted archives. Fixed in zip 9.
+    "RUSTSEC-2026-0429",
+    # thrift 0.17.0: Unbounded memory allocation in `thrift` binary protocol `read_bytes`
+    # via opentelemetry-jaeger <- blockscout-service-launcher
+    # Unbounded allocation when decoding thrift; the unmaintained opentelemetry-jaeger
+    # exporter only encodes spans. Goes away when tracing moves to OTLP.
+    "RUSTSEC-2026-0435",
+    # actix-files 0.6.6: Hidden file disclosure through Windows short names
+    # via blockscout-endpoint-swagger
+    # Windows-only (8.3 short names); services run on Linux. Fixed in actix-files 0.7.
+    "RUSTSEC-2026-0443",
+    # libsqlite3-sys 0.30.1: `libsqlite3-sys` via C SQLite CVE-2026-119375
+    # via sqlx-sqlite <- sqlx <- sea-orm
+    # Bundled SQLite C library CVE. SQLite is only used for in-memory test databases;
+    # production uses PostgreSQL.
+    "RUSTSEC-2026-0459",
+    # zip 0.6.6: AES entries returned without checking their authentication code when the data ends early or is empty
+    # via svm-rs <- ethers-solc <- ethers
+    # Archive extraction issue; zip is only used by the svm-rs solc installer, never on
+    # untrusted archives. Fixed in zip 9.
+    "RUSTSEC-2026-0545",
+    # zip 0.6.6: `ZipStreamReader` extracts entries under local-header names that can differ from the central directory
+    # via svm-rs <- ethers-solc <- ethers
+    # Archive extraction issue; zip is only used by the svm-rs solc installer, never on
+    # untrusted archives. Fixed in zip 9.
+    "RUSTSEC-2026-0548",
+    # cookie 0.16.2: Private cookie nonces can repeat in processes that fork
+    # via actix-web
+    # Private cookie nonces can repeat after fork; actix-web 4 pins cookie 0.16 and no
+    # service uses private cookie jars.
+    "RUSTSEC-2026-0594",
+]

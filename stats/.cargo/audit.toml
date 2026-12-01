@@ -1,0 +1,42 @@
+# cargo audit ignore list for stats, enforced by .github/workflows/cargo-audit.yml.
+# Every entry below has no semver-compatible fix. Remove it once the dependency
+# that pulls it in is upgraded.
+
+[advisories]
+ignore = [
+    # rsa 0.9.10: Marvin Attack: potential key recovery through timing sidechannels
+    # via sqlx-mysql <- sqlx <- sea-orm
+    # Marvin timing attack; no fixed rsa release. Only used for MySQL auth; services connect
+    # to PostgreSQL only.
+    "RUSTSEC-2023-0071",
+    # protobuf 2.28.0: Crash due to uncontrolled recursion in protobuf crate
+    # via prometheus
+    # Recursion crash when parsing protobuf; prometheus only encodes metrics. Fixed by
+    # prometheus 0.14.
+    "RUSTSEC-2024-0437",
+    # h2 0.3.27: h2 unbounded empty DATA frames
+    # via actix-http <- actix-prost
+    # HTTP/2 empty DATA frame DoS; no h2 0.3.x fix (actix-http 3 and reqwest 0.11 need h2
+    # 0.3). actix serves HTTP/2 only over TLS or auto-h2c, which no service binds; reqwest
+    # 0.11 only calls configured endpoints; tonic uses the patched h2 0.4.
+    "RUSTSEC-2026-0258",
+    # thrift 0.17.0: Unbounded memory allocation in `thrift` binary protocol `read_bytes`
+    # via opentelemetry-jaeger <- blockscout-service-launcher
+    # Unbounded allocation when decoding thrift; the unmaintained opentelemetry-jaeger
+    # exporter only encodes spans. Goes away when tracing moves to OTLP.
+    "RUSTSEC-2026-0435",
+    # actix-files 0.6.10: Hidden file disclosure through Windows short names
+    # via blockscout-endpoint-swagger
+    # Windows-only (8.3 short names); services run on Linux. Fixed in actix-files 0.7.
+    "RUSTSEC-2026-0443",
+    # libsqlite3-sys 0.30.1: `libsqlite3-sys` via C SQLite CVE-2026-119375
+    # via sqlx-sqlite <- sqlx <- sea-orm
+    # Bundled SQLite C library CVE. SQLite is only used for in-memory test databases;
+    # production uses PostgreSQL.
+    "RUSTSEC-2026-0459",
+    # cookie 0.16.2: Private cookie nonces can repeat in processes that fork
+    # via actix-web
+    # Private cookie nonces can repeat after fork; actix-web 4 pins cookie 0.16 and no
+    # service uses private cookie jars.
+    "RUSTSEC-2026-0594",
+]

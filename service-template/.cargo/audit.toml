@@ -1,0 +1,38 @@
+# cargo audit ignore list for service-template, enforced by .github/workflows/cargo-audit.yml.
+# Every entry below has no semver-compatible fix. Remove it once the dependency
+# that pulls it in is upgraded.
+
+[advisories]
+ignore = [
+    # rsa 0.9.10: Marvin Attack: potential key recovery through timing sidechannels
+    # via sqlx-mysql <- sqlx <- sea-orm
+    # Marvin timing attack; no fixed rsa release. Only used for MySQL auth; services connect
+    # to PostgreSQL only.
+    "RUSTSEC-2023-0071",
+    # h2 0.3.27: h2 unbounded empty DATA frames
+    # via actix-http <- actix-prost
+    # HTTP/2 empty DATA frame DoS; no h2 0.3.x fix (actix-http 3 and reqwest 0.11 need h2
+    # 0.3). actix serves HTTP/2 only over TLS or auto-h2c, which no service binds; reqwest
+    # 0.11 only calls configured endpoints; tonic uses the patched h2 0.4.
+    "RUSTSEC-2026-0258",
+    # crypto-bigint 0.5.5: Multiple timing variability issues in operations intended to be constant-time
+    # via elliptic-curve <- ethers-core <- actix-prost-convert-trait
+    # Timing variability in constant-time ops, fixed only in 0.7. Matters for secret-key
+    # operations; no service signs with elliptic-curve keys.
+    "RUSTSEC-2026-0387",
+    # thrift 0.17.0: Unbounded memory allocation in `thrift` binary protocol `read_bytes`
+    # via opentelemetry-jaeger <- blockscout-service-launcher
+    # Unbounded allocation when decoding thrift; the unmaintained opentelemetry-jaeger
+    # exporter only encodes spans. Goes away when tracing moves to OTLP.
+    "RUSTSEC-2026-0435",
+    # libsqlite3-sys 0.30.1: `libsqlite3-sys` via C SQLite CVE-2026-119375
+    # via sqlx-sqlite <- sqlx <- sea-orm
+    # Bundled SQLite C library CVE. SQLite is only used for in-memory test databases;
+    # production uses PostgreSQL.
+    "RUSTSEC-2026-0459",
+    # cookie 0.16.2: Private cookie nonces can repeat in processes that fork
+    # via actix-web
+    # Private cookie nonces can repeat after fork; actix-web 4 pins cookie 0.16 and no
+    # service uses private cookie jars.
+    "RUSTSEC-2026-0594",
+]

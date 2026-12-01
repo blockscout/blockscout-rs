@@ -1,0 +1,38 @@
+# cargo audit ignore list for smart-contract-verifier, enforced by .github/workflows/cargo-audit.yml.
+# Every entry below has no semver-compatible fix. Remove it once the dependency
+# that pulls it in is upgraded.
+
+[advisories]
+ignore = [
+    # quick-xml 0.24.1: Quadratic run time when checking a start tag for duplicate attribute names
+    # via direct dependency
+    # Parser issue; quick-xml is only used to serialize (quick_xml::se). Fixed in 0.41 (API
+    # changes).
+    "RUSTSEC-2026-0194",
+    # quick-xml 0.24.1: Unbounded namespace-declaration allocation in `NsReader` enables memory-exhaustion denial of service
+    # via direct dependency
+    # Parser issue (NsReader); quick-xml is only used to serialize (quick_xml::se). Fixed in
+    # 0.41 (API changes).
+    "RUSTSEC-2026-0195",
+    # h2 0.3.27: h2 unbounded empty DATA frames
+    # via reqwest
+    # HTTP/2 empty DATA frame DoS; no h2 0.3.x fix (actix-http 3 and reqwest 0.11 need h2
+    # 0.3). actix serves HTTP/2 only over TLS or auto-h2c, which no service binds; reqwest
+    # 0.11 only calls configured endpoints; tonic uses the patched h2 0.4.
+    "RUSTSEC-2026-0258",
+    # crypto-bigint 0.5.5: Multiple timing variability issues in operations intended to be constant-time
+    # via elliptic-curve <- k256 <- alloy-primitives <- alloy-core
+    # Timing variability in constant-time ops, fixed only in 0.7. Matters for secret-key
+    # operations; no service signs with elliptic-curve keys.
+    "RUSTSEC-2026-0387",
+    # thrift 0.17.0: Unbounded memory allocation in `thrift` binary protocol `read_bytes`
+    # via opentelemetry-jaeger <- blockscout-service-launcher
+    # Unbounded allocation when decoding thrift; the unmaintained opentelemetry-jaeger
+    # exporter only encodes spans. Goes away when tracing moves to OTLP.
+    "RUSTSEC-2026-0435",
+    # cookie 0.16.2: Private cookie nonces can repeat in processes that fork
+    # via actix-web
+    # Private cookie nonces can repeat after fork; actix-web 4 pins cookie 0.16 and no
+    # service uses private cookie jars.
+    "RUSTSEC-2026-0594",
+]

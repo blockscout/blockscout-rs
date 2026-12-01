@@ -1,0 +1,66 @@
+on:
+  push:
+    branches:
+      - 'main'
+    paths:
+      - '**/Cargo.lock'
+      - '**/Cargo.toml'
+      - '**/_Cargo.toml'
+      - '**/.cargo/audit.toml'
+      - .github/workflows/cargo-audit.yml
+  pull_request:
+    paths:
+      - '**/Cargo.lock'
+      - '**/Cargo.toml'
+      - '**/_Cargo.toml'
+      - '**/.cargo/audit.toml'
+      - .github/workflows/cargo-audit.yml
+  # New advisories are published independently of our changes, so audit main daily as well.
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+name: Security audit (cargo audit)
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Audit dependencies against RustSec
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      # Every service is a separate workspace with its own lockfile. cargo audit runs from
+      # the service directory so it picks up the service's `.cargo/audit.toml` ignore list.
+      # Only vulnerabilities fail the job; unmaintained, unsound and yanked crates are warnings.
+      - name: Audit service lockfiles
+        run: |
+          set -uo pipefail
+          failed=()
+          {
+            echo "| Service | Result |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for lock in $(git ls-files -- ':(glob)*/Cargo.lock'); do
+            dir=$(dirname "$lock")
+            echo "::group::$dir"
+            if (cd "$dir" && cargo audit); then
+              echo "| $dir | :white_check_mark: |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "| $dir | :x: |" >> "$GITHUB_STEP_SUMMARY"
+              failed+=("$dir")
+            fi
+            echo "::endgroup::"
+          done
+          if [ ${#failed[@]} -gt 0 ]; then
+            echo "::error::Vulnerable dependencies in: ${failed[*]}"
+            exit 1
+          fi
