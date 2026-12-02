@@ -9,8 +9,8 @@ use blockscout_service_launcher::{
     tracing::{JaegerSettings, TracingSettings},
 };
 use serde::Deserialize;
-use serde_with::{serde_as, DisplayFromStr};
-use std::collections::HashMap;
+use serde_with::{serde_as, DisplayFromStr, DurationSeconds};
+use std::{collections::HashMap, time::Duration};
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +28,8 @@ pub struct Settings {
     pub verifier: VerifierSettings,
     #[serde(default)]
     pub sourcify: SourcifySettings,
+    #[serde(default)]
+    pub sourcify_import: SourcifyImportSettings,
     #[serde(default)]
     pub verifier_alliance_database: VerifierAllianceDatabaseSettings,
     // Optional verifier alliance database read-only replica.
@@ -76,6 +78,37 @@ impl Default for SourcifySettings {
     }
 }
 
+/// Limits on the Sourcify import (Sourcify's verify-from-Etherscan endpoint)
+/// that `SearchAllSources` starts when no source is found anywhere else.
+#[serde_as]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SourcifyImportSettings {
+    pub enabled: bool,
+    /// Imports allowed to run at the same time; searches beyond it skip the import.
+    pub max_concurrent: usize,
+    /// Imports allowed to start per minute; searches beyond it skip the import.
+    pub max_per_minute: u32,
+    /// Upper bound on a single import, in seconds.
+    #[serde_as(as = "DurationSeconds<u64>")]
+    pub timeout: Duration,
+    /// How long, in seconds, an address is not imported again after an attempt.
+    #[serde_as(as = "DurationSeconds<u64>")]
+    pub negative_cache_ttl: Duration,
+}
+
+impl Default for SourcifyImportSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_concurrent: 5,
+            max_per_minute: 60,
+            timeout: Duration::from_secs(30),
+            negative_cache_ttl: Duration::from_secs(600),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct VerifierAllianceDatabaseSettings {
@@ -110,6 +143,7 @@ impl Settings {
                 probe_url: false,
             },
             sourcify: Default::default(),
+            sourcify_import: Default::default(),
             verifier_alliance_database: Default::default(),
             verifier_alliance_replica_database: Default::default(),
             authorized_keys: Default::default(),

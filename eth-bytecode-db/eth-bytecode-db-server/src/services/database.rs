@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: LicenseRef-Blockscout
 
+use super::SourcifyImporter;
 use crate::{
     proto::{
         database_server::Database, AllianceStats, BatchSearchEventDescriptionsRequest,
         BatchSearchEventDescriptionsResponse, BytecodeType, GetAllianceStatsRequest,
         SearchAllSourcesRequest, SearchAllSourcesResponse, SearchAllianceSourcesRequest,
         SearchEventDescriptionsRequest, SearchEventDescriptionsResponse, SearchSourcesRequest,
-        SearchSourcesResponse, SearchSourcifySourcesRequest, Source, VerifyResponse,
+        SearchSourcesResponse, SearchSourcifySourcesRequest, Source,
     },
-    types::{BytecodeTypeWrapper, EventDescriptionWrapper, SourceWrapper, VerifyResponseWrapper},
+    types::{BytecodeTypeWrapper, EventDescriptionWrapper, SourceWrapper},
 };
 use alloy_primitives::B256;
 use amplify::Wrapper;
@@ -18,7 +19,6 @@ use blockscout_service_launcher::database::ReadWriteRepo;
 use eth_bytecode_db::{
     search::{self},
     verification,
-    verification::sourcify_from_etherscan,
 };
 use std::{str::FromStr, sync::Arc};
 use tracing::instrument;
@@ -26,13 +26,19 @@ use tracing::instrument;
 pub struct DatabaseService {
     pub client: verification::Client,
     pub sourcify_client: sourcify::Client,
+    sourcify_importer: SourcifyImporter,
 }
 
 impl DatabaseService {
-    pub fn new_arc(client: verification::Client, sourcify_client: sourcify::Client) -> Self {
+    pub fn new_arc(
+        client: verification::Client,
+        sourcify_client: sourcify::Client,
+        sourcify_importer: SourcifyImporter,
+    ) -> Self {
         Self {
             client,
             sourcify_client,
+            sourcify_importer,
         }
     }
 }
@@ -180,30 +186,17 @@ impl Database for DatabaseService {
             .unwrap_or_default()
             .flatten();
 
-        // Importing contracts from etherscan may be quite expensive operation.
+        // Importing contracts into sourcify from etherscan may be quite expensive operation.
         // For that reason, we try to use that approach only if no other sources have been found.
         if !only_local
             && eth_bytecode_db_sources.is_empty()
             && alliance_sources.is_empty()
             && sourcify_source.is_none()
         {
-            tracing::info!(
-                contract_address = contract_address,
-                chain_id = chain_id,
-                "no sources have been found neither in eth-bytecode-db, nor in verifier-alliance, nor in sourcify.\
-                Trying to verify from etherscan"
-            );
-            let verification_request = sourcify_from_etherscan::VerificationRequest {
-                address: contract_address.clone(),
-                chain: chain_id.clone(),
-            };
-            let result =
-                sourcify_from_etherscan::verify(self.client.clone(), verification_request).await;
-
-            if let Ok(source) = result {
-                let response: VerifyResponse = VerifyResponseWrapper::ok(source).into();
-                sourcify_source = response.source;
-            }
+            sourcify_source = self
+                .sourcify_importer
+                .import(&chain_id, &contract_address)
+                .await;
         }
 
         let response = SearchAllSourcesResponse {
