@@ -4,7 +4,7 @@
 //!
 //! The endpoint comes from the request, so the service must not be turned into a way to reach
 //! its own network: the host has to resolve to a public address, the connection goes to exactly
-//! the address that was checked, and redirects are not followed.
+//! the address that was checked rather than through a proxy, and redirects are not followed.
 
 use crate::stylus_sdk_rs::Error;
 use anyhow::Context;
@@ -38,6 +38,8 @@ pub(crate) async fn fetch(
     let not_public =
         || Error::BadRequest("rpc_endpoint must resolve to a public address".to_string());
     let mut client = reqwest::Client::builder()
+        // A proxy from the environment would resolve the host itself and bypass the check below.
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout);
     match url.host() {
@@ -169,13 +171,27 @@ fn is_public_v6(address: Ipv6Addr) -> bool {
         let [.., high, low] = segments;
         return is_public_v4(Ipv4Addr::from((u32::from(high) << 16) | u32::from(low)));
     }
-    let first = segments[0];
+    let [first, second, third, ..] = segments;
     !(address.is_loopback()
         || address.is_unspecified()
         || address.is_multicast()
-        // Unique local and link-local.
+        // IPv4-compatible (::/96, deprecated) carries an IPv4 address some stacks still route to.
+        || segments[..6] == [0; 6]
+        // Local-use NAT64 (64:ff9b:1::/48) translates to addresses chosen by the local network.
+        || (first == 0x64 && second == 0xff9b && third == 1)
+        // Discard-only (100::/64).
+        || segments[..4] == [0x100, 0, 0, 0]
+        // Teredo (2001::/32) and 6to4 (2002::/16) tunnel to an embedded IPv4 address.
+        || (first == 0x2001 && second == 0)
+        || first == 0x2002
+        // Benchmarking (2001:2::/48) and documentation (2001:db8::/32, 3fff::/20).
+        || (first == 0x2001 && second == 2 && third == 0)
+        || (first == 0x2001 && second == 0xdb8)
+        || (first == 0x3fff && second & 0xf000 == 0)
+        // Unique local, link-local and the deprecated site-local.
         || (first & 0xfe00) == 0xfc00
-        || (first & 0xffc0) == 0xfe80)
+        || (first & 0xffc0) == 0xfe80
+        || (first & 0xffc0) == 0xfec0)
 }
 
 #[cfg(test)]
@@ -205,6 +221,18 @@ mod tests {
             "::ffff:127.0.0.1",
             "64:ff9b::a00:1",
             "64:ff9b::7f00:1",
+            "::7f00:1",
+            "::a9fe:a9fe",
+            "64:ff9b:1::1:101:101",
+            "100::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "2002:a00:1::1",
+            "2002:101:101::1",
+            "2001:2::1",
+            "2001:db8::1",
+            "3fff::1",
+            "3fff:fff::1",
+            "fec0::1",
         ] {
             assert!(!is_public(address.parse().unwrap()), "{address} is public");
         }
@@ -212,6 +240,9 @@ mod tests {
             "1.1.1.1",
             "140.82.121.4",
             "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "2001:2:1::1",
+            "3fff:1000::1",
             "64:ff9b::101:101",
         ] {
             assert!(is_public(address.parse().unwrap()), "{address} is private");
