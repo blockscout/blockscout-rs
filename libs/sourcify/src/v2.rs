@@ -95,15 +95,18 @@ impl Client {
             "v2/verify/etherscan/{chain_id}/{}",
             ToHex::to_hex(&contract_address)
         ));
+        // Not retried: each submission makes Sourcify fetch the contract from
+        // Etherscan and recompile it, and consumes the Etherscan API quota.
         let response = self
-            .reqwest_client
+            .no_retry_reqwest_client
             .post(url)
             .json(&Body { api_key })
             .send()
             .await
             .map_err(map_middleware_error)?;
 
-        let submitted: SubmitResponse = process_v2_response(response).await?;
+        let submitted: SubmitResponse =
+            process_v2_response(response, self.max_response_size).await?;
         let job = self
             .poll_verification_job(&submitted.verification_id)
             .await?;
@@ -153,7 +156,8 @@ impl Client {
             return self.fetch_contract(chain_id, contract_address).await;
         }
 
-        let submitted: SubmitResponse = process_v2_response(response).await?;
+        let submitted: SubmitResponse =
+            process_v2_response(response, self.max_response_size).await?;
         let job = self
             .poll_verification_job(&submitted.verification_id)
             .await?;
@@ -174,7 +178,8 @@ impl Client {
                 .send()
                 .await
                 .map_err(map_middleware_error)?;
-            let job: VerificationJob = process_v2_response(response).await?;
+            let job: VerificationJob =
+                process_v2_response(response, self.max_response_size).await?;
             if job.is_job_completed {
                 return Ok(job);
             }
@@ -263,7 +268,8 @@ impl Client {
             .await
             .map_err(map_middleware_error)?;
 
-        let contract: ContractResponse = process_v2_response(response).await?;
+        let contract: ContractResponse =
+            process_v2_response(response, self.max_response_size).await?;
         VerifiedContract::from_response(chain_id.to_string(), contract_address, contract)
             .map_err(|err| Error::Sourcify(SourcifyError::InternalServerError(err)))
     }
@@ -386,16 +392,57 @@ fn map_middleware_error<E: CustomError>(error: reqwest_middleware::Error) -> Err
 /// Deserializes a successful (`2xx`) v2 response, or maps an error response onto
 /// the appropriate [`Error`], giving the flow's custom error type first crack at
 /// interpreting the `customCode`.
+///
+/// The body is read up to `max_size` bytes; a larger body is rejected without
+/// reading the rest of it.
 async fn process_v2_response<T: DeserializeOwned, E: CustomError>(
     response: Response,
+    max_size: usize,
 ) -> Result<T, Error<E>> {
     let status = response.status();
+    let body = read_body_limited::<E>(response, max_size).await?;
     if status.is_success() {
-        return Ok(response.json::<T>().await?);
+        return serde_json::from_slice::<T>(&body).map_err(|err| {
+            Error::Sourcify(SourcifyError::InternalServerError(format!(
+                "failed to decode sourcify response: {err}"
+            )))
+        });
     }
 
-    let body = response.text().await?;
-    Err(map_error_response::<E>(status, &body))
+    Err(map_error_response::<E>(
+        status,
+        &String::from_utf8_lossy(&body),
+    ))
+}
+
+/// Reads the response body, failing as soon as it is known to exceed `max_size`
+/// bytes: up front from `Content-Length`, or while streaming otherwise.
+///
+/// An oversized body is reported as [`SourcifyError::InternalServerError`], so
+/// callers that match on the error exhaustively need no new variant.
+async fn read_body_limited<E: CustomError>(
+    mut response: Response,
+    max_size: usize,
+) -> Result<Vec<u8>, Error<E>> {
+    let too_large = || {
+        Error::Sourcify(SourcifyError::InternalServerError(format!(
+            "sourcify response body exceeds the {max_size} bytes limit"
+        )))
+    };
+
+    let declared_size = response.content_length();
+    if declared_size.is_some_and(|size| size > max_size as u64) {
+        return Err(too_large());
+    }
+
+    let mut body = Vec::with_capacity(declared_size.unwrap_or_default() as usize);
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > max_size {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Maps a non-success v2 response body onto an [`Error`].

@@ -11,8 +11,8 @@ use crate::{
         vyper_verifier_actix::route_vyper_verifier, vyper_verifier_server::VyperVerifierServer,
     },
     services::{
-        DatabaseService, HealthService, SolidityVerifierService, SourcifyVerifierService,
-        VerifierAllianceService, VyperVerifierService,
+        DatabaseService, HealthService, SolidityVerifierService, SourcifyImporter,
+        SourcifyVerifierService, VerifierAllianceService, VyperVerifierService,
     },
     settings::Settings,
 };
@@ -128,7 +128,23 @@ pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
         .map_err(|err| anyhow::anyhow!(err))?
         .max_retries(settings.sourcify.max_retries)
         .build();
-    let database = Arc::new(DatabaseService::new_arc(client.clone(), sourcify_client));
+    // Sourcify imports go through their own verifier client with automatic
+    // retries disabled, so that one admitted import makes one verifier request.
+    // The import saves only to eth-bytecode-db, so no alliance database is needed.
+    let sourcify_import_client = Client::new_arc(
+        client.db_client.clone(),
+        settings.verifier.http_url.to_string(),
+        0,
+        false,
+    )
+    .await?;
+    let sourcify_importer =
+        SourcifyImporter::new(&settings.sourcify_import, sourcify_import_client);
+    let database = Arc::new(DatabaseService::new_arc(
+        client.clone(),
+        sourcify_client,
+        sourcify_importer,
+    ));
 
     let authorized_keys: HashSet<_> = settings
         .authorized_keys
