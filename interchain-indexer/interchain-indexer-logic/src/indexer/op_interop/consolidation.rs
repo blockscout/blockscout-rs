@@ -31,6 +31,19 @@ use super::{
     version::OpInteropEvent,
 };
 
+/// Whether a relay beside proof of expiry is an anomaly: an on-chain
+/// `MessageExpired` beside a relay (the protocol makes it impossible), or a
+/// relay whose block time is after the source's deadline (invalid by the
+/// window). A valid relay (`relay_time <= deadline`) beside only the clock
+/// fact is the race the expiry job is designed for, not an anomaly.
+fn expired_and_relayed(
+    onchain: bool,
+    relay_time: chrono::NaiveDateTime,
+    deadline: Option<chrono::NaiveDateTime>,
+) -> bool {
+    onchain || deadline.is_some_and(|deadline| relay_time > deadline)
+}
+
 /// `consolidate` never returns `Err`: an `Err` here stalls maintenance for the
 /// whole bridge on every cycle, so every conversion that can fail is done at
 /// ingestion (`events::log_ref`, `events::classify_chain`).
@@ -43,7 +56,7 @@ use super::{
 /// | none | any | not ready: the source chain is always configured, so its `SentMessage` can still arrive |
 /// | all retracted | any | `invalidated`, flushed and kept |
 /// | an active one | none active | `initiated`, flushed and kept |
-/// | active, confirmed | none active, and the entry's clock fact is past the deadline | `expired`, flushed and evicted |
+/// | active, confirmed | none active, and the entry's clock fact is past the deadline, or the entry holds a confirmed on-chain `MessageExpired` | `expired`, flushed and evicted |
 /// | active, confirmed | active, confirmed | `completed`, flushed and evicted |
 /// | active | active, one of them provisional | `pending_finality`, flushed and kept |
 ///
@@ -103,14 +116,27 @@ impl Consolidate for Message {
         let payload = classify(source.sender, source.target, &source.message);
 
         // A relay was read although the entry holds proof of expiry (the
-        // clock fact, or an on-chain `MessageExpired`): the relay arrived
-        // after the job's gate, or the gate was unsound, or the protocol was
-        // violated. The message completes (the relay is in the entry); counted
-        // once, by the completing consolidation.
+        // clock fact, or an on-chain `MessageExpired`). The message completes
+        // (the relay is in the entry). It is an anomaly only when the relay is
+        // invalid by the window (block time after the deadline) or the proof
+        // is on-chain; a valid relay beside only the clock fact is the race
+        // the job is designed for, and the relay wins silently. Counted once,
+        // by the completing consolidation.
         if is_final
             && status == MessageStatus::Completed
             && lifecycle::status(&source_views, &[], evidence) == Some(MessageStatus::Expired)
+            && let Some(relay) = destination
+            && expired_and_relayed(
+                self.expired_onchain.is_some(),
+                relay.log.block_timestamp,
+                source.expiry_deadline,
+            )
         {
+            let cause = if self.expired_onchain.is_some() {
+                "an on-chain MessageExpired, which the protocol makes impossible beside a relay"
+            } else {
+                "a relay executed after the expiry deadline"
+            };
             metrics::OP_INTEROP_LEG_CONFLICTS_TOTAL
                 .with_label_values(&[key.bridge_id.to_string().as_str(), "expired_and_relayed"])
                 .inc();
@@ -119,9 +145,9 @@ impl Consolidate for Message {
                 message_id = key.message_id,
                 message_hash = %source.message_hash,
                 src_tx_hash = %source.log.transaction_hash,
-                dst_tx_hash = ?destination.map(|destination| destination.log.transaction_hash),
-                "OP interop message has a relay although it holds proof of expiry (the clock \
-                 fact or an on-chain MessageExpired); the message completes"
+                dst_tx_hash = %relay.log.transaction_hash,
+                cause,
+                "OP interop message has a relay beside proof of expiry; the message completes"
             );
         }
 
@@ -1786,11 +1812,26 @@ mod tests {
     }
 
     #[test]
+    fn test_expired_and_relayed_branches() {
+        let deadline = Some(utc(1_000));
+        // On-chain proof beside a relay: always an anomaly.
+        assert!(expired_and_relayed(true, utc(900), deadline));
+        assert!(expired_and_relayed(true, utc(900), None));
+        // Clock fact only: a relay after the deadline is invalid.
+        assert!(expired_and_relayed(false, utc(1_001), deadline));
+        // A valid relay (at or before the deadline) is the designed race.
+        assert!(!expired_and_relayed(false, utc(1_000), deadline));
+        assert!(!expired_and_relayed(false, utc(999), deadline));
+        // No deadline and no on-chain proof: nothing to compare.
+        assert!(!expired_and_relayed(false, utc(1_001), None));
+    }
+
+    #[test]
     fn test_consolidate_relay_beside_a_clock_fact_completes() {
         let mut message = expiring(OpInteropEventState::Confirmed, 1_000_001);
         message.destinations = vec![fixture_destination()];
 
-        // The anomaly path (`expired_and_relayed`) runs; its counter is not
+        // The relay is valid or not by the fixture's times; the counter is not
         // asserted: it is process-wide (`.memory-bank/rules/testing.md`).
         check(
             &message,

@@ -17,6 +17,13 @@
 //! deadline is strictly before `ts(F)` and which has no relay is therefore
 //! past its deadline for good.
 //!
+//! Catch-up covers only `[start_block(d), F]`, and a valid relay has
+//! `exec_ts >= init_ts`. So candidates are bounded by `init_timestamp >=
+//! floor_time(d)`, the block time of `start_block(d)`: a message sent earlier
+//! could have been relayed below the scan floor, in a block never read, and
+//! stays `initiated`. `F` is loaded before the failure check because the
+//! driver records a failed range before it raises the frontier.
+//!
 //! # Why the job writes through the buffer
 //!
 //! The status is a fold over the entry's legs (`lifecycle::status`), and the
@@ -45,7 +52,7 @@ use crate::{
 };
 
 use super::{
-    indexer::RunContext,
+    indexer::{ChainProgress, RunContext},
     metrics::{OP_INTEROP_EXPIRY_ERRORS_TOTAL, OP_INTEROP_MESSAGES_EXPIRED_TOTAL},
     types::{ClockExpiry, Message},
 };
@@ -145,7 +152,20 @@ pub(super) async fn expire_chain_in_batches(
 ) -> Result<ExpiryOutcome, ExpiryError> {
     let bridge_id = ctx.bridge_id;
 
-    // 1. Gate.
+    // 1. The frontier is read BEFORE the gate's failure check. The driver
+    // records a failed range first and raises `sweep_frontier` only after
+    // that; reading the failure totals first and the frontier second could see
+    // "no failure" and then a frontier raised past a failure recorded in
+    // between. With the frontier first, any failure of a block at or below the
+    // loaded `F` is already recorded when the totals are read.
+    let Some(progress) = ctx.progress.get(&chain_id) else {
+        return Ok(ExpiryOutcome::Gated);
+    };
+    let frontier = progress
+        .sweep_frontier
+        .load(std::sync::atomic::Ordering::SeqCst);
+
+    // 2. Gate.
     if !destination_is_complete(ctx, chain_id)
         .await
         .map_err(at("gate"))?
@@ -157,18 +177,12 @@ pub(super) async fn expire_chain_in_batches(
         );
         return Ok(ExpiryOutcome::Gated);
     }
-    let Some(progress) = ctx.progress.get(&chain_id) else {
-        return Ok(ExpiryOutcome::Gated);
-    };
-    let frontier = progress
-        .sweep_frontier
-        .load(std::sync::atomic::Ordering::SeqCst);
     if frontier == 0 {
         return Ok(ExpiryOutcome::Gated);
     }
 
-    // 2. The frontier's time.
-    let Some(frontier_time) = frontier_timestamp(ctx, chain_id, frontier)
+    // 3. The frontier's time, and the scan floor's time.
+    let Some(frontier_time) = block_time(ctx, chain_id, frontier)
         .await
         .map_err(at("head"))?
     else {
@@ -180,8 +194,19 @@ pub(super) async fn expire_chain_in_batches(
         );
         return Ok(ExpiryOutcome::Gated);
     };
+    let Some(floor_time) = floor_time(ctx, chain_id, progress)
+        .await
+        .map_err(at("head"))?
+    else {
+        tracing::debug!(
+            bridge_id,
+            chain_id,
+            "OP interop expiry: the destination node has no start block"
+        );
+        return Ok(ExpiryOutcome::Gated);
+    };
 
-    // 3. Batches.
+    // 4. Batches.
     let key_bridge_id = i16::try_from(bridge_id)
         .context("bridge_id out of range")
         .map_err(at("select"))?;
@@ -191,7 +216,7 @@ pub(super) async fn expire_chain_in_batches(
     };
     let mut expired_total = 0u64;
     loop {
-        let ids = select_due(ctx, chain_id, frontier_time, batch)
+        let ids = select_due(ctx, chain_id, floor_time, frontier_time, batch)
             .await
             .map_err(at("select"))?;
         if ids.is_empty() {
@@ -246,7 +271,7 @@ pub(super) async fn expire_chain_in_batches(
         }
     }
 
-    // 4. Report.
+    // 5. Report.
     if expired_total > 0 {
         OP_INTEROP_MESSAGES_EXPIRED_TOTAL
             .with_label_values(&[&bridge_id.to_string(), &chain_id.to_string()])
@@ -294,19 +319,15 @@ async fn destination_is_complete(ctx: &RunContext, chain_id: i64) -> Result<bool
     Ok(CatchupProgress::compute(chain.start_block, cursors).catchup_complete(failed_blocks))
 }
 
-/// The block time of `frontier` on the destination's provider, as naive UTC;
+/// The block time of `block` on the destination's provider, as naive UTC;
 /// `None` when the node has no such block.
-async fn frontier_timestamp(
-    ctx: &RunContext,
-    chain_id: i64,
-    frontier: u64,
-) -> Result<Option<NaiveDateTime>> {
+async fn block_time(ctx: &RunContext, chain_id: i64, block: u64) -> Result<Option<NaiveDateTime>> {
     let chain = ctx
         .chains
         .iter()
         .find(|chain| chain.chain_id == chain_id)
         .with_context(|| format!("chain {chain_id} is not configured"))?;
-    let Some(seconds) = block_timestamp(&chain.provider, frontier).await? else {
+    let Some(seconds) = block_timestamp(&chain.provider, block).await? else {
         return Ok(None);
     };
     let seconds = i64::try_from(seconds).context("block timestamp does not fit i64")?;
@@ -315,36 +336,71 @@ async fn frontier_timestamp(
     Ok(Some(time.naive_utc()))
 }
 
-/// The ids of up to `limit` `initiated` messages to `chain_id` whose stored
-/// deadline is strictly before `frontier_time`. `init_timestamp` is naive UTC
+/// The block time of the destination's configured `start_block`, cached for
+/// the life of the run; `None` (not cached) when the node has no such block.
+async fn floor_time(
+    ctx: &RunContext,
+    chain_id: i64,
+    progress: &ChainProgress,
+) -> Result<Option<NaiveDateTime>> {
+    if let Some(time) = progress.floor_time.get() {
+        return Ok(Some(*time));
+    }
+    let start_block = ctx
+        .chains
+        .iter()
+        .find(|chain| chain.chain_id == chain_id)
+        .with_context(|| format!("chain {chain_id} is not configured"))?
+        .start_block;
+    let Some(time) = block_time(ctx, chain_id, start_block).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        *progress.floor_time.get_or_init(|| async { time }).await,
+    ))
+}
+
+/// The ids of up to `limit` `initiated` messages to `chain_id` sent at or
+/// after `floor_time` whose stored deadline is strictly before
+/// `frontier_time`. `init_timestamp` is naive UTC
 /// and so is `frontier_time`; the deadline is stored in `extra` as RFC 3339
 /// with a `Z`, so it is compared as a UTC `timestamptz`. Counted rows
 /// (`stats_processed > 0`) are never touched. Oldest first.
 async fn select_due(
     ctx: &RunContext,
     chain_id: i64,
+    floor_time: NaiveDateTime,
     frontier_time: NaiveDateTime,
     limit: u64,
 ) -> Result<Vec<i64>> {
+    // No index of its own (ADR-023): the scan walks the bridge's messages by
+    // send time. The status is a literal, not a bind parameter, so a future
+    // partial index on status can serve this select: the planner proves a
+    // partial-index predicate only against constants.
+    let sql = format!(
+        r"SELECT id
+FROM crosschain_messages
+WHERE bridge_id = $1
+  AND dst_chain_id = $2
+  AND status = '{initiated}'
+  AND stats_processed = 0
+  AND init_timestamp >= $3
+  AND init_timestamp < $4
+  AND (protocol_metadata #>> '{{op_interop,expiry_deadline}}')::timestamptz < $5
+ORDER BY init_timestamp, id
+LIMIT $6",
+        initiated = MessageStatus::Initiated.to_value()
+    );
     let rows = ctx
         .db
         .db
         .query_all(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            r"SELECT id
-FROM crosschain_messages
-WHERE bridge_id = $1
-  AND dst_chain_id = $2
-  AND status::text = $3
-  AND stats_processed = 0
-  AND init_timestamp < $4
-  AND (protocol_metadata #>> '{op_interop,expiry_deadline}')::timestamptz < $5
-ORDER BY init_timestamp, id
-LIMIT $6",
+            sql,
             [
                 ctx.bridge_id.into(),
                 chain_id.into(),
-                MessageStatus::Initiated.to_value().into(),
+                floor_time.into(),
                 frontier_time.into(),
                 frontier_time.and_utc().into(),
                 i64::try_from(limit)
@@ -464,6 +520,8 @@ mod tests {
     const WINDOW: i64 = 604_800;
     const DEADLINE: i64 = SEND_TS + WINDOW;
     const FRONTIER: u64 = 895_701;
+    /// The block time of the destination's `start_block` (1) in `stand`.
+    const FLOOR_TS: i64 = SEND_TS - 1000;
 
     fn utc(secs: i64) -> NaiveDateTime {
         DateTime::from_timestamp(secs, 0).unwrap().naive_utc()
@@ -489,6 +547,7 @@ mod tests {
             chain.start_block = 1;
         }
         mock.set_block_timestamp(FRONTIER, frontier_ts as u64);
+        mock.set_block_timestamp(1, FLOOR_TS as u64);
         ctx.progress[&DESTINATION]
             .sweep_frontier
             .store(FRONTIER, std::sync::atomic::Ordering::SeqCst);
@@ -688,6 +747,57 @@ mod tests {
         assert!(!entry_is_hot(&stand).await, "evicted from the hot tier");
         assert_eq!(pending_count(&stand.db).await, 0, "and from the cold tier");
         assert_eq!(row.stats_processed, 0, "expired is never counted");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_expiry_messages_sent_before_the_scan_floor_stay_initiated() {
+        // Sent one second before the start block's time: a relay below the
+        // scan floor could not have been read, so it never expires.
+        let before = stand("op_expiry_floor_before", DEADLINE + 1).await;
+        feed_send(&before).await;
+        before.mock.set_block_timestamp(1, SEND_TS as u64 + 1);
+        assert_eq!(
+            expire_chain(&before.ctx, DESTINATION).await.unwrap(),
+            expired(0)
+        );
+        assert_untouched(&before).await;
+
+        // Sent exactly at the start block's time: bounded, expires.
+        let at = stand("op_expiry_floor_at", DEADLINE + 1).await;
+        feed_send(&at).await;
+        at.mock.set_block_timestamp(1, SEND_TS as u64);
+        assert_eq!(
+            expire_chain(&at.ctx, DESTINATION).await.unwrap(),
+            expired(1)
+        );
+        assert_eq!(
+            message_0(&at.db).await.unwrap().status,
+            MessageStatus::Expired
+        );
+
+        // The floor is cached for the run: a later change is not seen.
+        at.mock.set_block_timestamp(1, SEND_TS as u64 + 5);
+        assert_eq!(
+            at.ctx.progress[&DESTINATION].floor_time.get().copied(),
+            Some(utc(SEND_TS))
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_expiry_a_missing_start_block_gates() {
+        let mut stand = stand("op_expiry_floor_missing", DEADLINE + 1).await;
+        feed_send(&stand).await;
+        // The node has no block 2.
+        for chain in &mut stand.ctx.chains {
+            chain.start_block = 2;
+        }
+        assert_eq!(
+            expire_chain(&stand.ctx, DESTINATION).await.unwrap(),
+            ExpiryOutcome::Gated
+        );
+        assert_untouched(&stand).await;
     }
 
     #[tokio::test]

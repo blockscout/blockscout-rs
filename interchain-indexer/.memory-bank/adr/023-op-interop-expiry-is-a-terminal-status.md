@@ -42,9 +42,17 @@ the channel that attaches late evidence to an already-stored message.
    applies only to messages read afterwards.
 3. **The gate.** For a destination `d`, the job acts only when `d`'s catch-up
    is complete with no open failed block, and then reads the timestamp of the
-   block `F` = `ChainProgress.sweep_frontier`. A message expires when its
-   deadline is strictly before `ts(F)`: a relay at exactly the deadline is
-   still valid. This is sound because every destination block at or below `F`
+   block `F` = `ChainProgress.sweep_frontier` (loaded before the failure
+   check, see the "not closed" list). A message expires when its deadline is
+   strictly before `ts(F)`: a relay at exactly the deadline is still valid.
+   Candidates are bounded below by the scan floor: only messages with
+   `init_timestamp >= floor_time(d)` are considered, where `floor_time(d)` is
+   the block timestamp of `d`'s configured `start_block` (fetched once per run
+   and cached). Catch-up covers only `[start_block(d), F]`, and a valid relay
+   has `exec_ts >= init_ts`, so a message sent before `floor_time(d)` could
+   have been relayed below the scan floor, in a block never read; it stays
+   `initiated`, the conservative choice. A candidate sent at or after
+   `floor_time(d)` can only have been relayed at or after it. This is sound because every destination block at or below `F`
    was read by the confirmed stream (realtime up to `F`, catch-up below the
    realtime start, no failure still open), and `F` is raised only after the
    buffer actions of those batches. A valid relay (`exec_ts <= ts(F)`) is
@@ -63,7 +71,7 @@ the channel that attaches late evidence to an already-stored message.
 
    | Situation | Result |
    | --- | --- |
-   | A relay is already in the entry (read, not flushed) | The fold sees it: `completed` or `pending_finality`, never `expired`; the completing consolidation reports `expired_and_relayed` |
+   | A relay is already in the entry (read, not flushed) | The fold sees it: `completed` or `pending_finality`, never `expired`; the relay wins, and `expired_and_relayed` is reported only for an anomaly (decision 10) |
    | An `initiated` flush arrives after `expired` (a rescan of the source block) | The terminal guard keeps `expired`; the fresh source-only entry is not selected again, because the row is no longer `initiated` |
    | Ingestion or maintenance runs during the job | `alter_existing_durably` holds the maintenance lock; the job serializes with them |
    | A crash between the alter and the flush | The fact is persisted with the entry; the next tick finds the row still `initiated`, re-applies and flushes |
@@ -109,8 +117,14 @@ the channel that attaches late evidence to an already-stored message.
    (`evidence_only`). An entry that also holds a relay is patched but kept.
 10. **A protocol-impossible `MessageExpired` for a `completed` message** is
     attached to `extra` and the status stays: the terminal guard and the fold
-    both keep `completed`, and the completing consolidation reports
-    `expired_and_relayed`.
+    both keep `completed`. In the usual order (relay, eviction, then
+    `MessageExpired`) the fact arrives in a fresh entry and is attached to
+    `extra` through the channel with no metric. Only a fact that meets a relay
+    inside one entry is counted as `expired_and_relayed`, and only when it is
+    an anomaly: an on-chain proof beside a relay, or a relay whose block time
+    is after the deadline. A valid relay (block time at or before the
+    deadline) beside only the clock fact is the race the job is designed for;
+    the relay wins silently.
 
 ## Alternatives Considered
 
@@ -165,16 +179,57 @@ the channel that attaches late evidence to an already-stored message.
   - no expiry towards a destination with an unfinished catch-up or any open
     failure (delayed, never wrong);
   - a source never indexed (below the scan floor) leaves its late entry in
-    `pending_messages` forever, as a relay-only entry does today;
+    `pending_messages` forever, as a relay-only entry does today; so do late
+    events for a message whose send was skipped (the destination is not
+    configured for the bridge);
+  - a message sent before the destination's `start_block` time stays
+    `initiated` (decision 3);
+  - the catch-up variant of the failure-ledger race: a partially failing
+    **last** catch-up batch whose successful lower blocks let a maintenance
+    cycle move the checkpoint's catch-up cursor below `start_block` before the
+    driver writes the failure row. A millisecond window, the class described in
+    the gotcha "A Checkpoint Certifies Scanning, Not Correctness". The
+    stream's own completion mark (`persist_catchup_complete`) runs only after
+    the last yielded batch is handled, so it does not race. The realtime
+    variant is closed by loading `F` before the failure totals;
   - a changed window applies to messages read afterwards;
   - on a database with old unrelayed messages, they all expire on the first
     tick after deployment;
   - the frontend must show `expired` before the backend is deployed (ADR-021
-    decision 8; no runtime switch, decided).
+    decision 8; no runtime switch, decided; already there, keep);
+  - rollout: the exporter contract kind (`undelivered_message_exporter`) is
+    required in every OP bridge config, and startup fails without it; ranges
+    indexed before this change need a rescan to pick up `MessageExpired`,
+    `RefundETH` and `UndeliveredMessageExported`.
 
 ### Neutral
 
 - Messages stored before this change have no deadline and never expire.
+- **The job's select has no index of its own**, by decision. Without one
+  the planner walks `crosschain_messages_bridge_ts_idx` over every message of
+  the bridge and filters the rest: measured on 2026-12-02 on the OP staging
+  set (50 077 messages, two chains), 67 ms per destination pass, about
+  1.3 ms per thousand messages of the bridge, once a minute per destination
+  (`expiry_check_interval_secs`). That is negligible at testnet volume and
+  grows linearly. The job is background work (it holds the maintenance lock
+  only for `alter_existing_durably`), so a slowdown shows only as database
+  load: watch this select in Postgres monitoring (`pg_stat_statements`, the
+  slow-query log); it has a stable shape.
+- **When an index is needed**, add it in a later change as an index over
+  open messages: `(bridge_id, dst_chain_id, init_timestamp) WHERE status NOT
+  IN ('completed', 'failed', 'expired')`. It holds no `expired` or
+  `completed` rows, and it covers a later non-terminal status the job selects
+  (for example `relayable`) with no change, because the select names its
+  statuses as literals and the planner proves `status IN (…)` implies the
+  predicate (checked on PostgreSQL 16.4 on 2026-12-02, including a value added
+  after the index). Only a new terminal value would be appended to the list.
+  It cannot ship in the same change that adds `expired`: PostgreSQL forbids
+  using an enum value in the transaction that added it to an existing type,
+  which is the upgrade path from a database without the OP migration (a fresh
+  database does not show it, because there the type is created in the same
+  transaction; `rules/database.md`, "Adding a value", item 1). A later change
+  can add it, in the same migration as a new status value if needed, since it
+  names only values committed earlier.
 
 ## Enforcement
 
@@ -184,7 +239,10 @@ the channel that attaches late evidence to an already-stored message.
   `test_expiry_a_rescan_keeps_expired_and_is_not_reselected`,
   `test_expiry_scope_and_the_no_entry_fallback`,
   `test_expiry_a_head_error_changes_nothing_and_recovers`,
-  `test_expiry_window_setting_flows_into_the_deadline`.
+  `test_expiry_window_setting_flows_into_the_deadline`,
+  `test_expiry_messages_sent_before_the_scan_floor_stay_initiated`,
+  `test_expiry_a_missing_start_block_gates`.
+- `consolidation.rs`: `test_expired_and_relayed_branches`.
 - `lifecycle.rs`: `test_status_table_clock_expiry`,
   `test_status_table_onchain_expiry`.
 - `indexer.rs`: `test_late_message_expired_without_clock_expires_the_message`,

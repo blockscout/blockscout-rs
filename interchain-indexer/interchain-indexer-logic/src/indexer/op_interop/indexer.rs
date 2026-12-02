@@ -93,6 +93,10 @@ pub(super) struct ChainProgress {
     /// The end of the last realtime range that is fully handled: processed,
     /// its failures recorded. The sweep never looks above it.
     pub(super) sweep_frontier: AtomicU64,
+    /// The block time (naive UTC) of the chain's configured `start_block`,
+    /// the lower bound of what the confirmed stream's catch-up reads. Fetched
+    /// by the expiry job on first use; it never changes for the life of a run.
+    pub(super) floor_time: tokio::sync::OnceCell<chrono::NaiveDateTime>,
 }
 
 impl ChainProgress {
@@ -100,6 +104,7 @@ impl ChainProgress {
         Self {
             confirmed_reach: tokio::sync::Mutex::new(start),
             sweep_frontier: AtomicU64::new(start),
+            floor_time: tokio::sync::OnceCell::new(),
         }
     }
 
