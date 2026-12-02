@@ -163,7 +163,11 @@ fn relevant_data_until<R: Timespan>(
 /// `approximate_trailing_points` - number of trailing points to mark as approximate.
 ///
 /// `point_limit` - max interval [from, to]. If `from` or `to` are none,
-/// min or max date in DB are taken.
+/// min or max date in DB are taken. It is meant for ranges chosen by an API
+/// client, so when it is set, missing points are not filled before the first
+/// point stored for the chart (and nothing is filled for a chart without data).
+/// Otherwise a request with `from` centuries in the past would materialize a
+/// zero for every day up to the limit.
 ///
 /// Note: if some dates within interval `[from, to]` fall on the future, data points
 /// for these dates are not returned (makes sense, since it's future).
@@ -274,6 +278,9 @@ where
     // may contain points outside the range
     let db_data =
         get_raw_line_chart_data::<Resolution>(db, chart.id, from.clone(), to.clone()).await?;
+    // `db_data` starts with the last point at or before `from` when there is one,
+    // so a first point after `from` is the first point stored for the chart.
+    let first_stored = db_data.first().map(|p| p.timespan.clone());
 
     let (relevant_until, decrement_approx_points) = relevant_data_until(chart.last_updated_at);
     if relevant_until.is_none() && !db_data.is_empty() {
@@ -301,10 +308,15 @@ where
 
     let data_in_range = fit_into_range(db_data, from.clone(), to.clone(), policy);
 
-    let data_unmarked = if fill_missing_dates {
-        fill_and_filter_chart(data_in_range, from, to, policy, point_limit)?
-    } else {
-        data_in_range
+    let data_unmarked = match (fill_missing_dates, point_limit.is_some(), first_stored) {
+        (false, _, _) => data_in_range,
+        (true, false, _) => fill_and_filter_chart(data_in_range, from, to, policy, point_limit)?,
+        // client-chosen range over a chart without data: nothing to fill
+        (true, true, None) => data_in_range,
+        (true, true, Some(first_stored)) => {
+            let fill_from = from.map(|from| from.max(first_stored));
+            fill_and_filter_chart(data_in_range, fill_from, to, policy, point_limit)?
+        }
     };
     let mut approximate_trailing_points = approximate_trailing_points;
     if decrement_approx_points {
@@ -1147,6 +1159,120 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(data, vec![]);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database to run"]
+    async fn get_chart_data_limited_not_filled_before_first_point() {
+        let _ = tracing_subscriber::fmt::try_init();
+
+        let db = init_db("get_chart_data_limited_not_filled_before_first_point").await;
+        insert_mock_data(&db).await;
+        let point = |date: &str, value: &str, is_approximate: bool| ExtendedTimespanValue {
+            timespan: d(date),
+            value: value.into(),
+            is_approximate,
+        };
+
+        // the first stored point is 2022-11-13; filling from 1600 would need
+        // far more than 10 points
+        let data = get_line_chart_data::<NaiveDate>(
+            &db,
+            &"newVerifiedContracts".to_string(),
+            Some(d("1600-01-01")),
+            Some(d("2022-11-15")),
+            Some(RequestedPointsLimit::from_points(10)),
+            MissingDatePolicy::FillPrevious,
+            true,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            vec![
+                point("2022-11-13", "2", false),
+                point("2022-11-14", "2", false),
+                point("2022-11-15", "3", true),
+            ],
+            data
+        );
+
+        // a range starting after the first stored point is filled as before
+        let data = get_line_chart_data::<NaiveDate>(
+            &db,
+            &"newVerifiedContracts".to_string(),
+            Some(d("2022-11-14")),
+            Some(d("2022-11-15")),
+            Some(RequestedPointsLimit::from_points(10)),
+            MissingDatePolicy::FillZero,
+            true,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            vec![
+                point("2022-11-14", "0", false),
+                point("2022-11-15", "3", true),
+            ],
+            data
+        );
+
+        // the span between the first stored point and `to` is still limited
+        let err = get_line_chart_data::<NaiveDate>(
+            &db,
+            &"newVerifiedContracts".to_string(),
+            Some(d("1600-01-01")),
+            Some(d("2022-11-15")),
+            Some(RequestedPointsLimit::from_points(1)),
+            MissingDatePolicy::FillPrevious,
+            true,
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ReadError::IntervalTooLarge(1)), "{err:?}");
+
+        // an updated chart without data: internal reads (no limit) still get
+        // zeros, client reads get nothing
+        charts::Entity::insert(charts::ActiveModel {
+            name: Set("emptyChart".into()),
+            resolution: Set(ChartResolution::Day),
+            chart_type: Set(ChartType::Line),
+            last_updated_at: Set(Some(
+                DateTime::parse_from_rfc3339("2022-11-15T08:08:08+00:00").unwrap(),
+            )),
+            ..Default::default()
+        })
+        .exec(&*db)
+        .await
+        .unwrap();
+        let empty_chart = "emptyChart".to_string();
+        let query_empty = |limit| {
+            get_line_chart_data::<NaiveDate>(
+                &db,
+                &empty_chart,
+                Some(d("2022-11-14")),
+                Some(d("2022-11-15")),
+                limit,
+                MissingDatePolicy::FillZero,
+                true,
+                1,
+            )
+        };
+        assert_eq!(
+            vec![
+                point("2022-11-14", "0", false),
+                point("2022-11-15", "0", true),
+            ],
+            query_empty(None).await.unwrap()
+        );
+        assert_eq!(
+            Vec::<ExtendedTimespanValue<NaiveDate, String>>::new(),
+            query_empty(Some(RequestedPointsLimit::from_points(10)))
+                .await
+                .unwrap()
+        );
     }
 
     async fn chart_id_matches_key(
