@@ -1,10 +1,13 @@
 ALTER TYPE bridge_type ADD VALUE IF NOT EXISTS 'op_interop';
 
--- Non-terminal message statuses (ADR-021) written by the OP interop
--- indexer's optimistic overlay. Nothing in this migration uses them: a value
--- added by ALTER TYPE cannot be used before its transaction commits.
+-- Message statuses written by the OP interop indexer: 'pending_finality' and
+-- 'invalidated' are non-terminal (ADR-021, the optimistic overlay); 'expired'
+-- is terminal (ADR-023, the relay deadline passed). Nothing in this migration
+-- uses them: a value added by ALTER TYPE cannot be used before its
+-- transaction commits.
 ALTER TYPE message_status ADD VALUE IF NOT EXISTS 'pending_finality';
 ALTER TYPE message_status ADD VALUE IF NOT EXISTS 'invalidated';
+ALTER TYPE message_status ADD VALUE IF NOT EXISTS 'expired';
 
 -- The OP interop event ledger, which is also the message journal (ADR-018,
 -- ADR-020). One row per observed SentMessage, RelayedMessage and

@@ -99,6 +99,10 @@ pub struct OpInterop {
     pub destination: Option<OpInteropLegRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executing_message: Option<OpInteropExecutingMessage>,
+    /// The relay deadline of the shown source, RFC 3339 UTC with
+    /// milliseconds (`rfc3339_millis_z`), on every status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry_deadline: Option<String>,
 }
 
 /// Where one leg's messenger log (`SentMessage` or `RelayedMessage`) was seen.
@@ -403,6 +407,12 @@ impl PublicMetadata for OpInterop {
         }
         if let Some(destination) = &self.destination {
             out.insert("destination".to_string(), destination.extra_value());
+        }
+        if let Some(expiry_deadline) = &self.expiry_deadline {
+            out.insert(
+                "expiry_deadline".to_string(),
+                expiry_deadline.clone().into(),
+            );
         }
         if let Some(executing_message) = &self.executing_message {
             let identifier = &executing_message.identifier;
@@ -739,6 +749,7 @@ mod tests {
                 source: Some(op_interop_source()),
                 destination: None,
                 executing_message: None,
+                expiry_deadline: None,
             }),
             ..Default::default()
         }
@@ -770,6 +781,7 @@ mod tests {
                         timestamp: "1794670098".to_string(),
                     },
                 }),
+                expiry_deadline: Some("2026-11-25T10:00:00.000Z".to_string()),
             }),
             ..Default::default()
         }
@@ -802,7 +814,8 @@ mod tests {
                     "log_index": "1",
                     "timestamp": "1794670098"
                 }
-            }
+            },
+            "expiry_deadline": "2026-11-25T10:00:00.000Z"
         })
     }
 
@@ -859,6 +872,7 @@ mod tests {
         let op_interop = decoded.op_interop.as_ref().expect("namespace is present");
         assert!(op_interop.destination.is_some());
         assert_eq!(op_interop.executing_message, None);
+        assert_eq!(op_interop.expiry_deadline, None, "old metadata has none");
         assert_eq!(decoded.to_json_value(), Some(unpaired));
     }
 
@@ -877,6 +891,7 @@ mod tests {
         assert_eq!(rendered["source"]["log_index"], 1);
         assert!(rendered.get("destination").is_none());
         assert!(rendered.get("executing_message").is_none());
+        assert!(rendered.get("expiry_deadline").is_none());
     }
 
     #[test]

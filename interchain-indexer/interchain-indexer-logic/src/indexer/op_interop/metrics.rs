@@ -121,4 +121,22 @@ lazy_static! {
         &["bridge_id", "chain_id", "stage"],
     )
     .unwrap();
+
+    /// Messages the expiry job moved to `expired` (ADR-023); `chain_id` is
+    /// the destination.
+    pub static ref OP_INTEROP_MESSAGES_EXPIRED_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "interchain_indexer_op_interop_messages_expired_total",
+        "OP interop messages the expiry job moved to expired",
+        &["bridge_id", "chain_id"],
+    )
+    .unwrap();
+
+    /// Failures of the expiry job. `stage` is a closed set: `gate`, `head`,
+    /// `select`, `alter`, `flush`, `missing_entry`.
+    pub static ref OP_INTEROP_EXPIRY_ERRORS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "interchain_indexer_op_interop_expiry_errors_total",
+        "OP interop expiry job failures, by stage",
+        &["bridge_id", "chain_id", "stage"],
+    )
+    .unwrap();
 }

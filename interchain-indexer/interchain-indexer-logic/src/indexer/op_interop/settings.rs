@@ -27,6 +27,16 @@ pub struct OpInteropIndexerSettings {
     /// `invalidated`. The confirmation sweep runs either way.
     #[serde(default)]
     pub optimistic_overlay: bool,
+    /// The relay deadline after a send: the protocol's `EXPIRY_WINDOW`. A
+    /// message with no valid relay by `send block time + window` is `expired`.
+    /// Read at ingestion: a change applies to messages read afterwards.
+    #[serde(default = "default_expiry_window")]
+    #[serde_as(as = "serde_with::DurationSeconds<u64>")]
+    pub expiry_window_secs: Duration,
+    /// How often the expiry job runs.
+    #[serde(default = "default_expiry_check_interval")]
+    #[serde_as(as = "serde_with::DurationSeconds<u64>")]
+    pub expiry_check_interval_secs: Duration,
 }
 
 impl Default for OpInteropIndexerSettings {
@@ -37,6 +47,8 @@ impl Default for OpInteropIndexerSettings {
             confirmation_block_tag: ConfirmationBlockTag::default(),
             failure_retry: FailureRetrySettings::default(),
             optimistic_overlay: false,
+            expiry_window_secs: default_expiry_window(),
+            expiry_check_interval_secs: default_expiry_check_interval(),
         }
     }
 }
@@ -80,6 +92,15 @@ fn default_batch_size() -> u64 {
     500
 }
 
+/// The protocol's `EXPIRY_WINDOW`: seven days.
+fn default_expiry_window() -> Duration {
+    Duration::from_secs(604_800)
+}
+
+fn default_expiry_check_interval() -> Duration {
+    Duration::from_secs(60)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,6 +119,8 @@ mod tests {
         );
         assert_eq!(settings.failure_retry, FailureRetrySettings::default());
         assert!(!settings.optimistic_overlay);
+        assert_eq!(settings.expiry_window_secs, Duration::from_secs(604_800));
+        assert_eq!(settings.expiry_check_interval_secs, Duration::from_secs(60));
         assert_eq!(
             HeadBlockTag::from(settings.confirmation_block_tag),
             HeadBlockTag::Finalized

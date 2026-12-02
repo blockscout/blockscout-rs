@@ -51,6 +51,11 @@ pub(crate) struct SourceLeg {
     /// they were read at or below the confirmation tag.
     #[serde(default)]
     pub(crate) state: OpInteropEventState,
+    /// The relay deadline: this log's block timestamp plus the configured
+    /// expiry window, set at ingestion. A valid relay has
+    /// `exec_ts <= expiry_deadline`. Payloads stored before slice 7 have none.
+    #[serde(default)]
+    pub(crate) expiry_deadline: Option<NaiveDateTime>,
 }
 
 /// One `CrossL2Inbox.ExecutingMessage` log: the on-chain `Identifier`
@@ -130,6 +135,19 @@ pub(crate) struct Message {
     /// The same for `RelayedMessage` logs (a re-relay after a retraction).
     #[serde(default, alias = "destination", deserialize_with = "one_or_many")]
     pub(crate) destinations: Vec<DestinationLeg>,
+    /// Proof, put in by the expiry job, that the destination's confirmed
+    /// frontier passed this message's deadline (ADR-023). The fold reads it;
+    /// it is never cleared.
+    #[serde(default)]
+    pub(crate) clock_expiry: Option<ClockExpiry>,
+}
+
+/// Proof, set by the expiry job, that the destination's confirmed frontier
+/// passed this message's deadline with no relay in the entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ClockExpiry {
+    pub(crate) frontier_block: u64,
+    pub(crate) frontier_timestamp: NaiveDateTime,
 }
 
 /// `null` -> empty, an object -> one element, an array -> as is.
@@ -313,6 +331,16 @@ impl Message {
         sources || destinations
     }
 
+    /// Records the clock fact; the first one is kept. Returns whether this call
+    /// set it.
+    pub(crate) fn set_clock_expiry(&mut self, fact: ClockExpiry) -> bool {
+        if self.clock_expiry.is_some() {
+            return false;
+        }
+        self.clock_expiry = Some(fact);
+        true
+    }
+
     /// Any candidate on either side is not confirmed.
     pub(crate) fn is_unsettled(&self) -> bool {
         self.sources
@@ -492,6 +520,7 @@ mod tests {
             message_hash,
             payload_hash: B256::repeat_byte(0xEE),
             state: OpInteropEventState::Confirmed,
+            expiry_deadline: None,
         }
     }
 
@@ -788,6 +817,38 @@ mod tests {
         // A missing key is an empty list.
         let message: Message = serde_json::from_str("{}").expect("empty payload deserializes");
         assert!(message.sources.is_empty() && message.destinations.is_empty());
+
+        // Payloads stored before slice 7 have no deadline and no clock fact.
+        assert!(message.clock_expiry.is_none());
+        let raw = format!(r#"{{"sources": [{}]}}"#, leg(1));
+        let message: Message = serde_json::from_str(&raw).expect("pre-expiry payload deserializes");
+        assert_eq!(message.sources[0].expiry_deadline, None);
+        assert_eq!(message.clock_expiry, None);
+    }
+
+    #[test]
+    fn test_message_clock_expiry_round_trips_and_keeps_the_first_fact() {
+        let fact = |block: u64| ClockExpiry {
+            frontier_block: block,
+            frontier_timestamp: chrono::DateTime::from_timestamp(1_700_000_000 + block as i64, 0)
+                .expect("valid timestamp")
+                .naive_utc(),
+        };
+        let mut message = Message::default();
+        message.apply_source(source_leg(MESSAGE_0_HASH, 1, 1));
+        assert!(message.set_clock_expiry(fact(10)));
+        assert!(
+            !message.set_clock_expiry(fact(11)),
+            "the first fact is kept"
+        );
+        assert_eq!(message.clock_expiry, Some(fact(10)));
+        // The fact does not make the entry unsettled and retraction ignores it.
+        assert!(!message.is_unsettled());
+        assert!(!message.retract(&[]));
+
+        let json = serde_json::to_string(&message).expect("serializes");
+        let back: Message = serde_json::from_str(&json).expect("round-trips");
+        assert_eq!(back.clock_expiry, Some(fact(10)));
     }
 
     #[test]

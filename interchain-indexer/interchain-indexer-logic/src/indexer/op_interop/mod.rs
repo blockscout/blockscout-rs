@@ -8,6 +8,7 @@ mod abi;
 mod consolidation;
 mod eth_transfer;
 mod events;
+mod expiry;
 pub mod indexer;
 mod lifecycle;
 pub(crate) mod metrics;

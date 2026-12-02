@@ -16,7 +16,7 @@
 //! replay of a block reconstructs everything the first attempt derived from
 //! it.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use alloy::{
     primitives::{Address, B256, ChainId, U256},
@@ -55,6 +55,20 @@ impl TxAction {
             Self::Send(leg) => leg.state = state,
             Self::Relay(leg) => leg.state = state,
         }
+    }
+
+    /// Stamps a send's relay deadline: its block timestamp plus `window`
+    /// (ADR-023). A relay is untouched. Returns `false` when a send's
+    /// deadline is not representable (the leg then has none and never
+    /// expires); the caller reports it, it is never an error.
+    pub(super) fn stamp_expiry_deadline(&mut self, window: Duration) -> bool {
+        let Self::Send(leg) = self else {
+            return true;
+        };
+        leg.expiry_deadline = chrono::Duration::from_std(window)
+            .ok()
+            .and_then(|window| leg.log.block_timestamp.checked_add_signed(window));
+        leg.expiry_deadline.is_some()
     }
 }
 
@@ -404,6 +418,7 @@ pub(super) fn plan_transaction(
                             message: event.message,
                             payload_hash,
                             state: OpInteropEventState::Confirmed,
+                            expiry_deadline: None,
                         }));
                     }
                     ChainRef::NotConfigured => plan

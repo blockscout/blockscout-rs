@@ -47,6 +47,40 @@ struct HeadBlock {
     hash: B256,
 }
 
+/// The two fields of a block `block_timestamp` reads, decoded as minimally as
+/// [`HeadBlock`] and for the same reason: a Lagoon block carries a transaction
+/// type (`0x7D`) alloy's `Ethereum` types do not decode.
+#[derive(Debug, Deserialize)]
+struct TimestampedBlock {
+    number: U64,
+    timestamp: U64,
+}
+
+/// The timestamp (Unix seconds) of block `number`, or `None` when the node has
+/// no such block (a JSON `null` result).
+pub(crate) async fn block_timestamp(
+    provider: &DynProvider<Ethereum>,
+    number: u64,
+) -> anyhow::Result<Option<u64>> {
+    let block: Option<TimestampedBlock> = provider
+        .raw_request(
+            "eth_getBlockByNumber".into(),
+            (format!("{number:#x}"), false),
+        )
+        .await
+        .with_context(|| format!("failed to fetch block {number}"))?;
+    block
+        .map(|block| {
+            anyhow::ensure!(
+                block.number.to::<u64>() == number,
+                "node answered block {} for a request of block {number}",
+                block.number
+            );
+            Ok(block.timestamp.to::<u64>())
+        })
+        .transpose()
+}
+
 /// Resolves the head block number for `tag`.
 ///
 /// - `Latest` is `eth_blockNumber`, the call every stream made before tags
@@ -513,11 +547,11 @@ fn safe_catchup_completion_realtime_cursor(
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::{
-        collections::VecDeque,
+        collections::{HashMap, VecDeque},
         future,
         sync::{
             Arc, Mutex,
-            atomic::{AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
         },
         task::{Context as TaskContext, Poll},
     };
@@ -584,6 +618,11 @@ pub(crate) mod test_support {
         tagged_heads: Arc<Mutex<VecDeque<TaggedHead>>>,
         logs_script: Arc<Mutex<VecDeque<ScriptedLogs>>>,
         calls: Arc<Mutex<Vec<(String, Value)>>>,
+        /// `eth_getBlockByNumber(<number>, false)`: the timestamp per block;
+        /// a block not in the map is `null`.
+        block_timestamps: Arc<Mutex<HashMap<u64, u64>>>,
+        /// Every `eth_getBlockByNumber(<number>, false)` fails while set.
+        block_error: Arc<AtomicBool>,
     }
 
     impl HeadMockService {
@@ -593,7 +632,23 @@ pub(crate) mod test_support {
                 tagged_heads: Arc::new(Mutex::new(tagged_heads.into())),
                 logs_script: Arc::new(Mutex::new(VecDeque::new())),
                 calls: Arc::new(Mutex::new(Vec::new())),
+                block_timestamps: Arc::new(Mutex::new(HashMap::new())),
+                block_error: Arc::new(AtomicBool::new(false)),
             }
+        }
+
+        /// Scripts the answer to `eth_getBlockByNumber(<number>, false)`; the
+        /// tagged-head script is not involved.
+        pub(crate) fn set_block_timestamp(&self, number: u64, timestamp: u64) {
+            self.block_timestamps
+                .lock()
+                .expect("lock poisoned")
+                .insert(number, timestamp);
+        }
+
+        /// Makes every by-number block request fail (or stop failing).
+        pub(crate) fn set_block_error(&self, error: bool) {
+            self.block_error.store(error, Ordering::SeqCst);
         }
 
         /// `eth_getLogs` answers from this queue, front first; once it is
@@ -655,6 +710,42 @@ pub(crate) mod test_support {
                             id,
                             &json!(format!("{:#x}", self.latest.load(Ordering::SeqCst))),
                         )),
+                        "eth_getBlockByNumber"
+                            if params
+                                .get(0)
+                                .and_then(Value::as_str)
+                                .is_some_and(|block| block.starts_with("0x")) =>
+                        {
+                            let number = params
+                                .get(0)
+                                .and_then(Value::as_str)
+                                .and_then(|block| {
+                                    u64::from_str_radix(block.trim_start_matches("0x"), 16).ok()
+                                })
+                                .unwrap_or_default();
+                            let timestamp = self
+                                .block_timestamps
+                                .lock()
+                                .expect("lock poisoned")
+                                .get(&number)
+                                .copied();
+                            if self.block_error.load(Ordering::SeqCst) {
+                                Err(TransportErrorKind::custom_str(
+                                    "HeadMockService: scripted block error",
+                                ))
+                            } else {
+                                Ok(json_response(
+                                    id,
+                                    &timestamp.map(|timestamp| {
+                                        json!({
+                                            "number": format!("{number:#x}"),
+                                            "hash": B256::with_last_byte(1),
+                                            "timestamp": format!("{timestamp:#x}"),
+                                        })
+                                    }),
+                                ))
+                            }
+                        }
                         "eth_getBlockByNumber" => match self.next_tagged_head() {
                             Some(TaggedHead::Block(number)) => Ok(json_response(
                                 id,
@@ -834,6 +925,29 @@ mod tests {
                 other => panic!("unexpected RPC method {other}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_block_timestamp_reads_one_block_and_reports_absence_and_errors() {
+        let mock = HeadMockService::new(0, vec![]);
+        mock.set_block_timestamp(500, 1_700_000_000);
+        let provider = mock.provider();
+
+        assert_eq!(
+            block_timestamp(&provider, 500).await.unwrap(),
+            Some(1_700_000_000)
+        );
+        assert_eq!(block_timestamp(&provider, 501).await.unwrap(), None);
+        assert_eq!(
+            mock.calls()[0],
+            (
+                "eth_getBlockByNumber".to_string(),
+                serde_json::json!(["0x1f4", false])
+            )
+        );
+
+        mock.set_block_error(true);
+        assert!(block_timestamp(&provider, 500).await.is_err());
     }
 
     #[tokio::test]

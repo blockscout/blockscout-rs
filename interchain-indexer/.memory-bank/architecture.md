@@ -77,6 +77,9 @@ loop per chain (`overlay.rs`) always runs the sweep, and with
 `optimistic_overlay` it also reads above the confirmed reach up to `latest`;
 the per-chain `ChainProgress` holds the reach (raised before a confirmed batch
 writes) and the sweep frontier (raised after its failures are recorded).
+`expiry.rs` runs one clock-expiry job per bridge: past the destination's
+confirmed frontier time, it puts a clock fact into `initiated` entries and the
+fold turns them into the terminal `expired` (ADR-023).
 
 ### MessageBuffer
 

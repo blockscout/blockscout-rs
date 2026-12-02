@@ -38,6 +38,11 @@
    `failed`, with the protocol's reason in `protocol_metadata`, rendered into
    `extra`. Records that are not messages carry no status (OP raw
    executions, ADR-020).
+
+   *Amended 2026-12-02:* a protocol may add a terminal value when its
+   lifecycle defines a terminal outcome that is neither base meaning; OP
+   interop `expired` (ADR-023). Like any terminal value it is stored only for
+   data the indexer treats as final (decision 10).
 4. **`is_final` implies a terminal status**, not the converse. Maintenance
    (`classify_item`) evicts an entry as finalized only when it is final
    **and** terminal. (xDai's reconciliation channels, ADR-014 / ADR-015,
@@ -84,7 +89,7 @@
 ### Enforcement
 
 - `interchain-indexer-entity/src/manual/mod.rs`:
-  `test_message_status_is_terminal_only_for_completed_and_failed`.
+  `test_message_status_is_terminal_only_for_completed_failed_and_expired`.
 - `message_buffer/persistence.rs`:
   `test_keep_terminal_sql_renders_the_former_literal`,
   `test_crosschain_messages_on_conflict_renders_the_guard_at_every_site`,
@@ -140,7 +145,7 @@ covered with no edit.
 
 - A new value cannot compile without an explicit terminality decision.
 - The guard SQL and eviction need no edit for a new value.
-- On-chain expiry and relayed-final need no enum value.
+- Relayed-final needs no enum value (OP interop `expired` is the amended exception, ADR-023).
 - The generic tests cover future values.
 
 ### Negative

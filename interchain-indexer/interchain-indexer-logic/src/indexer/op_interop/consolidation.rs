@@ -15,7 +15,7 @@ use crate::{
     message_buffer::{Consolidate, ConsolidatedMessage, Key},
     protocol_metadata::{
         OpInterop, OpInteropEventState, OpInteropExecutingMessage, OpInteropIdentifier,
-        OpInteropLegRef, ProtocolMetadata,
+        OpInteropLegRef, ProtocolMetadata, rfc3339_millis_z,
     },
 };
 
@@ -39,6 +39,7 @@ use super::{
 /// | none | any | not ready: the source chain is always configured, so its `SentMessage` can still arrive |
 /// | all retracted | any | `invalidated`, flushed and kept |
 /// | an active one | none active | `initiated`, flushed and kept |
+/// | active, confirmed | none active, and the entry's clock fact is past the deadline | `expired`, flushed and evicted |
 /// | active, confirmed | active, confirmed | `completed`, flushed and evicted |
 /// | active | active, one of them provisional | `pending_finality`, flushed and kept |
 ///
@@ -53,7 +54,8 @@ impl Consolidate for Message {
             .iter()
             .map(LegView::of_destination)
             .collect();
-        let Some(status) = lifecycle::status(&source_views, &relay_views) else {
+        let clock_frontier = self.clock_expiry.map(|fact| fact.frontier_timestamp);
+        let Some(status) = lifecycle::status(&source_views, &relay_views, clock_frontier) else {
             return Ok(None);
         };
         let Some(source) = lifecycle::shown(&source_views).map(|index| &self.sources[index]) else {
@@ -62,7 +64,7 @@ impl Consolidate for Message {
         let destination = lifecycle::shown(&relay_views).map(|index| &self.destinations[index]);
         let active_destination =
             lifecycle::active(&relay_views).map(|index| &self.destinations[index]);
-        let is_final = status == MessageStatus::Completed;
+        let is_final = matches!(status, MessageStatus::Completed | MessageStatus::Expired);
 
         let executing =
             destination.and_then(|destination| delivering_execution(destination, source));
@@ -92,6 +94,28 @@ impl Consolidate for Message {
         };
 
         let payload = classify(source.sender, source.target, &source.message);
+
+        // A relay was read although the clock fact proved expiry: the relay
+        // arrived after the job's gate, or the gate was unsound. The message
+        // completes (the relay is in the entry); counted once, by the
+        // completing consolidation.
+        if is_final
+            && status == MessageStatus::Completed
+            && lifecycle::status(&source_views, &[], clock_frontier) == Some(MessageStatus::Expired)
+        {
+            metrics::OP_INTEROP_LEG_CONFLICTS_TOTAL
+                .with_label_values(&[key.bridge_id.to_string().as_str(), "expired_and_relayed"])
+                .inc();
+            tracing::warn!(
+                bridge_id = key.bridge_id,
+                message_id = key.message_id,
+                message_hash = %source.message_hash,
+                src_tx_hash = %source.log.transaction_hash,
+                dst_tx_hash = ?destination.map(|destination| destination.log.transaction_hash),
+                "OP interop message has a relay although the expiry job proved its deadline \
+                 passed; the message completes"
+            );
+        }
 
         for kind in completion_anomalies(is_final, source, destination, executing, &payload) {
             let dst_tx_hash = destination.map(|destination| destination.log.transaction_hash);
@@ -577,6 +601,7 @@ fn metadata(
             log_index: executing.log.log_index,
             identifier: identifier(executing),
         }),
+        expiry_deadline: source.expiry_deadline.map(rfc3339_millis_z),
     }
 }
 
@@ -684,6 +709,7 @@ mod tests {
         let message = Message {
             sources: vec![],
             destinations: vec![fixture_destination()],
+            ..Default::default()
         };
         assert!(
             message.consolidate(&key()).unwrap().is_none(),
@@ -697,6 +723,7 @@ mod tests {
         let message = Message {
             sources: vec![source.clone()],
             destinations: vec![],
+            ..Default::default()
         };
 
         let consolidated = consolidated(&message);
@@ -782,6 +809,7 @@ mod tests {
         let consolidated = consolidated(&Message {
             sources: vec![source.clone()],
             destinations: vec![],
+            ..Default::default()
         });
         assert_fixture_transfer(&consolidated);
         assert_eq!(
@@ -796,6 +824,7 @@ mod tests {
         let consolidated = consolidated(&Message {
             sources: vec![fixture_source()],
             destinations: vec![fixture_destination()],
+            ..Default::default()
         });
         assert!(consolidated.is_final);
         assert_fixture_transfer(&consolidated);
@@ -808,6 +837,7 @@ mod tests {
         let consolidated = consolidated(&Message {
             sources: vec![fixture_source()],
             destinations: vec![destination],
+            ..Default::default()
         });
         assert_eq!(
             value(&consolidated.message.status),
@@ -823,6 +853,7 @@ mod tests {
         let consolidated = consolidated(&Message {
             sources: vec![source],
             destinations: vec![],
+            ..Default::default()
         });
         assert!(consolidated.transfers.is_empty());
     }
@@ -836,6 +867,7 @@ mod tests {
         let consolidated = consolidated(&Message {
             sources: vec![source],
             destinations: vec![fixture_destination()],
+            ..Default::default()
         });
         assert!(consolidated.transfers.is_empty());
         assert_eq!(
@@ -851,6 +883,7 @@ mod tests {
         let message = Message {
             sources: vec![source.clone()],
             destinations: vec![destination.clone()],
+            ..Default::default()
         };
 
         let consolidated = consolidated(&message);
@@ -887,6 +920,7 @@ mod tests {
         let message = Message {
             sources: vec![fixture_source()],
             destinations: vec![destination],
+            ..Default::default()
         };
 
         let consolidated = consolidated(&message);
@@ -915,6 +949,7 @@ mod tests {
         let message = Message {
             sources: vec![fixture_source()],
             destinations: vec![fixture_destination()],
+            ..Default::default()
         };
 
         let consolidated = consolidated(&message);
@@ -1086,6 +1121,7 @@ mod tests {
         consolidated(&Message {
             sources: vec![fixture_source()],
             destinations: vec![destination],
+            ..Default::default()
         })
     }
 
@@ -1235,6 +1271,7 @@ mod tests {
         let consolidated = consolidated(&Message {
             sources: vec![source.clone()],
             destinations: vec![destination.clone()],
+            ..Default::default()
         });
         let message_id = key().message_id;
         let confirmed = OpInteropEventState::Confirmed;
@@ -1319,6 +1356,7 @@ mod tests {
             &Message {
                 sources: vec![fixture_source_in(P)],
                 destinations: vec![],
+                ..Default::default()
             },
             Expect {
                 status: MessageStatus::Initiated,
@@ -1342,6 +1380,7 @@ mod tests {
             &Message {
                 sources: vec![fixture_source()],
                 destinations: vec![relay_in(P, 0x7E)],
+                ..Default::default()
             },
             Expect {
                 status: MessageStatus::PendingFinality,
@@ -1369,6 +1408,7 @@ mod tests {
             &Message {
                 sources: vec![fixture_source()],
                 destinations: vec![fixture_destination()],
+                ..Default::default()
             },
             Expect {
                 status: MessageStatus::Completed,
@@ -1384,6 +1424,7 @@ mod tests {
             &Message {
                 sources: vec![fixture_source_in(R)],
                 destinations: vec![],
+                ..Default::default()
             },
             Expect {
                 status: MessageStatus::Invalidated,
@@ -1405,6 +1446,7 @@ mod tests {
             &Message {
                 sources: vec![fixture_source()],
                 destinations: vec![retracted],
+                ..Default::default()
             },
             Expect {
                 status: MessageStatus::Initiated,
@@ -1436,6 +1478,7 @@ mod tests {
             &Message {
                 sources: vec![first, revived.clone()],
                 destinations: vec![],
+                ..Default::default()
             },
             Expect {
                 status: MessageStatus::Initiated,
@@ -1466,6 +1509,7 @@ mod tests {
             &Message {
                 sources: vec![fixture_source()],
                 destinations: vec![relay_in(P, 0xA1), fixture_destination()],
+                ..Default::default()
             },
             Expect {
                 status: MessageStatus::Completed,
@@ -1500,5 +1544,93 @@ mod tests {
                 .is_empty()
         );
         assert!(completion_anomalies(true, &source, None, None, &payload).is_empty());
+    }
+
+    fn utc(secs: i64) -> chrono::NaiveDateTime {
+        chrono::DateTime::from_timestamp(secs, 0)
+            .expect("valid timestamp")
+            .naive_utc()
+    }
+
+    /// Message 0 with a deadline at `1_000_000` and a clock fact at `frontier`.
+    fn expiring(state: OpInteropEventState, frontier: i64) -> Message {
+        Message {
+            sources: vec![SourceLeg {
+                expiry_deadline: Some(utc(1_000_000)),
+                ..fixture_source_in(state)
+            }],
+            clock_expiry: Some(super::super::types::ClockExpiry {
+                frontier_block: 7,
+                frontier_timestamp: utc(frontier),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_consolidate_clock_expiry_past_the_deadline_is_expired_and_final() {
+        let initiated = consolidated(&Message {
+            clock_expiry: None,
+            ..expiring(OpInteropEventState::Confirmed, 1_000_001)
+        });
+
+        let expired = check(
+            &expiring(OpInteropEventState::Confirmed, 1_000_001),
+            Expect {
+                status: MessageStatus::Expired,
+                is_final: true,
+                unsettled: false,
+            },
+        );
+
+        assert_eq!(value(&initiated.message.status), MessageStatus::Initiated);
+        assert!(!initiated.is_final);
+        assert_eq!(
+            value(&expired.message.protocol_metadata).expect("metadata")["op_interop"]["expiry_deadline"],
+            "1970-01-12T13:46:40.000Z"
+        );
+        assert_eq!(value(&expired.message.dst_tx_hash), None);
+        assert_eq!(value(&expired.message.last_update_timestamp), None);
+        assert_eq!(
+            expired.transfers.len(),
+            initiated.transfers.len(),
+            "the transfer is unchanged"
+        );
+        assert_eq!(expired.op_interop_events.len(), 1);
+    }
+
+    #[test]
+    fn test_consolidate_clock_expiry_at_or_before_the_deadline_or_provisional_is_initiated() {
+        for (state, frontier) in [
+            (OpInteropEventState::Confirmed, 1_000_000),
+            (OpInteropEventState::Confirmed, 999_999),
+            (OpInteropEventState::Provisional, 1_000_001),
+        ] {
+            check(
+                &expiring(state, frontier),
+                Expect {
+                    status: MessageStatus::Initiated,
+                    is_final: false,
+                    unsettled: state != OpInteropEventState::Confirmed,
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn test_consolidate_relay_beside_a_clock_fact_completes() {
+        let mut message = expiring(OpInteropEventState::Confirmed, 1_000_001);
+        message.destinations = vec![fixture_destination()];
+
+        // The anomaly path (`expired_and_relayed`) runs; its counter is not
+        // asserted: it is process-wide (`.memory-bank/rules/testing.md`).
+        check(
+            &message,
+            Expect {
+                status: MessageStatus::Completed,
+                is_final: true,
+                unsettled: false,
+            },
+        );
     }
 }

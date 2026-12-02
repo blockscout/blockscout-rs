@@ -38,6 +38,7 @@ use super::{
     abi::OpInteropRegistry,
     consolidation,
     events::{self, EventContext, ReadMode, TxAction, TxPlan},
+    expiry,
     metrics::OP_INTEROP_SWEEP_FRONTIER,
     overlay,
     settings::OpInteropIndexerSettings,
@@ -166,6 +167,14 @@ impl OpInteropIndexer {
             !settings.pull_interval_ms.is_zero(),
             "OP interop indexer pull_interval_ms must be non-zero"
         );
+        ensure!(
+            !settings.expiry_window_secs.is_zero(),
+            "OP interop indexer expiry_window_secs must be non-zero"
+        );
+        ensure!(
+            !settings.expiry_check_interval_secs.is_zero(),
+            "OP interop indexer expiry_check_interval_secs must be non-zero"
+        );
         settings
             .failure_retry
             .validate()
@@ -279,12 +288,16 @@ impl OpInteropIndexer {
                 .iter()
                 .map(|chain| overlay::run_chain(ctx.clone(), chain.chain_id)),
         );
+        let expiry = expiry::run(ctx.clone());
         let driver = RangeDriver::new(ctx, ledger, failure_retry_settings).run(streams);
         tokio::select! {
             result = driver => result,
             // `run_chain` never returns; this arm only keeps the loops polled
             // alongside the driver, and drops them with it.
             _ = overlays => Ok(()),
+            // `expiry::run` never returns; this arm keeps it polled and drops
+            // it with the driver.
+            _ = expiry => Ok(()),
         }
     }
 
@@ -393,6 +406,15 @@ impl OpInteropIndexer {
                 Ok(mut plan) => {
                     for action in &mut plan.actions {
                         action.set_state(mode.state());
+                        if !action.stamp_expiry_deadline(ctx.settings.expiry_window_secs) {
+                            tracing::warn!(
+                                bridge_id = ctx.bridge_id,
+                                chain_id,
+                                tx_hash = %hash,
+                                expiry_window_secs = ctx.settings.expiry_window_secs.as_secs(),
+                                "OP interop relay deadline is not representable; the message never expires"
+                            );
+                        }
                     }
                     planned.push((hash, blocks, plan));
                 }
@@ -836,6 +858,8 @@ pub(super) mod tests {
     const DESTINATION_TX: B256 =
         b256!("7155e2226f4cc4ffbb8987e756fa5e450a9c40c9e2e0dcd7f1195ae8aa58d03d");
     const SOURCE_BLOCK: u64 = 498_922;
+    /// The send block time (1794670098) plus the default seven-day window.
+    const EXPIRY_DEADLINE: &str = "2026-11-21T15:28:18.000Z";
 
     async fn seed_bridge_and_chains(db: &InterchainDatabase) {
         bridges::Entity::insert(bridges::ActiveModel {
@@ -929,7 +953,7 @@ pub(super) mod tests {
         send_calls().remove(0)
     }
 
-    async fn feed(ctx: &RunContext, chain_id: i64, logs: Vec<Log>) {
+    pub(in super::super) async fn feed(ctx: &RunContext, chain_id: i64, logs: Vec<Log>) {
         OpInteropIndexer::process_batch(ctx, chain_id, &logs, ReadMode::Confirmed)
             .await
             .unwrap_or_else(|err| panic!("process_batch failed: {:#}", err.error));
@@ -984,14 +1008,14 @@ pub(super) mod tests {
         logs
     }
 
-    async fn pending_count(db: &InterchainDatabase) -> u64 {
+    pub(in super::super) async fn pending_count(db: &InterchainDatabase) -> u64 {
         pending_messages::Entity::find()
             .count(db.db.as_ref())
             .await
             .unwrap()
     }
 
-    fn op_interop(message: &crosschain_messages::Model) -> serde_json::Value {
+    pub(in super::super) fn op_interop(message: &crosschain_messages::Model) -> serde_json::Value {
         message.protocol_metadata.clone().expect("metadata is set")["op_interop"].clone()
     }
 
@@ -1007,6 +1031,7 @@ pub(super) mod tests {
     fn complete_metadata() -> serde_json::Value {
         json!({
             "nonce": "0",
+            "expiry_deadline": EXPIRY_DEADLINE,
             "source": source_metadata(),
             "destination": {
                 "block_number": 895_701,
@@ -1092,7 +1117,11 @@ pub(super) mod tests {
         assert_eq!(leg_kinds(&db).await, vec!["sent_message"]);
         assert_eq!(
             op_interop(&rows[0]),
-            json!({ "nonce": "0", "source": source_metadata() })
+            json!({
+                "nonce": "0",
+                "expiry_deadline": EXPIRY_DEADLINE,
+                "source": source_metadata(),
+            })
         );
 
         feed(&ctx, DESTINATION, relay_logs()).await;
@@ -2163,7 +2192,9 @@ pub(super) mod tests {
             .unwrap_or_else(|| panic!("no ledger row at {block_hash} #{log_index}"))
     }
 
-    async fn message_0(db: &InterchainDatabase) -> Option<crosschain_messages::Model> {
+    pub(in super::super) async fn message_0(
+        db: &InterchainDatabase,
+    ) -> Option<crosschain_messages::Model> {
         let key = key_from_message_hash(&MESSAGE_0_ID_HASH, BRIDGE_ID).unwrap();
         crosschain_messages::Entity::find_by_id((key.message_id, BRIDGE_ID))
             .one(db.db.as_ref())
@@ -2853,13 +2884,8 @@ pub(super) mod tests {
         }
     }
 
-    #[test]
-    fn test_new_rejects_a_zero_pull_interval() {
-        // Validation precedes everything that needs a database.
-        let settings = OpInteropIndexerSettings {
-            pull_interval_ms: Duration::ZERO,
-            ..Default::default()
-        };
+    /// Validation precedes everything that needs a database.
+    fn new_rejects(settings: OpInteropIndexerSettings) -> anyhow::Error {
         let db = sea_orm::DatabaseConnection::Disconnected;
         let stats = Arc::new(StatsService::new(
             Arc::new(InterchainDatabase::new(Arc::new(db))),
@@ -2874,7 +2900,7 @@ pub(super) mod tests {
             start_block: 0,
             contracts: contracts(0),
         }];
-        let err = OpInteropIndexer::new(
+        OpInteropIndexer::new(
             stats,
             BRIDGE_ID,
             chains,
@@ -2882,8 +2908,37 @@ pub(super) mod tests {
             &buffer_settings(Duration::from_secs(60)),
         )
         .err()
-        .expect("a zero pull interval is rejected");
+        .expect("the settings are rejected")
+    }
+
+    #[test]
+    fn test_new_rejects_a_zero_pull_interval() {
+        let err = new_rejects(OpInteropIndexerSettings {
+            pull_interval_ms: Duration::ZERO,
+            ..Default::default()
+        });
         assert!(err.to_string().contains("pull_interval_ms"), "{err:#}");
+    }
+
+    #[test]
+    fn test_new_rejects_a_zero_expiry_window() {
+        let err = new_rejects(OpInteropIndexerSettings {
+            expiry_window_secs: Duration::ZERO,
+            ..Default::default()
+        });
+        assert!(err.to_string().contains("expiry_window_secs"), "{err:#}");
+    }
+
+    #[test]
+    fn test_new_rejects_a_zero_expiry_check_interval() {
+        let err = new_rejects(OpInteropIndexerSettings {
+            expiry_check_interval_secs: Duration::ZERO,
+            ..Default::default()
+        });
+        assert!(
+            err.to_string().contains("expiry_check_interval_secs"),
+            "{err:#}"
+        );
     }
 
     #[tokio::test]

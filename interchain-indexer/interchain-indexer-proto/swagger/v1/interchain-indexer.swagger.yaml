@@ -2279,12 +2279,15 @@ definitions:
       - MESSAGE_STATUS_READY_TO_CLAIM
       - MESSAGE_STATUS_PENDING_FINALITY
       - MESSAGE_STATUS_INVALIDATED
+      - MESSAGE_STATUS_EXPIRED
     default: MESSAGE_STATUS_INITIATED
     description: |2-
        - MESSAGE_STATUS_PENDING_FINALITY: Relayed, but at least one leg is above the indexer's confirmation
       boundary and can still be replaced. Not final.
        - MESSAGE_STATUS_INVALIDATED: The block holding the message's source event was replaced. The message is
       kept visible; it returns to another status if the source is re-included.
+       - MESSAGE_STATUS_EXPIRED: The relay deadline passed and no valid relay was executed. Final. Used by
+      OP interop.
   v1Pagination:
     type: object
     properties:

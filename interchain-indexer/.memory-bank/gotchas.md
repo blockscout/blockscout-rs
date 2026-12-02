@@ -3515,3 +3515,11 @@ Size `batch_size` from the densest blocks on the busiest chain of the set, not
 from the RPC's block-range limit. The OP staging pair (`config/op-interop`,
 staging set) needs `100`: a 500-block window there already hit the cap.
 
+## OP Interop: The Flush Does Not Know The Clock
+
+**OP interop: the flush does not know the clock.** `consolidate` has no clock,
+so a clock expiry is a fact (`clock_expiry`) the expiry job puts into the
+buffer entry; the fold turns it into `expired`. Writing the status directly
+would leave the entry `initiated` in `pending_messages` forever and race a
+relay that is read but not yet flushed. The deadline is the stored
+`expiry_deadline`, not `init_timestamp + window` (ADR-023).

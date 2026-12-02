@@ -39,6 +39,8 @@ pub enum MessageStatus {
     PendingFinality,
     #[sea_orm(string_value = "invalidated")]
     Invalidated,
+    #[sea_orm(string_value = "expired")]
+    Expired,
 }
 #[derive(Debug, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
 #[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "token_type")]

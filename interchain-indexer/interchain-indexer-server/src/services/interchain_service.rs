@@ -727,6 +727,7 @@ fn message_status_to_proto(status: &DbMessageStatus) -> MessageStatus {
         DbMessageStatus::ReadyToClaim => MessageStatus::MessageStatusReadyToClaim,
         DbMessageStatus::PendingFinality => MessageStatus::MessageStatusPendingFinality,
         DbMessageStatus::Invalidated => MessageStatus::MessageStatusInvalidated,
+        DbMessageStatus::Expired => MessageStatus::MessageStatusExpired,
     }
 }
 

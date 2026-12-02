@@ -7,6 +7,7 @@
 use std::cmp::Reverse;
 
 use alloy::primitives::B256;
+use chrono::NaiveDateTime;
 use interchain_indexer_entity::sea_orm_active_enums::MessageStatus;
 
 use super::types::{DestinationLeg, SourceLeg};
@@ -21,6 +22,9 @@ pub(super) struct LegView {
     pub(super) block_number: u64,
     pub(super) block_hash: B256,
     pub(super) log_index: u64,
+    /// The relay deadline of a source; `None` for a relay and for a source
+    /// stored before slice 7. It does not enter `order_key`.
+    pub(super) expiry_deadline: Option<NaiveDateTime>,
 }
 
 impl LegView {
@@ -30,6 +34,7 @@ impl LegView {
             block_number: leg.log.block_number,
             block_hash: leg.log.block_hash,
             log_index: leg.log.log_index,
+            expiry_deadline: leg.expiry_deadline,
         }
     }
 
@@ -39,6 +44,7 @@ impl LegView {
             block_number: leg.log.block_number,
             block_hash: leg.log.block_hash,
             log_index: leg.log.log_index,
+            expiry_deadline: None,
         }
     }
 
@@ -53,6 +59,7 @@ impl LegView {
             block_number: u64::try_from(row.block_number).ok()?,
             block_hash: B256::try_from(row.block_hash.as_slice()).ok()?,
             log_index: u64::try_from(row.log_index).ok()?,
+            expiry_deadline: None,
         })
     }
 
@@ -91,7 +98,17 @@ pub(super) fn shown(legs: &[LegView]) -> Option<usize> {
 }
 
 /// The message status the candidates imply; `None` means no canonical row.
-pub(super) fn status(sources: &[LegView], relays: &[LegView]) -> Option<MessageStatus> {
+///
+/// `clock_frontier` is the timestamp of the destination's confirmed frontier
+/// block, present only once the expiry job has put its fact into the entry
+/// (ADR-023). A confirmed active source whose deadline is strictly before it,
+/// with no active relay, is `Expired`: a relay at exactly the deadline is
+/// still valid.
+pub(super) fn status(
+    sources: &[LegView],
+    relays: &[LegView],
+    clock_frontier: Option<NaiveDateTime>,
+) -> Option<MessageStatus> {
     if sources.is_empty() {
         return None;
     }
@@ -99,7 +116,17 @@ pub(super) fn status(sources: &[LegView], relays: &[LegView]) -> Option<MessageS
         return Some(MessageStatus::Invalidated);
     };
     let Some(relay) = active(relays).map(|index| relays[index]) else {
-        return Some(MessageStatus::Initiated);
+        let expired = source.state == OpInteropEventState::Confirmed
+            && clock_frontier.is_some_and(|frontier| {
+                source
+                    .expiry_deadline
+                    .is_some_and(|deadline| deadline < frontier)
+            });
+        return Some(if expired {
+            MessageStatus::Expired
+        } else {
+            MessageStatus::Initiated
+        });
     };
     Some(
         if source.state == OpInteropEventState::Confirmed
@@ -124,7 +151,7 @@ pub(super) fn status_of_ledger(
             .filter_map(LegView::of_ledger)
             .collect()
     };
-    status(&views("sent_message"), &views("relayed_message"))
+    status(&views("sent_message"), &views("relayed_message"), None)
 }
 
 #[cfg(test)]
@@ -137,7 +164,26 @@ mod tests {
             block_number,
             block_hash: B256::repeat_byte(hash),
             log_index,
+            expiry_deadline: None,
         }
+    }
+
+    fn at(secs: i64) -> NaiveDateTime {
+        chrono::DateTime::from_timestamp(secs, 0)
+            .expect("valid timestamp")
+            .naive_utc()
+    }
+
+    fn with_deadline(state: OpInteropEventState, deadline: i64) -> LegView {
+        LegView {
+            expiry_deadline: Some(at(deadline)),
+            ..view(state, 10, 1, 1)
+        }
+    }
+
+    /// `status` with no clock fact.
+    fn fold(sources: &[LegView], relays: &[LegView]) -> Option<MessageStatus> {
+        status(sources, relays, None)
     }
 
     const P: OpInteropEventState = OpInteropEventState::Provisional;
@@ -148,29 +194,76 @@ mod tests {
     fn test_status_table() {
         let s = |state| vec![view(state, 10, 1, 1)];
         // No source: no row, whatever the relays say.
-        assert_eq!(status(&[], &[]), None);
-        assert_eq!(status(&[], &s(C)), None);
+        assert_eq!(fold(&[], &[]), None);
+        assert_eq!(fold(&[], &s(C)), None);
         // Every source retracted.
-        assert_eq!(status(&s(R), &[]), Some(MessageStatus::Invalidated));
-        assert_eq!(status(&s(R), &s(C)), Some(MessageStatus::Invalidated));
+        assert_eq!(fold(&s(R), &[]), Some(MessageStatus::Invalidated));
+        assert_eq!(fold(&s(R), &s(C)), Some(MessageStatus::Invalidated));
         // An active source, no active relay.
-        assert_eq!(status(&s(P), &[]), Some(MessageStatus::Initiated));
-        assert_eq!(status(&s(C), &s(R)), Some(MessageStatus::Initiated));
+        assert_eq!(fold(&s(P), &[]), Some(MessageStatus::Initiated));
+        assert_eq!(fold(&s(C), &s(R)), Some(MessageStatus::Initiated));
         // Both confirmed.
-        assert_eq!(status(&s(C), &s(C)), Some(MessageStatus::Completed));
+        assert_eq!(fold(&s(C), &s(C)), Some(MessageStatus::Completed));
         // Relayed, an active leg not confirmed.
-        assert_eq!(status(&s(P), &s(C)), Some(MessageStatus::PendingFinality));
-        assert_eq!(status(&s(C), &s(P)), Some(MessageStatus::PendingFinality));
-        assert_eq!(status(&s(P), &s(P)), Some(MessageStatus::PendingFinality));
+        assert_eq!(fold(&s(P), &s(C)), Some(MessageStatus::PendingFinality));
+        assert_eq!(fold(&s(C), &s(P)), Some(MessageStatus::PendingFinality));
+        assert_eq!(fold(&s(P), &s(P)), Some(MessageStatus::PendingFinality));
         // A confirmed relay beats a provisional one at the same side.
         assert_eq!(
-            status(&s(C), &[view(P, 20, 3, 2), view(C, 10, 3, 3)]),
+            fold(&s(C), &[view(P, 20, 3, 2), view(C, 10, 3, 3)]),
             Some(MessageStatus::Completed)
         );
         // A retracted source beside a live one.
         assert_eq!(
-            status(&[view(R, 5, 1, 1), view(C, 9, 1, 2)], &[]),
+            fold(&[view(R, 5, 1, 1), view(C, 9, 1, 2)], &[]),
             Some(MessageStatus::Initiated)
+        );
+    }
+
+    #[test]
+    fn test_status_table_clock_expiry() {
+        let deadline = 1_000;
+        let source = |state| [with_deadline(state, deadline)];
+        let expired = |state, frontier: i64| status(&source(state), &[], Some(at(frontier)));
+
+        // The frontier strictly after the deadline expires a confirmed source.
+        assert_eq!(expired(C, deadline + 1), Some(MessageStatus::Expired));
+        // At exactly the deadline a relay is still valid: not expired.
+        assert_eq!(expired(C, deadline), Some(MessageStatus::Initiated));
+        // Before the deadline.
+        assert_eq!(expired(C, deadline - 1), Some(MessageStatus::Initiated));
+        // A provisional source is never expired.
+        assert_eq!(expired(P, deadline + 1), Some(MessageStatus::Initiated));
+        // No clock fact: the deadline alone changes nothing.
+        assert_eq!(
+            status(&source(C), &[], None),
+            Some(MessageStatus::Initiated)
+        );
+        // A source with no deadline (stored before slice 7) never expires.
+        assert_eq!(
+            status(&[view(C, 10, 1, 1)], &[], Some(at(deadline + 1))),
+            Some(MessageStatus::Initiated)
+        );
+        // An active relay wins over the clock, confirmed or not.
+        let relay = |state| [view(state, 20, 1, 2)];
+        assert_eq!(
+            status(&source(C), &relay(C), Some(at(deadline + 1))),
+            Some(MessageStatus::Completed)
+        );
+        assert_eq!(
+            status(&source(C), &relay(P), Some(at(deadline + 1))),
+            Some(MessageStatus::PendingFinality)
+        );
+        // A retracted relay is not active: the message expires.
+        assert_eq!(
+            status(&source(C), &relay(R), Some(at(deadline + 1))),
+            Some(MessageStatus::Expired)
+        );
+        // No source, or every source retracted: the clock changes nothing.
+        assert_eq!(status(&[], &[], Some(at(deadline + 1))), None);
+        assert_eq!(
+            status(&source(R), &[], Some(at(deadline + 1))),
+            Some(MessageStatus::Invalidated)
         );
     }
 
@@ -209,7 +302,7 @@ mod tests {
         assert_eq!(active(&[view(P, 10, 2, 3), view(P, 10, 2, 9)]), Some(0));
         // The fold over a reversed-arrival relay list.
         assert_eq!(
-            status(&[view(C, 5, 1, 1)], &[view(C, 10, 3, 2), view(P, 20, 3, 3)]),
+            fold(&[view(C, 5, 1, 1)], &[view(C, 10, 3, 2), view(P, 20, 3, 3)]),
             Some(MessageStatus::Completed)
         );
     }

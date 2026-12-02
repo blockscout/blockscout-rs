@@ -74,6 +74,11 @@ impl crate::sea_orm_active_enums::TokenType {
 /// 3. Every value a protocol adds is non-terminal: it refines the
 ///    not-yet-terminal state. A terminal outcome is stored as `completed` or
 ///    `failed`, with the protocol's reason in `protocol_metadata` (`extra`).
+///    The one exception: a protocol may add a terminal value when its
+///    lifecycle defines a terminal outcome that is neither base meaning
+///    (delivered `completed`, failed `failed`). OP interop `expired` (the
+///    relay deadline passed with no valid relay) is the one such value
+///    (ADR-023).
 /// 4. `ConsolidatedMessage::is_final` implies a terminal status, not the
 ///    converse.
 /// 5. Status describes the protocol lifecycle only (ADR-004).
@@ -82,11 +87,12 @@ impl crate::sea_orm_active_enums::TokenType {
 ///    "Message Status Values".
 ///
 /// A new variant does not compile until it has an arm here. Its arm is
-/// `false` (clause 3); the test below rejects anything else.
+/// `false` (clause 3) unless an ADR makes it a terminal extension; the test
+/// below pins the terminal set.
 impl MessageStatus {
     pub fn is_terminal(&self) -> bool {
         match self {
-            Self::Completed | Self::Failed => true,
+            Self::Completed | Self::Failed | Self::Expired => true,
             Self::Initiated | Self::ReadyToClaim | Self::PendingFinality | Self::Invalidated => {
                 false
             }
@@ -101,15 +107,21 @@ mod tests {
     use crate::sea_orm_active_enums::MessageStatus;
 
     #[test]
-    fn test_message_status_is_terminal_only_for_completed_and_failed() {
+    fn test_message_status_is_terminal_only_for_completed_failed_and_expired() {
         let terminal: Vec<MessageStatus> = MessageStatus::iter()
             .filter(MessageStatus::is_terminal)
             .collect();
         assert_eq!(
             terminal,
-            vec![MessageStatus::Completed, MessageStatus::Failed],
-            "ADR-021: every value a protocol adds is non-terminal; store a terminal \
-             outcome as `completed` or `failed` with the reason in `protocol_metadata`"
+            vec![
+                MessageStatus::Completed,
+                MessageStatus::Failed,
+                MessageStatus::Expired
+            ],
+            "ADR-021/ADR-023: a protocol-added value is non-terminal unless an ADR \
+             makes it a terminal extension (OP interop `expired`); store any other \
+             terminal outcome as `completed` or `failed` with the reason in \
+             `protocol_metadata`"
         );
     }
 }

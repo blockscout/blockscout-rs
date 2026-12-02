@@ -13969,6 +13969,91 @@ mod tests {
         assert_messages_count(2).await;
     }
 
+    /// ADR-023: OP interop `expired` is terminal but never counted. Only
+    /// `completed` (any bridge) and `failed` (AMB) are countable, so an
+    /// `expired` message and its transfer stay `stats_processed = 0` after live
+    /// projection and after the backfill, while the completed control beside
+    /// each is counted.
+    #[tokio::test]
+    #[ignore = "needs database to run"]
+    async fn test_stats_gate_never_counts_an_expired_op_interop_message() {
+        let _db = init_db("test_stats_gate_expired_op_interop").await;
+        let conn = _db.client();
+        let db = conn.as_ref();
+        chains::Entity::insert_many([
+            chains::ActiveModel {
+                id: Set(1),
+                name: Set("A".into()),
+                ..Default::default()
+            },
+            chains::ActiveModel {
+                id: Set(100),
+                name: Set("B".into()),
+                ..Default::default()
+            },
+        ])
+        .exec(db)
+        .await
+        .unwrap();
+        bridges::Entity::insert(bridges::ActiveModel {
+            id: Set(1),
+            name: Set("op-interop".into()),
+            r#type: Set(Some(BridgeType::OpInterop)),
+            ..Default::default()
+        })
+        .exec(db)
+        .await
+        .unwrap();
+        let indexed = IndexedChains::from_pairs([(1, 1i64), (1, 100i64)]);
+
+        let seed = |base: i64| async move {
+            insert_status_gate_row(db, base, 1, MessageStatus::Expired, 0).await;
+            insert_status_gate_row(db, base + 1, 1, MessageStatus::Completed, 0).await;
+        };
+        let assert_counts = |base: i64, phase: &'static str| async move {
+            for (id, counted) in [(base, 0), (base + 1, 1)] {
+                let message = crosschain_messages::Entity::find_by_id((id, 1))
+                    .one(db)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(message.stats_processed, counted, "{phase}: message {id}");
+                let transfer = crosschain_transfers::Entity::find_by_id(id)
+                    .one(db)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(transfer.stats_processed, counted, "{phase}: transfer {id}");
+            }
+        };
+
+        // Live projection.
+        seed(10_000).await;
+        let pks = vec![(10_000i64, 1i32), (10_001, 1)];
+        let ids = vec![10_000i64, 10_001];
+        db.transaction(|tx| {
+            let indexed = indexed.clone();
+            Box::pin(async move {
+                crate::stats::projection::project_messages_batch(tx, &pks, &indexed).await?;
+                crate::stats::projection::project_transfers_batch(tx, &ids, &indexed).await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+        assert_counts(10_000, "live").await;
+
+        // Backfill.
+        seed(20_000).await;
+        let report = InterchainDatabase::new(conn.clone())
+            .backfill_stats_projection_round(&indexed, 19_999, 10_000, 19_999, 10_000)
+            .await
+            .unwrap();
+        assert_eq!(report.messages_scanned, 1, "only the completed control");
+        assert_eq!(report.transfers_scanned, 1, "only the completed control");
+        assert_counts(20_000, "backfill").await;
+    }
+
     #[tokio::test]
     #[ignore = "needs database to run"]
     async fn test_backfill_and_live_projection_agree() {

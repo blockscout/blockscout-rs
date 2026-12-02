@@ -1438,10 +1438,10 @@ mod tests {
 
     #[test]
     fn test_keep_terminal_sql_renders_the_former_literal() {
-        assert_eq!(terminal_statuses_sql(), "'completed', 'failed'");
+        assert_eq!(terminal_statuses_sql(), "'completed', 'failed', 'expired'");
         assert_eq!(
             keep_terminal_sql(),
-            "crosschain_messages.status::text IN ('completed', 'failed') AND EXCLUDED.status::text NOT IN ('completed', 'failed')"
+            "crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired')"
         );
         for status in MessageStatus::iter() {
             let label = status.to_value();
@@ -4165,7 +4165,7 @@ mod tests {
             .expect("the policy updates on conflict");
         assert!(
             after_update.contains(
-                "WHERE crosschain_messages.status::text NOT IN ('completed', 'failed') \
+                "WHERE crosschain_messages.status::text NOT IN ('completed', 'failed', 'expired') \
                  AND crosschain_messages.stats_processed = 0"
             ),
             "{sql}"
