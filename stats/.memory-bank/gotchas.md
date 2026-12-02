@@ -173,6 +173,26 @@ explicitly rather than working around the default elsewhere.
 
 ---
 
+## A Points Limit Also Stops Zero-Filling Before A Chart's First Point
+
+**Symptom:** the same `get_line_chart_data` range returns leading zeros when
+called with `point_limit: None`, but starts at the chart's first stored point
+(or returns nothing for a chart without rows) when called with `Some(limit)`.
+
+**Root cause:** `point_limit` is only set by the public `GetLineChart`
+endpoint, where the client picks `from`. A `from` centuries in the past used
+to make the server build a zero for every day up to the limit, so that path
+no longer fills before the first stored point. Internal callers still need
+the leading fill: `last_accurate_point` reads a short trailing window and
+takes the last non-approximate point from it, which for a young or empty
+chart is a filled zero. Without it the update fails with `Internal`. The
+main-page window charts (`query_window_chart`) rely on it too.
+
+**Fix:** pass `Some(limit)` only for client-chosen ranges. A new internal
+reader that needs a fully filled window must pass `None`.
+
+---
+
 ## Session Timezone Is Always UTC, So `TIMESTAMPTZ`/`TIMESTAMP` Casts Can't Drift
 
 **Symptom:** A raw-SQL chart casts an indexer column with
