@@ -58,6 +58,64 @@ pub(crate) struct SourceLeg {
     pub(crate) expiry_deadline: Option<NaiveDateTime>,
 }
 
+/// A `MessageExpired` log of the source chain: the on-chain proof of the
+/// terminal `expired` status (ADR-023).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExpiryFact {
+    pub(crate) log: LogRef,
+    pub(crate) message_hash: B256,
+    /// The destination's `block.timestamp` the exporter stamped.
+    pub(crate) undelivered_at: U256,
+}
+
+/// A `RefundETH` log of the source chain's `SuperchainETHBridge`: an attribute
+/// of an expired message, never a status.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RefundFact {
+    pub(crate) log: LogRef,
+    pub(crate) message_hash: B256,
+    /// `RefundETH.from`: the refunded account.
+    pub(crate) from: Address,
+    pub(crate) amount: U256,
+}
+
+/// An `UndeliveredMessageExported` log of the destination chain. Ledger only:
+/// it takes its fields as arguments and can name a message that does not exist.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ExportedEvent {
+    pub(super) log: LogRef,
+    pub(super) message_hash: B256,
+    pub(super) source: U256,
+    pub(super) source_messenger: Address,
+    pub(super) undelivered_at: U256,
+}
+
+/// The late lifecycle events of a transaction, each written to the ledger.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum LifecycleEvent {
+    Expired(ExpiryFact),
+    Refund(RefundFact),
+    Exported(ExportedEvent),
+}
+
+impl LifecycleEvent {
+    pub(super) fn log(&self) -> &LogRef {
+        match self {
+            Self::Expired(fact) => &fact.log,
+            Self::Refund(fact) => &fact.log,
+            Self::Exported(event) => &event.log,
+        }
+    }
+
+    pub(super) fn message_hash(&self) -> B256 {
+        match self {
+            Self::Expired(fact) => fact.message_hash,
+            Self::Refund(fact) => fact.message_hash,
+            Self::Exported(event) => event.message_hash,
+        }
+    }
+}
+
 /// One `CrossL2Inbox.ExecutingMessage` log: the on-chain `Identifier`
 /// verbatim, plus where the log itself was seen.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +198,12 @@ pub(crate) struct Message {
     /// it is never cleared.
     #[serde(default)]
     pub(crate) clock_expiry: Option<ClockExpiry>,
+    /// The on-chain `MessageExpired` of this message, from the confirmed read.
+    #[serde(default)]
+    pub(crate) expired_onchain: Option<ExpiryFact>,
+    /// The `RefundETH` of this message, from the confirmed read.
+    #[serde(default)]
+    pub(crate) refund: Option<RefundFact>,
 }
 
 /// Proof, set by the expiry job, that the destination's confirmed frontier
@@ -267,6 +331,24 @@ fn apply_leg<L: Leg>(candidates: &mut Vec<L>, mut leg: L) -> LegOutcome {
     }
 }
 
+/// The apply rule of a single-slot fact: `Set` when empty, `Unchanged` for the
+/// same log, otherwise the first log in content order (block number, log
+/// index, block hash) stays and the call reports `DuplicateLeg`.
+fn apply_fact<F>(slot: &mut Option<F>, fact: F, log_of: fn(&F) -> &LogRef) -> LegOutcome {
+    let Some(held) = slot.as_ref() else {
+        *slot = Some(fact);
+        return LegOutcome::Set;
+    };
+    if log_of(held).is_same_log(log_of(&fact)) {
+        return LegOutcome::Unchanged;
+    }
+    let content_order = |log: &LogRef| (log.block_number, log.log_index, log.block_hash);
+    if content_order(log_of(&fact)) < content_order(log_of(held)) {
+        *slot = Some(fact);
+    }
+    LegOutcome::DuplicateLeg
+}
+
 fn retract_legs<L: Leg>(candidates: &mut [L], logs: &[(B256, u64)]) -> bool {
     let mut changed = false;
     for leg in candidates.iter_mut().filter(|leg| {
@@ -339,6 +421,17 @@ impl Message {
         }
         self.clock_expiry = Some(fact);
         true
+    }
+
+    /// Records the on-chain expiry fact. The first log in content order is
+    /// kept; a different log is reported as `DuplicateLeg`.
+    pub(crate) fn apply_expiry(&mut self, fact: ExpiryFact) -> LegOutcome {
+        apply_fact(&mut self.expired_onchain, fact, |fact| &fact.log)
+    }
+
+    /// Records the refund fact; same rule as [`Self::apply_expiry`].
+    pub(crate) fn apply_refund(&mut self, fact: RefundFact) -> LegOutcome {
+        apply_fact(&mut self.refund, fact, |fact| &fact.log)
     }
 
     /// Any candidate on either side is not confirmed.
@@ -951,5 +1044,101 @@ mod tests {
             retracted.is_unsettled(),
             "a retracted candidate is not confirmed"
         );
+    }
+
+    fn expiry_fact(block_byte: u8, log_index: u64) -> ExpiryFact {
+        ExpiryFact {
+            log: log_ref(SOURCE_CHAIN_ID, block_byte, log_index),
+            message_hash: MESSAGE_0_HASH,
+            undelivered_at: U256::from(1_795_000_000_u64),
+        }
+    }
+
+    fn refund_fact(block_byte: u8, log_index: u64) -> RefundFact {
+        RefundFact {
+            log: log_ref(SOURCE_CHAIN_ID, block_byte, log_index),
+            message_hash: MESSAGE_0_HASH,
+            from: Address::repeat_byte(0x11),
+            amount: U256::from(5),
+        }
+    }
+
+    #[test]
+    fn test_apply_expiry_and_refund_keep_the_first_log_in_content_order() {
+        let mut message = Message::default();
+        assert_eq!(message.apply_expiry(expiry_fact(5, 3)), LegOutcome::Set);
+        assert_eq!(message.apply_refund(refund_fact(5, 4)), LegOutcome::Set);
+
+        // The same log again.
+        assert_eq!(
+            message.apply_expiry(expiry_fact(5, 3)),
+            LegOutcome::Unchanged
+        );
+        assert_eq!(
+            message.apply_refund(refund_fact(5, 4)),
+            LegOutcome::Unchanged
+        );
+
+        // A different log that is later in content order: reported, not kept.
+        assert_eq!(
+            message.apply_expiry(expiry_fact(5, 9)),
+            LegOutcome::DuplicateLeg
+        );
+        assert_eq!(message.expired_onchain.as_ref().unwrap().log.log_index, 3);
+        assert_eq!(
+            message.apply_expiry(expiry_fact(9, 1)),
+            LegOutcome::DuplicateLeg
+        );
+        assert_eq!(message.expired_onchain.as_ref().unwrap().log.log_index, 3);
+
+        // An earlier one wins: lowest block number, then log index, then hash.
+        assert_eq!(
+            message.apply_expiry(expiry_fact(4, 50)),
+            LegOutcome::DuplicateLeg
+        );
+        assert_eq!(
+            message.expired_onchain.as_ref().unwrap().log.block_number,
+            104
+        );
+        assert_eq!(
+            message.apply_expiry(expiry_fact(4, 7)),
+            LegOutcome::DuplicateLeg
+        );
+        assert_eq!(message.expired_onchain.as_ref().unwrap().log.log_index, 7);
+        let mut other_hash = expiry_fact(4, 7);
+        other_hash.log.block_hash = B256::repeat_byte(1);
+        assert_eq!(message.apply_expiry(other_hash), LegOutcome::DuplicateLeg);
+        assert_eq!(
+            message.expired_onchain.as_ref().unwrap().log.block_hash,
+            B256::repeat_byte(1)
+        );
+
+        assert_eq!(
+            message.apply_refund(refund_fact(3, 0)),
+            LegOutcome::DuplicateLeg
+        );
+        assert_eq!(message.refund.as_ref().unwrap().log.block_number, 103);
+
+        // Facts neither make an entry unsettled nor get retracted.
+        assert!(!message.is_unsettled());
+        assert!(!message.retract(&[(B256::repeat_byte(1), 7)]));
+        assert!(message.expired_onchain.is_some());
+    }
+
+    /// A payload stored before slice 7b has neither fact.
+    #[test]
+    fn test_message_payload_without_facts_deserializes() {
+        let message: Message =
+            serde_json::from_str(r#"{"sources": [], "destinations": []}"#).expect("old payload");
+        assert!(message.expired_onchain.is_none());
+        assert!(message.refund.is_none());
+
+        let mut with_facts = Message::default();
+        with_facts.apply_expiry(expiry_fact(5, 3));
+        with_facts.apply_refund(refund_fact(5, 4));
+        let round_tripped: Message =
+            serde_json::from_value(serde_json::to_value(&with_facts).unwrap()).unwrap();
+        assert_eq!(round_tripped.expired_onchain, with_facts.expired_onchain);
+        assert_eq!(round_tripped.refund, with_facts.refund);
     }
 }

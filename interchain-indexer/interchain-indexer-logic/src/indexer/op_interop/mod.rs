@@ -34,8 +34,10 @@ pub(crate) mod test_fixtures {
         abi::OpInteropRegistry,
         indexer::OpInteropContractConfig,
         version::{
-            CROSS_L2_INBOX, EXECUTING_MESSAGE_TOPIC0, L2_TO_L2_MESSENGER, RELAY_ETH_TOPIC0,
-            RELAYED_MESSAGE_TOPIC0, SEND_ETH_TOPIC0, SENT_MESSAGE_TOPIC0, SUPERCHAIN_ETH_BRIDGE,
+            CROSS_L2_INBOX, EXECUTING_MESSAGE_TOPIC0, L2_TO_L2_MESSENGER, MESSAGE_EXPIRED_TOPIC0,
+            REFUND_ETH_TOPIC0, RELAY_ETH_TOPIC0, RELAYED_MESSAGE_TOPIC0, SEND_ETH_TOPIC0,
+            SENT_MESSAGE_TOPIC0, SUPERCHAIN_ETH_BRIDGE, UNDELIVERED_MESSAGE_EXPORTED_TOPIC0,
+            UNDELIVERED_MESSAGE_EXPORTER,
         },
     };
 
@@ -50,6 +52,13 @@ pub(crate) mod test_fixtures {
         include_str!("../../../tests/fixtures/op_interop/simulated_send_devnet4.json");
     const SIMULATED_RELAY: &str =
         include_str!("../../../tests/fixtures/op_interop/simulated_relay_devnet5.json");
+    // Simulated like the two above (`eth_simulateV1` against the deployed
+    // bytecode of devnet-4 / devnet-5, 2026-11-14): real payloads, synthetic
+    // block and transaction hashes.
+    const SIMULATED_EXPIRY_SOURCE: &str =
+        include_str!("../../../tests/fixtures/op_interop/simulated_expiry_source_devnet4.json");
+    const SIMULATED_EXPIRY_DEST: &str =
+        include_str!("../../../tests/fixtures/op_interop/simulated_expiry_dest_devnet5.json");
 
     /// The logs of every call of a simulated block, one `Vec` per call.
     fn logs_by_call(raw: &str) -> Vec<Vec<Log>> {
@@ -73,6 +82,31 @@ pub(crate) mod test_fixtures {
     /// The relay fixture: one `relayMessage` transaction (four logs).
     pub(crate) fn relay_logs() -> Vec<Log> {
         logs_by_call(SIMULATED_RELAY).remove(0)
+    }
+
+    /// The expiry source fixture: three transactions of one block, `sendETH`
+    /// (`SentMessage`, `SendETH`), `expireMessage` (`MessageExpired`) and
+    /// `refundETH` (`RefundETH`); `ETHLiquidity` logs are not ours.
+    pub(crate) fn expiry_source_calls() -> Vec<Vec<Log>> {
+        logs_by_call(SIMULATED_EXPIRY_SOURCE)
+    }
+
+    /// The expiry destination fixture: one `exportUndeliveredMessage`
+    /// transaction (the exporter's log plus withdrawal logs that are not ours).
+    pub(crate) fn expiry_dest_logs() -> Vec<Log> {
+        logs_by_call(SIMULATED_EXPIRY_DEST).remove(0)
+    }
+
+    pub(crate) fn message_expired_log() -> Log {
+        log_with_topic0(expiry_source_calls().remove(1), MESSAGE_EXPIRED_TOPIC0)
+    }
+
+    pub(crate) fn refund_eth_log() -> Log {
+        log_with_topic0(expiry_source_calls().remove(2), REFUND_ETH_TOPIC0)
+    }
+
+    pub(crate) fn exported_log() -> Log {
+        log_with_topic0(expiry_dest_logs(), UNDELIVERED_MESSAGE_EXPORTED_TOPIC0)
     }
 
     fn log_with_topic0(logs: Vec<Log>, topic0: alloy::primitives::B256) -> Log {
@@ -143,7 +177,7 @@ pub(crate) mod test_fixtures {
         log_with_topic0(relay_logs(), RELAY_ETH_TOPIC0)
     }
 
-    /// The three contract entries of one chain, as `bridges.json` carries them.
+    /// The four contract entries of one chain, as `bridges.json` carries them.
     pub(crate) fn contracts(started_at_block: u64) -> Vec<OpInteropContractConfig> {
         vec![
             OpInteropContractConfig {
@@ -161,6 +195,12 @@ pub(crate) mod test_fixtures {
             OpInteropContractConfig {
                 address: SUPERCHAIN_ETH_BRIDGE,
                 kind: Some("superchain_eth_bridge".to_string()),
+                version: 1,
+                started_at_block,
+            },
+            OpInteropContractConfig {
+                address: UNDELIVERED_MESSAGE_EXPORTER,
+                kind: Some("undelivered_message_exporter".to_string()),
                 version: 1,
                 started_at_block,
             },

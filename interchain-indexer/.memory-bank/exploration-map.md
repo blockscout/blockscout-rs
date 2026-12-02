@@ -81,7 +81,7 @@
     (registry, startup floor checks, window resolution by block)
   - `interchain-indexer-logic/src/message_buffer/persistence.rs`
     (`reconcile_destination_executions` — multiple-execution handling, ADR-014;
-    `attach_detached_confirmations` — late confirmations of stored messages,
+    `attach_detached_evidence` — late confirmations and metadata patches of stored messages,
     ADR-015)
   - `interchain-indexer-logic/src/indexer/xdai/events.rs`
     (`pair_colocated_hash_signatures` — a hash-keyed signature sharing its

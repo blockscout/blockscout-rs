@@ -97,17 +97,27 @@ pub(super) fn shown(legs: &[LegView]) -> Option<usize> {
     active(legs).or_else(|| best(legs, |_| true))
 }
 
+/// The evidence of expiry an entry (or a message's ledger rows) holds
+/// (ADR-023). Either proves it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ExpiryEvidence {
+    /// The timestamp of the destination's confirmed frontier block, present
+    /// only once the expiry job has put its fact into the entry.
+    pub(super) clock_frontier: Option<NaiveDateTime>,
+    /// A confirmed on-chain `MessageExpired` of the message.
+    pub(super) onchain: bool,
+}
+
 /// The message status the candidates imply; `None` means no canonical row.
 ///
-/// `clock_frontier` is the timestamp of the destination's confirmed frontier
-/// block, present only once the expiry job has put its fact into the entry
-/// (ADR-023). A confirmed active source whose deadline is strictly before it,
-/// with no active relay, is `Expired`: a relay at exactly the deadline is
-/// still valid.
+/// Expiry is proven by `evidence`: a confirmed active source whose deadline is
+/// strictly before the clock frontier (a relay at exactly the deadline is
+/// still valid), or an on-chain `MessageExpired`. Either needs no active
+/// relay: an active relay still wins.
 pub(super) fn status(
     sources: &[LegView],
     relays: &[LegView],
-    clock_frontier: Option<NaiveDateTime>,
+    evidence: ExpiryEvidence,
 ) -> Option<MessageStatus> {
     if sources.is_empty() {
         return None;
@@ -117,11 +127,12 @@ pub(super) fn status(
     };
     let Some(relay) = active(relays).map(|index| relays[index]) else {
         let expired = source.state == OpInteropEventState::Confirmed
-            && clock_frontier.is_some_and(|frontier| {
-                source
-                    .expiry_deadline
-                    .is_some_and(|deadline| deadline < frontier)
-            });
+            && (evidence.onchain
+                || evidence.clock_frontier.is_some_and(|frontier| {
+                    source
+                        .expiry_deadline
+                        .is_some_and(|deadline| deadline < frontier)
+                }));
         return Some(if expired {
             MessageStatus::Expired
         } else {
@@ -140,7 +151,7 @@ pub(super) fn status(
 }
 
 /// Test oracle: `status` over the `sent_message` / `relayed_message` rows of
-/// one message.
+/// one message; `onchain` is a confirmed `message_expired` row.
 #[cfg(test)]
 pub(super) fn status_of_ledger(
     rows: &[interchain_indexer_entity::op_interop_events::Model],
@@ -151,7 +162,19 @@ pub(super) fn status_of_ledger(
             .filter_map(LegView::of_ledger)
             .collect()
     };
-    status(&views("sent_message"), &views("relayed_message"), None)
+    // Facts enter the entry from confirmed reads only: a provisional
+    // `message_expired` row proves nothing yet.
+    let onchain = views("message_expired")
+        .iter()
+        .any(|view| view.state == OpInteropEventState::Confirmed);
+    status(
+        &views("sent_message"),
+        &views("relayed_message"),
+        ExpiryEvidence {
+            clock_frontier: None,
+            onchain,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -183,8 +206,20 @@ mod tests {
 
     /// `status` with no clock fact.
     fn fold(sources: &[LegView], relays: &[LegView]) -> Option<MessageStatus> {
-        status(sources, relays, None)
+        status(sources, relays, ExpiryEvidence::default())
     }
+
+    fn clock(frontier: i64) -> ExpiryEvidence {
+        ExpiryEvidence {
+            clock_frontier: Some(at(frontier)),
+            onchain: false,
+        }
+    }
+
+    const ONCHAIN: ExpiryEvidence = ExpiryEvidence {
+        clock_frontier: None,
+        onchain: true,
+    };
 
     const P: OpInteropEventState = OpInteropEventState::Provisional;
     const C: OpInteropEventState = OpInteropEventState::Confirmed;
@@ -224,7 +259,7 @@ mod tests {
     fn test_status_table_clock_expiry() {
         let deadline = 1_000;
         let source = |state| [with_deadline(state, deadline)];
-        let expired = |state, frontier: i64| status(&source(state), &[], Some(at(frontier)));
+        let expired = |state, frontier: i64| status(&source(state), &[], clock(frontier));
 
         // The frontier strictly after the deadline expires a confirmed source.
         assert_eq!(expired(C, deadline + 1), Some(MessageStatus::Expired));
@@ -236,35 +271,79 @@ mod tests {
         assert_eq!(expired(P, deadline + 1), Some(MessageStatus::Initiated));
         // No clock fact: the deadline alone changes nothing.
         assert_eq!(
-            status(&source(C), &[], None),
+            status(&source(C), &[], ExpiryEvidence::default()),
             Some(MessageStatus::Initiated)
         );
         // A source with no deadline (stored before slice 7) never expires.
         assert_eq!(
-            status(&[view(C, 10, 1, 1)], &[], Some(at(deadline + 1))),
+            status(&[view(C, 10, 1, 1)], &[], clock(deadline + 1)),
             Some(MessageStatus::Initiated)
         );
         // An active relay wins over the clock, confirmed or not.
         let relay = |state| [view(state, 20, 1, 2)];
         assert_eq!(
-            status(&source(C), &relay(C), Some(at(deadline + 1))),
+            status(&source(C), &relay(C), clock(deadline + 1)),
             Some(MessageStatus::Completed)
         );
         assert_eq!(
-            status(&source(C), &relay(P), Some(at(deadline + 1))),
+            status(&source(C), &relay(P), clock(deadline + 1)),
             Some(MessageStatus::PendingFinality)
         );
         // A retracted relay is not active: the message expires.
         assert_eq!(
-            status(&source(C), &relay(R), Some(at(deadline + 1))),
+            status(&source(C), &relay(R), clock(deadline + 1)),
             Some(MessageStatus::Expired)
         );
         // No source, or every source retracted: the clock changes nothing.
-        assert_eq!(status(&[], &[], Some(at(deadline + 1))), None);
+        assert_eq!(status(&[], &[], clock(deadline + 1)), None);
         assert_eq!(
-            status(&source(R), &[], Some(at(deadline + 1))),
+            status(&source(R), &[], clock(deadline + 1)),
             Some(MessageStatus::Invalidated)
         );
+    }
+
+    #[test]
+    fn test_status_table_onchain_expiry() {
+        let source = |state| [with_deadline(state, 1_000)];
+        // No deadline and no clock fact needed: the on-chain event proves it.
+        assert_eq!(
+            status(&[view(C, 10, 1, 1)], &[], ONCHAIN),
+            Some(MessageStatus::Expired)
+        );
+        assert_eq!(
+            status(&source(C), &[], ONCHAIN),
+            Some(MessageStatus::Expired)
+        );
+        // The source must be active and confirmed.
+        assert_eq!(
+            status(&source(P), &[], ONCHAIN),
+            Some(MessageStatus::Initiated)
+        );
+        assert_eq!(
+            status(&source(R), &[], ONCHAIN),
+            Some(MessageStatus::Invalidated)
+        );
+        // No source: no row. An active relay still wins.
+        assert_eq!(status(&[], &[], ONCHAIN), None);
+        assert_eq!(
+            status(&source(C), &[view(C, 20, 1, 2)], ONCHAIN),
+            Some(MessageStatus::Completed)
+        );
+        assert_eq!(
+            status(&source(C), &[view(P, 20, 1, 2)], ONCHAIN),
+            Some(MessageStatus::PendingFinality)
+        );
+        // A retracted relay is not active.
+        assert_eq!(
+            status(&source(C), &[view(R, 20, 1, 2)], ONCHAIN),
+            Some(MessageStatus::Expired)
+        );
+        // Both proofs together.
+        let both = ExpiryEvidence {
+            clock_frontier: Some(at(2_000)),
+            onchain: true,
+        };
+        assert_eq!(status(&source(C), &[], both), Some(MessageStatus::Expired));
     }
 
     #[test]

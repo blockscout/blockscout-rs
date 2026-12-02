@@ -513,6 +513,8 @@ fn action_log_and_hash(action: &TxAction) -> (&LogRef, B256) {
     match action {
         TxAction::Send(leg) => (&leg.log, leg.message_hash),
         TxAction::Relay(leg) => (&leg.log, leg.message_hash),
+        TxAction::Expire(fact) => (&fact.log, fact.message_hash),
+        TxAction::Refund(fact) => (&fact.log, fact.message_hash),
     }
 }
 
@@ -529,6 +531,7 @@ fn ledger_row_blocks(planned: &[(B256, Vec<u64>, TxPlan)]) -> BTreeSet<u64> {
                         .iter()
                         .map(|action| action_log_and_hash(action).0.block_number),
                 )
+                .chain(plan.lifecycle.iter().map(|event| event.log().block_number))
         })
         .collect()
 }
@@ -583,6 +586,8 @@ async fn write_ledger_rows(
                 TxAction::Relay(leg) => {
                     consolidation::relayed_row(ctx.bridge_id, message_id, leg, state)
                 }
+                // Their rows come from `plan.lifecycle`.
+                TxAction::Expire(_) | TxAction::Refund(_) => continue,
             };
             rows.push(row.with_context(|| {
                 format!(
@@ -590,6 +595,26 @@ async fn write_ledger_rows(
                     log.block_number, log.log_index
                 )
             })?);
+        }
+        for event in &plan.lifecycle {
+            let log = event.log();
+            let message_id = key_from_message_hash(&event.message_hash(), ctx.bridge_id)
+                .with_context(|| {
+                    format!(
+                        "OP interop message key (block {}, log_index {})",
+                        log.block_number, log.log_index
+                    )
+                })?
+                .message_id;
+            rows.push(
+                consolidation::lifecycle_row(ctx.bridge_id, message_id, event, state)
+                    .with_context(|| {
+                        format!(
+                            "OP interop lifecycle event (block {}, log_index {}) does not fit the storage types",
+                            log.block_number, log.log_index
+                        )
+                    })?,
+            );
         }
     }
     if rows.is_empty() {
@@ -3063,5 +3088,399 @@ pub(super) mod tests {
         ctx.range_processed(SOURCE, ScanDirection::Catchup, 100, 200)
             .await;
         assert_eq!(frontier(), 20);
+    }
+
+    // --- Late lifecycle events (slice 7b, ADR-023) ---
+
+    use super::super::test_fixtures::{expiry_dest_logs, expiry_source_calls};
+
+    /// The `sendETH` transaction of the expiry fixture: the same message 0,
+    /// in another block (498953).
+    pub(in super::super) fn late_send() -> Vec<Log> {
+        expiry_source_calls().remove(0)
+    }
+
+    /// The `expireMessage` transaction: one `MessageExpired`.
+    pub(in super::super) fn late_expire() -> Vec<Log> {
+        expiry_source_calls().remove(1)
+    }
+
+    /// The `refundETH` transaction: one `RefundETH`.
+    pub(in super::super) fn late_refund() -> Vec<Log> {
+        expiry_source_calls().remove(2)
+    }
+
+    pub(in super::super) fn message_0_key() -> crate::message_buffer::Key {
+        key_from_message_hash(&MESSAGE_0_ID_HASH, BRIDGE_ID).unwrap()
+    }
+
+    fn entry_is_buffered(buffer: &MessageBuffer<Message>) -> bool {
+        buffer.contains_hot(&message_0_key())
+    }
+
+    /// The fixture's expiry block: its number and timestamp.
+    const LATE_BLOCK: u64 = 498_953;
+
+    /// The `extra.op_interop` parts both late events leave on the row.
+    fn assert_late_facts(row: &crosschain_messages::Model, refund: bool) {
+        let extra = op_interop(row);
+        assert_eq!(extra["message_expired"]["block_number"], LATE_BLOCK);
+        assert_eq!(extra["message_expired"]["log_index"], 3);
+        assert_eq!(
+            extra["message_expired"]["tx_hash"],
+            "0xda4cece285eac56c192d25f332bebe9778d3ebdf3426149fb964fcddd1a7f927"
+        );
+        assert!(extra["message_expired"]["undelivered_at"].is_string());
+        assert!(extra["message_expired"]["timestamp"].is_string());
+        if refund {
+            assert_eq!(extra["refund"]["block_number"], LATE_BLOCK);
+            assert_eq!(extra["refund"]["log_index"], 5);
+            assert_eq!(
+                extra["refund"]["recipient"],
+                "0x1111111111111111111111111111111111111111"
+            );
+            assert!(extra["refund"]["amount"].is_string());
+        } else {
+            assert!(extra.get("refund").is_none());
+        }
+        // The legs written before are still there.
+        assert!(extra["source"].is_object());
+        assert!(extra["nonce"].is_string());
+    }
+
+    /// The ledger rows of the message, linked by `(message_id, message_hash)`.
+    async fn linked_kinds(db: &InterchainDatabase) -> Vec<String> {
+        let mut kinds: Vec<String> = op_interop_events::Entity::find()
+            .filter(op_interop_events::Column::MessageId.eq(message_0_id()))
+            .filter(op_interop_events::Column::MessageHash.eq(MESSAGE_0_ID_HASH.to_vec()))
+            .all(db.db.as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.event_kind)
+            .collect();
+        kinds.sort();
+        kinds
+    }
+
+    async fn assert_replay_changes_nothing(
+        db: &InterchainDatabase,
+        ctx: &RunContext,
+        buffer: &MessageBuffer<Message>,
+        batches: Vec<(i64, Vec<Log>)>,
+    ) {
+        let ledger_before = ledger_snapshot(db).await;
+        let messages_before = message_snapshot(db).await;
+        let stats_before = stats_snapshot(db).await;
+        for (chain_id, logs) in batches {
+            feed(ctx, chain_id, logs).await;
+        }
+        buffer.run().await.unwrap();
+        assert_eq!(ledger_snapshot(db).await, ledger_before);
+        assert_eq!(message_snapshot(db).await, messages_before);
+        assert_eq!(stats_snapshot(db).await, stats_before);
+        assert_status_matches_fold(db).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_late_message_expired_without_clock_expires_the_message() {
+        let (_guard, db) = setup("op_late_expired_no_clock").await;
+        let buffer = new_buffer(&db, Duration::from_secs(60));
+        let ctx = run_context(&db, buffer.clone());
+
+        feed(&ctx, SOURCE, late_send()).await;
+        buffer.run().await.unwrap();
+        assert_eq!(
+            message_0(&db).await.unwrap().status,
+            MessageStatus::Initiated
+        );
+        assert!(entry_is_buffered(&buffer));
+
+        feed(&ctx, SOURCE, late_expire()).await;
+        buffer.run().await.unwrap();
+
+        let row = message_0(&db).await.unwrap();
+        assert_eq!(row.status, MessageStatus::Expired);
+        assert_eq!(row.stats_processed, 0);
+        assert!(!entry_is_buffered(&buffer), "final, evicted from hot");
+        assert_eq!(pending_count(&db).await, 0, "and from the cold tier");
+        assert_late_facts(&row, false);
+        assert_eq!(
+            linked_kinds(&db).await,
+            vec!["message_expired", "sent_message"]
+        );
+        let expired = ledger_rows_of(&db, "message_expired").await;
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].state, "confirmed");
+        assert_eq!(expired[0].chain_id, SOURCE);
+        assert_eq!(expired[0].src_chain_id, None, "no identifier columns");
+        assert!(expired[0].event_data["undelivered_at"].is_string());
+        assert_status_matches_fold(&db).await;
+        assert_eq!(messages(&db).await.len(), 1);
+
+        assert_replay_changes_nothing(
+            &db,
+            &ctx,
+            &buffer,
+            vec![(SOURCE, late_send()), (SOURCE, late_expire())],
+        )
+        .await;
+        assert!(!entry_is_buffered(&buffer));
+        assert_eq!(pending_count(&db).await, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_late_backward_catch_up_order_refund_expire_send() {
+        let (_guard, db) = setup("op_late_backward_order").await;
+        let buffer = new_buffer(&db, Duration::from_secs(60));
+        let ctx = run_context(&db, buffer.clone());
+
+        feed(&ctx, SOURCE, late_refund()).await;
+        buffer.run().await.unwrap();
+        feed(&ctx, SOURCE, late_expire()).await;
+        buffer.run().await.unwrap();
+        assert!(
+            messages(&db).await.is_empty(),
+            "no canonical row before the send"
+        );
+        assert!(entry_is_buffered(&buffer), "the late entry waits");
+
+        feed(&ctx, SOURCE, late_send()).await;
+        buffer.run().await.unwrap();
+
+        let row = message_0(&db).await.unwrap();
+        assert_eq!(row.status, MessageStatus::Expired);
+        assert_late_facts(&row, true);
+        assert!(!entry_is_buffered(&buffer));
+        assert_eq!(pending_count(&db).await, 0);
+        assert_eq!(
+            linked_kinds(&db).await,
+            vec!["message_expired", "refund_eth", "sent_message"]
+        );
+        assert_status_matches_fold(&db).await;
+
+        assert_replay_changes_nothing(
+            &db,
+            &ctx,
+            &buffer,
+            vec![
+                (SOURCE, late_refund()),
+                (SOURCE, late_expire()),
+                (SOURCE, late_send()),
+            ],
+        )
+        .await;
+        assert!(!entry_is_buffered(&buffer));
+        assert_eq!(pending_count(&db).await, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_late_refund_without_a_source_never_makes_a_row() {
+        let (_guard, db) = setup("op_late_refund_no_source").await;
+        let buffer = new_buffer(&db, Duration::from_secs(60));
+        let ctx = run_context(&db, buffer.clone());
+
+        feed(&ctx, SOURCE, late_refund()).await;
+        buffer.run().await.unwrap();
+        feed(&ctx, SOURCE, late_refund()).await;
+        buffer.run().await.unwrap();
+
+        assert!(messages(&db).await.is_empty());
+        assert!(entry_is_buffered(&buffer), "the entry stays in the buffer");
+        assert_eq!(linked_kinds(&db).await, vec!["refund_eth"]);
+        let refund = ledger_rows_of(&db, "refund_eth").await;
+        assert_eq!(refund.len(), 1, "the replay upserts the same row");
+        assert_eq!(
+            refund[0].event_data["from"],
+            "0x1111111111111111111111111111111111111111"
+        );
+        assert!(refund[0].event_data["amount"].is_string());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_late_export_before_a_relay_is_ledger_only() {
+        let (_guard, db) = setup("op_late_export_then_relay").await;
+        let buffer = new_buffer(&db, Duration::from_secs(60));
+        let ctx = run_context(&db, buffer.clone());
+
+        feed(&ctx, SOURCE, send_batch()).await;
+        buffer.run().await.unwrap();
+        let before = message_snapshot(&db).await;
+
+        feed(&ctx, DESTINATION, expiry_dest_logs()).await;
+        buffer.run().await.unwrap();
+
+        let exported = ledger_rows_of(&db, "undelivered_message_exported").await;
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported[0].chain_id, DESTINATION);
+        assert_eq!(exported[0].state, "confirmed");
+        assert_eq!(exported[0].message_id, Some(message_0_id()));
+        assert_eq!(exported[0].message_hash, Some(MESSAGE_0_ID_HASH.to_vec()));
+        assert_eq!(exported[0].event_data["source"], SOURCE.to_string());
+        assert!(exported[0].event_data["source_messenger"].is_string());
+        assert!(exported[0].event_data["undelivered_at"].is_string());
+        assert_eq!(message_snapshot(&db).await, before, "the row is untouched");
+        assert_eq!(pending_count(&db).await, 0, "no entry was created");
+        assert!(entry_is_buffered(&buffer));
+
+        feed(&ctx, DESTINATION, relay_logs()).await;
+        buffer.run().await.unwrap();
+
+        assert_eq!(
+            message_0(&db).await.unwrap().status,
+            MessageStatus::Completed
+        );
+        assert_eq!(
+            ledger_rows_of(&db, "undelivered_message_exported")
+                .await
+                .len(),
+            1
+        );
+        assert!(!entry_is_buffered(&buffer));
+        assert_status_matches_fold(&db).await;
+        assert_replay_changes_nothing(
+            &db,
+            &ctx,
+            &buffer,
+            vec![
+                (SOURCE, send_batch()),
+                (DESTINATION, expiry_dest_logs()),
+                (DESTINATION, relay_logs()),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_late_overlay_facts_write_only_provisional_ledger_rows() {
+        let (_guard, db) = setup("op_late_overlay_confirmed").await;
+        let buffer = new_buffer(&db, Duration::from_secs(60));
+        let ctx = run_context(&db, buffer.clone());
+        feed(&ctx, SOURCE, late_send()).await;
+        buffer.run().await.unwrap();
+
+        feed_overlay(&ctx, SOURCE, late_expire()).await;
+        feed_overlay(&ctx, SOURCE, late_refund()).await;
+        buffer.run().await.unwrap();
+
+        let row = message_0(&db).await.unwrap();
+        assert_eq!(row.status, MessageStatus::Initiated, "status unchanged");
+        assert!(entry_is_buffered(&buffer), "the entry is not final");
+        assert!(op_interop(&row).get("message_expired").is_none());
+        assert!(op_interop(&row).get("refund").is_none());
+        let expired = ledger_rows_of(&db, "message_expired").await;
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].state, "provisional");
+        assert_eq!(
+            ledger_rows_of(&db, "refund_eth").await[0].state,
+            "provisional"
+        );
+        assert_status_matches_fold(&db).await;
+
+        // The same logs read confirmed.
+        feed(&ctx, SOURCE, late_expire()).await;
+        feed(&ctx, SOURCE, late_refund()).await;
+        buffer.run().await.unwrap();
+
+        let row = message_0(&db).await.unwrap();
+        assert_eq!(row.status, MessageStatus::Expired);
+        assert_late_facts(&row, true);
+        assert_eq!(
+            ledger_rows_of(&db, "message_expired").await[0].state,
+            "confirmed"
+        );
+        assert_eq!(
+            ledger_rows_of(&db, "refund_eth").await[0].state,
+            "confirmed"
+        );
+        assert_status_matches_fold(&db).await;
+        assert_replay_changes_nothing(
+            &db,
+            &ctx,
+            &buffer,
+            vec![
+                (SOURCE, late_send()),
+                (SOURCE, late_expire()),
+                (SOURCE, late_refund()),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_late_overlay_fact_in_a_replaced_block_is_retracted_by_the_sweep() {
+        let (_guard, db) = setup("op_late_overlay_replaced").await;
+        let buffer = new_buffer(&db, Duration::from_secs(60));
+        let ctx = run_context(&db, buffer.clone());
+        feed(&ctx, SOURCE, late_send()).await;
+        buffer.run().await.unwrap();
+
+        // The overlay read the log in a block the canonical chain replaced.
+        feed_overlay(&ctx, SOURCE, in_block(late_expire(), 0xAB, None, None)).await;
+        buffer.run().await.unwrap();
+        let expired = ledger_rows_of(&db, "message_expired").await;
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].state, "provisional");
+
+        let outcome = sweep_at(&ctx, SOURCE, LATE_BLOCK).await;
+        buffer.run().await.unwrap();
+
+        assert_eq!(outcome.retracted, 1);
+        assert_eq!(outcome.entries, 0, "no buffer entry is touched");
+        assert_eq!(
+            ledger_rows_of(&db, "message_expired").await[0].state,
+            "retracted"
+        );
+        let row = message_0(&db).await.unwrap();
+        assert_eq!(row.status, MessageStatus::Initiated);
+        assert!(op_interop(&row).get("message_expired").is_none());
+        assert_status_matches_fold(&db).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_late_expired_message_and_its_transfer_are_never_counted() {
+        let (_guard, db) = setup("op_late_stats").await;
+        seed_native_tokens_into(&db, BRIDGE_ID, &[SOURCE, DESTINATION]).await;
+        let buffer = new_buffer(&db, Duration::from_secs(60));
+        let ctx = run_context(&db, buffer.clone());
+
+        feed(&ctx, SOURCE, late_send()).await;
+        feed(&ctx, SOURCE, late_expire()).await;
+        feed(&ctx, SOURCE, late_refund()).await;
+        buffer.run().await.unwrap();
+        db.backfill_stats_until_idle(&IndexedChains::from_pairs([
+            (BRIDGE_ID, SOURCE),
+            (BRIDGE_ID, DESTINATION),
+        ]))
+        .await
+        .unwrap();
+
+        let row = message_0(&db).await.unwrap();
+        assert_eq!(row.status, MessageStatus::Expired);
+        assert_eq!(row.stats_processed, 0);
+        assert_eq!(transfers(&db).await.len(), 1, "the transfer row exists");
+        assert_eq!(transfers(&db).await[0].stats_processed, 0);
+        assert!(
+            stats_messages::Entity::find()
+                .all(db.db.as_ref())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            stats_asset_edges::Entity::find()
+                .all(db.db.as_ref())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_status_matches_fold(&db).await;
     }
 }

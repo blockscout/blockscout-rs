@@ -23,6 +23,11 @@ pub(crate) const L2_TO_L2_MESSENGER: Address = address!("42000000000000000000000
 pub(crate) const SUPERCHAIN_ETH_BRIDGE: Address =
     address!("4200000000000000000000000000000000000024");
 
+/// `UndeliveredMessageExporter` predeploy, the same address on every member
+/// chain.
+pub(crate) const UNDELIVERED_MESSAGE_EXPORTER: Address =
+    address!("4200000000000000000000000000000000000030");
+
 /// The contract kinds this indexer reads; the `kind` of a `bridges.json`
 /// contract entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -30,13 +35,15 @@ pub(crate) enum OpInteropContractKind {
     CrossL2Inbox,
     L2ToL2Messenger,
     SuperchainEthBridge,
+    UndeliveredMessageExporter,
 }
 
 impl OpInteropContractKind {
-    pub(crate) const ALL: [Self; 3] = [
+    pub(crate) const ALL: [Self; 4] = [
         Self::CrossL2Inbox,
         Self::L2ToL2Messenger,
         Self::SuperchainEthBridge,
+        Self::UndeliveredMessageExporter,
     ];
 
     pub(crate) fn as_str(&self) -> &'static str {
@@ -44,6 +51,7 @@ impl OpInteropContractKind {
             Self::CrossL2Inbox => "cross_l2_inbox",
             Self::L2ToL2Messenger => "l2_to_l2_messenger",
             Self::SuperchainEthBridge => "superchain_eth_bridge",
+            Self::UndeliveredMessageExporter => "undelivered_message_exporter",
         }
     }
 
@@ -53,6 +61,7 @@ impl OpInteropContractKind {
             Self::CrossL2Inbox => CROSS_L2_INBOX,
             Self::L2ToL2Messenger => L2_TO_L2_MESSENGER,
             Self::SuperchainEthBridge => SUPERCHAIN_ETH_BRIDGE,
+            Self::UndeliveredMessageExporter => UNDELIVERED_MESSAGE_EXPORTER,
         }
     }
 }
@@ -93,6 +102,16 @@ pub(crate) const SENT_MESSAGE_TOPIC0: B256 =
 pub(crate) const RELAYED_MESSAGE_TOPIC0: B256 =
     b256!("c270d73e26d2d39dee7ef92093555927e344e243415547ecc350b2b5385b68a2");
 
+/// `MessageExpired(bytes32,uint256)`
+pub(crate) const MESSAGE_EXPIRED_TOPIC0: B256 =
+    b256!("1eeb4f50372d18bdf2560c875fcaf19adee0adbe82a4242b47cd3ec5a3f3c32d");
+/// `RefundETH(address,uint256,bytes32)`
+pub(crate) const REFUND_ETH_TOPIC0: B256 =
+    b256!("505de91519e0cf74e6679d1c1cff0321504bf8ad91b6af9be0b30f0150edad95");
+/// `UndeliveredMessageExported(bytes32,uint256,address,uint256)`
+pub(crate) const UNDELIVERED_MESSAGE_EXPORTED_TOPIC0: B256 =
+    b256!("1f8c424adc6dfc9721173830dfcfcc32cfa4495584f4e8eda281baddc12bfc6d");
+
 /// `SendETH(address,address,uint256,uint256)`
 pub(crate) const SEND_ETH_TOPIC0: B256 =
     b256!("ed98a2ff78833375c368471a747cdf0633024dde3f870feb08a934ac5be83402");
@@ -103,8 +122,9 @@ pub(crate) const RELAY_ETH_TOPIC0: B256 =
 pub(crate) const RELAY_ETH_SELECTOR: [u8; 4] = [0x4f, 0x0e, 0xdc, 0xc9];
 
 /// The events this indexer reads. `as_str` is the `event` metric label. For
-/// the messenger and inbox events it is also `op_interop_events.event_kind`;
-/// `SendEth` and `RelayEth` are metric labels only and never reach the ledger.
+/// the messenger and inbox events and the three late lifecycle events it is
+/// also `op_interop_events.event_kind`; `SendEth` and `RelayEth` are metric
+/// labels only and never reach the ledger.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[allow(clippy::enum_variant_names)] // the names mirror the on-chain events
 pub(crate) enum OpInteropEvent {
@@ -113,6 +133,9 @@ pub(crate) enum OpInteropEvent {
     RelayedMessage,
     SendEth,
     RelayEth,
+    MessageExpired,
+    RefundEth,
+    UndeliveredMessageExported,
 }
 
 impl OpInteropEvent {
@@ -123,6 +146,9 @@ impl OpInteropEvent {
             Self::RelayedMessage => "relayed_message",
             Self::SendEth => "send_eth",
             Self::RelayEth => "relay_eth",
+            Self::MessageExpired => "message_expired",
+            Self::RefundEth => "refund_eth",
+            Self::UndeliveredMessageExported => "undelivered_message_exported",
         }
     }
 }
@@ -210,11 +236,17 @@ static L2_TO_L2_MESSENGER_V1: Grammar = Grammar {
             signature: "event RelayedMessage(uint256 indexed source, uint256 indexed messageNonce, bytes32 indexed messageHash, bytes32 returnDataHash)",
             topic0: RELAYED_MESSAGE_TOPIC0,
         },
+        GrammarEvent {
+            event: OpInteropEvent::MessageExpired,
+            signature: "event MessageExpired(bytes32 indexed messageHash, uint256 undeliveredAt)",
+            topic0: MESSAGE_EXPIRED_TOPIC0,
+        },
     ],
 };
 
-/// Grammar revision 1: `SuperchainETHBridge` 2.0.0. Both events are
-/// diagnostics only; the transfer comes from the message payload.
+/// Grammar revision 1: `SuperchainETHBridge` 2.0.0. `SendETH` and `RelayETH`
+/// are diagnostics only (the transfer comes from the message payload);
+/// `RefundETH` is the refund attribute of an expired message.
 static SUPERCHAIN_ETH_BRIDGE_V1: Grammar = Grammar {
     kind: OpInteropContractKind::SuperchainEthBridge,
     version: 1,
@@ -229,13 +261,31 @@ static SUPERCHAIN_ETH_BRIDGE_V1: Grammar = Grammar {
             signature: "event RelayETH(address indexed from, address indexed to, uint256 amount, uint256 source)",
             topic0: RELAY_ETH_TOPIC0,
         },
+        GrammarEvent {
+            event: OpInteropEvent::RefundEth,
+            signature: "event RefundETH(address indexed from, uint256 amount, bytes32 indexed messageHash)",
+            topic0: REFUND_ETH_TOPIC0,
+        },
     ],
 };
 
-static GRAMMARS: [&Grammar; 3] = [
+/// Grammar revision 1: `UndeliveredMessageExporter`, a destination-side
+/// contract new in the Lagoon set.
+static UNDELIVERED_MESSAGE_EXPORTER_V1: Grammar = Grammar {
+    kind: OpInteropContractKind::UndeliveredMessageExporter,
+    version: 1,
+    events: &[GrammarEvent {
+        event: OpInteropEvent::UndeliveredMessageExported,
+        signature: "event UndeliveredMessageExported(bytes32 indexed messageHash, uint256 indexed source, address sourceMessenger, uint256 undeliveredAt)",
+        topic0: UNDELIVERED_MESSAGE_EXPORTED_TOPIC0,
+    }],
+};
+
+static GRAMMARS: [&Grammar; 4] = [
     &CROSS_L2_INBOX_V1,
     &L2_TO_L2_MESSENGER_V1,
     &SUPERCHAIN_ETH_BRIDGE_V1,
+    &UNDELIVERED_MESSAGE_EXPORTER_V1,
 ];
 
 /// The grammar of `(kind, version)`. An unknown pair is a config error.
@@ -298,9 +348,20 @@ mod tests {
             SUPERCHAIN_ETH_BRIDGE
         );
 
-        // Kinds of later slices are not accepted yet: accepting and ignoring
-        // them would make a typo indistinguishable from an unused kind.
-        for unknown in ["undelivered_message_exporter", "CrossL2Inbox", ""] {
+        assert_eq!(
+            "undelivered_message_exporter"
+                .parse::<OpInteropContractKind>()
+                .unwrap(),
+            OpInteropContractKind::UndeliveredMessageExporter
+        );
+        assert_eq!(
+            OpInteropContractKind::UndeliveredMessageExporter.predeploy_address(),
+            UNDELIVERED_MESSAGE_EXPORTER
+        );
+
+        // Unknown kinds are not accepted: accepting and ignoring them would
+        // make a typo indistinguishable from an unused kind.
+        for unknown in ["undelivered_exporter", "CrossL2Inbox", ""] {
             let err = unknown
                 .parse::<OpInteropContractKind>()
                 .expect_err("unknown kind rejected");
@@ -374,5 +435,11 @@ mod tests {
         assert_eq!(OpInteropEvent::RelayedMessage.as_str(), "relayed_message");
         assert_eq!(OpInteropEvent::SendEth.as_str(), "send_eth");
         assert_eq!(OpInteropEvent::RelayEth.as_str(), "relay_eth");
+        assert_eq!(OpInteropEvent::MessageExpired.as_str(), "message_expired");
+        assert_eq!(OpInteropEvent::RefundEth.as_str(), "refund_eth");
+        assert_eq!(
+            OpInteropEvent::UndeliveredMessageExported.as_str(),
+            "undelivered_message_exported"
+        );
     }
 }

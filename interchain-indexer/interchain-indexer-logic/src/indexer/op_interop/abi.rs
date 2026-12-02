@@ -60,6 +60,17 @@ pub(crate) mod v1 {
             uint256 source
         );
 
+        event MessageExpired(bytes32 indexed messageHash, uint256 undeliveredAt);
+
+        event RefundETH(address indexed from, uint256 amount, bytes32 indexed messageHash);
+
+        event UndeliveredMessageExported(
+            bytes32 indexed messageHash,
+            uint256 indexed source,
+            address sourceMessenger,
+            uint256 undeliveredAt
+        );
+
         function relayETH(address from, address to, uint256 amount);
     }
 }
@@ -226,13 +237,16 @@ mod tests {
     use super::{
         super::{
             test_fixtures::{
-                DESTINATION_CHAIN_ID, SOURCE_CHAIN_ID, executing_message_log, relay_eth_log,
-                relayed_message_log, send_eth_log, sent_message_logs,
+                DESTINATION_CHAIN_ID, SOURCE_CHAIN_ID, executing_message_log, exported_log,
+                message_expired_log, refund_eth_log, relay_eth_log, relayed_message_log,
+                send_eth_log, sent_message_logs,
             },
             version::{
-                CROSS_L2_INBOX, EXECUTING_MESSAGE_TOPIC0, L2_TO_L2_MESSENGER, RELAY_ETH_SELECTOR,
-                RELAY_ETH_TOPIC0, RELAYED_MESSAGE_TOPIC0, SEND_ETH_TOPIC0, SENT_MESSAGE_TOPIC0,
-                SUPERCHAIN_ETH_BRIDGE,
+                CROSS_L2_INBOX, EXECUTING_MESSAGE_TOPIC0, L2_TO_L2_MESSENGER,
+                MESSAGE_EXPIRED_TOPIC0, REFUND_ETH_TOPIC0, RELAY_ETH_SELECTOR, RELAY_ETH_TOPIC0,
+                RELAYED_MESSAGE_TOPIC0, SEND_ETH_TOPIC0, SENT_MESSAGE_TOPIC0,
+                SUPERCHAIN_ETH_BRIDGE, UNDELIVERED_MESSAGE_EXPORTED_TOPIC0,
+                UNDELIVERED_MESSAGE_EXPORTER,
             },
         },
         *,
@@ -252,6 +266,12 @@ mod tests {
             contract(CROSS_L2_INBOX, "cross_l2_inbox", 1, 465_679),
             contract(L2_TO_L2_MESSENGER, "l2_to_l2_messenger", 1, 465_679),
             contract(SUPERCHAIN_ETH_BRIDGE, "superchain_eth_bridge", 1, 465_679),
+            contract(
+                UNDELIVERED_MESSAGE_EXPORTER,
+                "undelivered_message_exporter",
+                1,
+                465_679,
+            ),
         ]
     }
 
@@ -277,6 +297,18 @@ mod tests {
         let send_eth = send_eth_log();
         assert_eq!(send_eth.topic0(), Some(&SEND_ETH_TOPIC0));
         assert_eq!(send_eth.address(), SUPERCHAIN_ETH_BRIDGE);
+        let message_expired = message_expired_log();
+        assert_eq!(message_expired.topic0(), Some(&MESSAGE_EXPIRED_TOPIC0));
+        assert_eq!(message_expired.address(), L2_TO_L2_MESSENGER);
+        let refund_eth = refund_eth_log();
+        assert_eq!(refund_eth.topic0(), Some(&REFUND_ETH_TOPIC0));
+        assert_eq!(refund_eth.address(), SUPERCHAIN_ETH_BRIDGE);
+        let exported = exported_log();
+        assert_eq!(
+            exported.topic0(),
+            Some(&UNDELIVERED_MESSAGE_EXPORTED_TOPIC0)
+        );
+        assert_eq!(exported.address(), UNDELIVERED_MESSAGE_EXPORTER);
         let relay_eth = relay_eth_log();
         assert_eq!(relay_eth.topic0(), Some(&RELAY_ETH_TOPIC0));
         assert_eq!(relay_eth.address(), SUPERCHAIN_ETH_BRIDGE);
@@ -298,6 +330,12 @@ mod tests {
         );
         assert_eq!(v1::SentMessage::SIGNATURE_HASH, SENT_MESSAGE_TOPIC0);
         assert_eq!(v1::RelayedMessage::SIGNATURE_HASH, RELAYED_MESSAGE_TOPIC0);
+        assert_eq!(v1::MessageExpired::SIGNATURE_HASH, MESSAGE_EXPIRED_TOPIC0);
+        assert_eq!(v1::RefundETH::SIGNATURE_HASH, REFUND_ETH_TOPIC0);
+        assert_eq!(
+            v1::UndeliveredMessageExported::SIGNATURE_HASH,
+            UNDELIVERED_MESSAGE_EXPORTED_TOPIC0
+        );
         assert_eq!(v1::SendETH::SIGNATURE_HASH, SEND_ETH_TOPIC0);
         assert_eq!(v1::RelayETH::SIGNATURE_HASH, RELAY_ETH_TOPIC0);
         assert_eq!(v1::relayETHCall::SELECTOR, RELAY_ETH_SELECTOR);
@@ -325,14 +363,14 @@ mod tests {
 
     #[test]
     fn test_registry_rejects_unknown_kind() {
-        for unknown in ["undelivered_message_exporter", "l2_to_l2_mesenger"] {
+        for unknown in ["undelivered_exporter", "l2_to_l2_mesenger"] {
             let mut contracts = valid_contracts();
             contracts[1].kind = Some(unknown.to_string());
             let message = registry_error(contracts);
             assert!(
                 message.contains("unknown OP interop contract kind")
                     && message
-                        .contains("cross_l2_inbox, l2_to_l2_messenger, superchain_eth_bridge")
+                        .contains("cross_l2_inbox, l2_to_l2_messenger, superchain_eth_bridge, undelivered_message_exporter")
                     && message.contains("420130019"),
                 "unexpected error: {message}"
             );
@@ -392,7 +430,7 @@ mod tests {
 
     #[test]
     fn test_registry_requires_every_kind_per_chain() {
-        for missing in [0, 1, 2] {
+        for missing in [0, 1, 2, 3] {
             let mut contracts = valid_contracts();
             let removed = contracts.remove(missing);
             let message = registry_error(contracts);
@@ -425,12 +463,18 @@ mod tests {
     }
 
     #[test]
-    fn test_registry_filter_covers_three_addresses_and_five_topics() {
+    fn test_registry_filter_covers_four_addresses_and_eight_topics() {
         let source = valid_contracts();
         let destination = vec![
             contract(CROSS_L2_INBOX, "cross_l2_inbox", 1, 829_213),
             contract(L2_TO_L2_MESSENGER, "l2_to_l2_messenger", 1, 829_213),
             contract(SUPERCHAIN_ETH_BRIDGE, "superchain_eth_bridge", 1, 829_213),
+            contract(
+                UNDELIVERED_MESSAGE_EXPORTER,
+                "undelivered_message_exporter",
+                1,
+                829_213,
+            ),
         ];
         let registry = OpInteropRegistry::from_chain_contracts([
             (SOURCE_CHAIN_ID as i64, source.as_slice()),
@@ -442,17 +486,21 @@ mod tests {
             let filter = registry
                 .filter_for_chain(chain_id as i64)
                 .expect("filter for a configured chain");
-            assert_eq!(filter.address.len(), 3);
+            assert_eq!(filter.address.len(), 4);
+            assert!(filter.address.contains(&UNDELIVERED_MESSAGE_EXPORTER));
             assert!(filter.address.contains(&CROSS_L2_INBOX));
             assert!(filter.address.contains(&L2_TO_L2_MESSENGER));
             assert!(filter.address.contains(&SUPERCHAIN_ETH_BRIDGE));
-            assert_eq!(filter.topics[0].len(), 5);
+            assert_eq!(filter.topics[0].len(), 8);
             for topic in [
                 EXECUTING_MESSAGE_TOPIC0,
                 SENT_MESSAGE_TOPIC0,
                 RELAYED_MESSAGE_TOPIC0,
                 SEND_ETH_TOPIC0,
                 RELAY_ETH_TOPIC0,
+                MESSAGE_EXPIRED_TOPIC0,
+                REFUND_ETH_TOPIC0,
+                UNDELIVERED_MESSAGE_EXPORTED_TOPIC0,
             ] {
                 assert!(filter.topics[0].contains(&topic));
             }

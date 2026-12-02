@@ -2902,8 +2902,8 @@ is not closed; `SELECT … FOR UPDATE` on the edge load would close both.
 ## Backward Catchup Orphans Confirmations Of Messages Finalized In A Later Batch
 
 **Status: fixed for xDai (2026-09-29, ADR-015); still present for AMB.** xDai
-implements `Consolidate::detached_confirmations`, and
-`persistence::attach_detached_confirmations` attaches such an entry's
+implements `Consolidate::detached_evidence`, and
+`persistence::attach_detached_evidence` attaches such an entry's
 confirmations to the stored row inside the maintenance transaction and resolves
 the key. AMB keeps the `None` default, so the shape below still forms there.
 
@@ -3029,7 +3029,7 @@ that carries evidence but is not checked would let real evidence be dropped.
 Classify the new field explicitly: identity metadata (`identity`, `direction`,
 `chain_ids` — ignored), the payload (`validator_confirmations`), or evidence
 that must be empty. Add a case to
-`detached_confirmations_is_confirmation_only_iff_no_evidence`.
+`detached_evidence_is_evidence_only_iff_no_evidence`.
 
 ## xDai Gno→Eth `messageHash` Correlation State Is Process-Local
 
@@ -3523,3 +3523,11 @@ buffer entry; the fold turns it into `expired`. Writing the status directly
 would leave the entry `initiated` in `pending_messages` forever and race a
 relay that is read but not yet flushed. The deadline is the stored
 `expiry_deadline`, not `init_timestamp + window` (ADR-023).
+
+## OP Interop: `MessageExpired` And `RefundETH` Arrive After Eviction
+
+**OP interop: `MessageExpired` and `RefundETH` arrive after eviction.** The
+clock job expires and evicts a message about 7 days after the send;
+`MessageExpired` comes 8+ days after it and `RefundETH` later still. Both land
+in a fresh entry with no source and reach the stored row only through
+`Consolidate::detached_evidence` (ADR-023, ADR-015).

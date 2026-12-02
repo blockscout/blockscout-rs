@@ -103,6 +103,50 @@ pub struct OpInterop {
     /// milliseconds (`rfc3339_millis_z`), on every status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expiry_deadline: Option<String>,
+    /// The source chain's on-chain `MessageExpired`, once indexed. Written by
+    /// the flush or attached to the stored row later (ADR-023).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_expired: Option<OpInteropMessageExpired>,
+    /// The `RefundETH` of an expired message, once indexed. An attribute: the
+    /// status stays `expired`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refund: Option<OpInteropRefund>,
+}
+
+/// The `MessageExpired` log of the source chain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpInteropMessageExpired {
+    pub block_number: u64,
+    /// 0x-hex, lower case.
+    pub block_hash: String,
+    /// Block-level log index.
+    pub log_index: u64,
+    /// 0x-hex, lower case.
+    pub tx_hash: String,
+    /// The block's timestamp, RFC 3339 UTC with milliseconds
+    /// (`rfc3339_millis_z`).
+    pub timestamp: String,
+    /// `MessageExpired.undeliveredAt`: the destination's block timestamp the
+    /// exporter stamped, decimal.
+    pub undelivered_at: String,
+}
+
+/// The `RefundETH` log of the source chain's `SuperchainETHBridge`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpInteropRefund {
+    pub block_number: u64,
+    /// 0x-hex, lower case.
+    pub block_hash: String,
+    /// Block-level log index.
+    pub log_index: u64,
+    /// 0x-hex, lower case.
+    pub tx_hash: String,
+    /// The block's timestamp, RFC 3339 UTC with milliseconds.
+    pub timestamp: String,
+    /// `RefundETH.from`: the refunded account, 0x-hex, lower case.
+    pub recipient: String,
+    /// The refunded amount in wei, decimal.
+    pub amount: String,
 }
 
 /// Where one leg's messenger log (`SentMessage` or `RelayedMessage`) was seen.
@@ -395,6 +439,36 @@ impl OpInteropLegRef {
     }
 }
 
+impl OpInteropMessageExpired {
+    fn extra_value(&self) -> Value {
+        let mut out = Map::new();
+        out.insert("block_number".to_string(), self.block_number.into());
+        out.insert("block_hash".to_string(), self.block_hash.clone().into());
+        out.insert("log_index".to_string(), self.log_index.into());
+        out.insert("tx_hash".to_string(), self.tx_hash.clone().into());
+        out.insert("timestamp".to_string(), self.timestamp.clone().into());
+        out.insert(
+            "undelivered_at".to_string(),
+            self.undelivered_at.clone().into(),
+        );
+        Value::Object(out)
+    }
+}
+
+impl OpInteropRefund {
+    fn extra_value(&self) -> Value {
+        let mut out = Map::new();
+        out.insert("block_number".to_string(), self.block_number.into());
+        out.insert("block_hash".to_string(), self.block_hash.clone().into());
+        out.insert("log_index".to_string(), self.log_index.into());
+        out.insert("tx_hash".to_string(), self.tx_hash.clone().into());
+        out.insert("timestamp".to_string(), self.timestamp.clone().into());
+        out.insert("recipient".to_string(), self.recipient.clone().into());
+        out.insert("amount".to_string(), self.amount.clone().into());
+        Value::Object(out)
+    }
+}
+
 impl PublicMetadata for OpInterop {
     const EXTRA_KEY: &'static str = "op_interop";
 
@@ -413,6 +487,12 @@ impl PublicMetadata for OpInterop {
                 "expiry_deadline".to_string(),
                 expiry_deadline.clone().into(),
             );
+        }
+        if let Some(message_expired) = &self.message_expired {
+            out.insert("message_expired".to_string(), message_expired.extra_value());
+        }
+        if let Some(refund) = &self.refund {
+            out.insert("refund".to_string(), refund.extra_value());
         }
         if let Some(executing_message) = &self.executing_message {
             let identifier = &executing_message.identifier;
@@ -750,6 +830,8 @@ mod tests {
                 destination: None,
                 executing_message: None,
                 expiry_deadline: None,
+                message_expired: None,
+                refund: None,
             }),
             ..Default::default()
         }
@@ -782,6 +864,8 @@ mod tests {
                     },
                 }),
                 expiry_deadline: Some("2026-11-25T10:00:00.000Z".to_string()),
+                message_expired: None,
+                refund: None,
             }),
             ..Default::default()
         }
@@ -846,6 +930,74 @@ mod tests {
         assert_eq!(
             completed,
             serde_json::json!({"op_interop": op_interop_completed_json()})
+        );
+    }
+
+    fn op_interop_expired_with_refund() -> ProtocolMetadata {
+        let mut metadata = op_interop_initiated();
+        let op_interop = metadata.op_interop.as_mut().unwrap();
+        op_interop.message_expired = Some(OpInteropMessageExpired {
+            block_number: 500_000,
+            block_hash: "0x01".to_string(),
+            log_index: 3,
+            tx_hash: "0x02".to_string(),
+            timestamp: "2026-11-26T10:00:00.000Z".to_string(),
+            undelivered_at: "1795000000".to_string(),
+        });
+        op_interop.refund = Some(OpInteropRefund {
+            block_number: 500_001,
+            block_hash: "0x03".to_string(),
+            log_index: 5,
+            tx_hash: "0x04".to_string(),
+            timestamp: "2026-11-26T10:00:02.000Z".to_string(),
+            recipient: "0x1111111111111111111111111111111111111111".to_string(),
+            amount: "1000000000000000000".to_string(),
+        });
+        metadata
+    }
+
+    #[test]
+    fn test_op_interop_expiry_and_refund_serialize_when_present_and_not_when_absent() {
+        let absent = op_interop_initiated().to_json_value().unwrap();
+        assert!(absent["op_interop"].get("message_expired").is_none());
+        assert!(absent["op_interop"].get("refund").is_none());
+
+        let present = op_interop_expired_with_refund().to_json_value().unwrap();
+        assert_eq!(
+            present["op_interop"]["message_expired"],
+            serde_json::json!({
+                "block_number": 500000,
+                "block_hash": "0x01",
+                "log_index": 3,
+                "tx_hash": "0x02",
+                "timestamp": "2026-11-26T10:00:00.000Z",
+                "undelivered_at": "1795000000"
+            })
+        );
+        assert_eq!(
+            present["op_interop"]["refund"],
+            serde_json::json!({
+                "block_number": 500001,
+                "block_hash": "0x03",
+                "log_index": 5,
+                "tx_hash": "0x04",
+                "timestamp": "2026-11-26T10:00:02.000Z",
+                "recipient": "0x1111111111111111111111111111111111111111",
+                "amount": "1000000000000000000"
+            })
+        );
+        let round_tripped = ProtocolMetadata::from_json_value(Some(present.clone())).unwrap();
+        assert_eq!(round_tripped, op_interop_expired_with_refund());
+
+        // The public render carries every stored field of both.
+        let extra = Value::Object(op_interop_expired_with_refund().render_extra());
+        assert_eq!(
+            extra["op_interop"]["message_expired"],
+            present["op_interop"]["message_expired"]
+        );
+        assert_eq!(
+            extra["op_interop"]["refund"],
+            present["op_interop"]["refund"]
         );
     }
 

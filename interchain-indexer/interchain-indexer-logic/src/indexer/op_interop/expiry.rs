@@ -948,4 +948,76 @@ mod tests {
             rfc3339_millis_z(utc(SEND_TS + 3600))
         );
     }
+
+    /// Send -> clock expiry (the job) -> `MessageExpired` -> `RefundETH`: the
+    /// status stays `expired`, and the two late events reach the stored row
+    /// through the detached-evidence channel, each in a fresh entry.
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_expiry_then_late_message_expired_and_refund_attach_to_the_row() {
+        use crate::indexer::op_interop::indexer::tests::{
+            late_expire, late_refund, late_send, message_0_key,
+        };
+
+        // The expiry fixture's send is 62 seconds after the base fixture's.
+        let send_ts = SEND_TS + 62;
+        let stand = stand("op_expiry_then_late_facts", send_ts + WINDOW + 1).await;
+        let hot = |stand: &Stand| stand.buffer.contains_hot(&message_0_key());
+
+        feed(&stand.ctx, SOURCE, late_send()).await;
+        stand.buffer.run().await.unwrap();
+        assert_eq!(
+            expire_chain(&stand.ctx, DESTINATION).await.unwrap(),
+            expired(1)
+        );
+        let row = message_0(&stand.db).await.unwrap();
+        assert_eq!(row.status, MessageStatus::Expired);
+        assert!(!hot(&stand), "the clock job evicted the entry");
+        let created_at = row.created_at;
+
+        // 8+ days later: a fresh entry with no source.
+        feed(&stand.ctx, SOURCE, late_expire()).await;
+        assert!(hot(&stand), "a fresh entry holds the fact");
+        stand.buffer.run().await.unwrap();
+        let row = message_0(&stand.db).await.unwrap();
+        assert_eq!(row.status, MessageStatus::Expired);
+        assert_eq!(op_interop(&row)["message_expired"]["block_number"], 498_953);
+        assert!(op_interop(&row).get("refund").is_none());
+        assert!(op_interop(&row)["source"].is_object());
+        assert!(!hot(&stand), "the evidence-only entry is resolved");
+        assert_eq!(pending_count(&stand.db).await, 0);
+
+        feed(&stand.ctx, SOURCE, late_refund()).await;
+        stand.buffer.run().await.unwrap();
+        let row = message_0(&stand.db).await.unwrap();
+        assert_eq!(row.status, MessageStatus::Expired);
+        assert_eq!(op_interop(&row)["refund"]["log_index"], 5);
+        assert_eq!(
+            op_interop(&row)["message_expired"]["log_index"],
+            3,
+            "the earlier attribute survives the later patch"
+        );
+        assert!(!hot(&stand));
+        assert_eq!(pending_count(&stand.db).await, 0);
+        assert_eq!(
+            messages(&stand.db).await.len(),
+            1,
+            "no second canonical row"
+        );
+        assert_eq!(row.created_at, created_at);
+        assert_eq!(row.stats_processed, 0);
+
+        // A replay of every batch changes nothing.
+        let before = messages(&stand.db).await;
+        for logs in [late_send(), late_expire(), late_refund()] {
+            feed(&stand.ctx, SOURCE, logs).await;
+        }
+        stand.buffer.run().await.unwrap();
+        let after = messages(&stand.db).await;
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].status, MessageStatus::Expired);
+        assert_eq!(after[0].protocol_metadata, before[0].protocol_metadata);
+        assert_eq!(after[0].created_at, created_at);
+        assert_eq!(pending_count(&stand.db).await, 0);
+    }
 }

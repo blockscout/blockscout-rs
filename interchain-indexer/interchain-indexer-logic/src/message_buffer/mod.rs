@@ -10,9 +10,7 @@ mod types;
 
 pub use buffer::MessageBuffer;
 pub(crate) use persistence::ProvisionalEvent;
-pub use types::{
-    Consolidate, ConsolidatedMessage, DestinationExecution, DetachedConfirmations, Key,
-};
+pub use types::{Consolidate, ConsolidatedMessage, DestinationExecution, DetachedEvidence, Key};
 
 pub(crate) fn token_keys_from_flushed_for_enrichment(
     flushed: &[ConsolidatedMessage],

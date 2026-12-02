@@ -44,7 +44,11 @@ still on the old notation). They did not contribute to any execution.
    as a second execution in `amb_message_anomalies`. There is one row per
    validator, as the primary key already enforces. A bucket that never executed
    never counts.
-2. **Detached-confirmation channel.** `Consolidate` gains a second defaulted
+2. **Detached-confirmation channel.** *Amended 2026-12-02:* the channel is now
+   `detached_evidence` / `DetachedEvidence` / `attach_detached_evidence`; it
+   also carries a `protocol_metadata` patch and an `evidence_only` flag
+   (formerly `confirmation_only`), and never writes a status (ADR-023). The
+   text below keeps the original names. `Consolidate` gains a second defaulted
    method, `detached_confirmations(&self, &Key) -> Option<DetachedConfirmations>`
    (`None` by default). `plan_maintenance` asks every dirty `NotReady` entry for
    it. Inside the maintenance transaction, after the flush and before pending
@@ -134,12 +138,13 @@ the other execution as canonical.
 - ADR-014 — first-seen canonical execution and the defaulted observation-channel
   pattern this reuses.
 - `interchain-indexer-logic/src/message_buffer/types.rs` —
-  `Consolidate::detached_confirmations`, `DetachedConfirmations`.
+  `Consolidate::detached_evidence`, `DetachedEvidence` (formerly
+  `detached_confirmations`, `DetachedConfirmations`).
 - `interchain-indexer-logic/src/message_buffer/maintenance.rs` —
   `plan_maintenance`, `commit_maintenance`, `resolved_hot_evictions`,
   `evict_resolved_keys`.
 - `interchain-indexer-logic/src/message_buffer/persistence.rs` —
-  `attach_detached_confirmations`.
+  `attach_detached_evidence` (formerly `attach_detached_confirmations`).
 - `interchain-indexer-logic/src/indexer/xdai/consolidation.rs` —
   `holds_only_confirmations`, `confirmation_models`.
 - `interchain-indexer-logic/src/indexer/xdai/events.rs` —

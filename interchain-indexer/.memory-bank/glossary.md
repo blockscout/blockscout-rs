@@ -161,16 +161,18 @@ database, so the comparison cannot live there. Returns a plain `Vec` because it
 runs before the transaction opens. AMB and Avalanche inherit the empty default
 and pay nothing for it.
 
-## Detached Confirmation Channel
+## Detached Evidence Channel
 
-The defaulted `Consolidate::detached_confirmations` method: an entry that cannot
-consolidate on its own (typically a late validator signature for an already
-finalized message) reports its confirmations, and the maintenance transaction
-attaches them to the stored `crosschain_messages` row with the same key
-(`persistence::attach_detached_confirmations`). Only an entry that held nothing
-but confirmations is resolved and evicted. Returns `Option`, not `Result`,
-because it runs before the transaction opens. AMB and Avalanche inherit the
-`None` default. See ADR-015.
+The defaulted `Consolidate::detached_evidence` method: an entry that cannot
+consolidate on its own (a late validator signature, or an OP interop
+`MessageExpired` / `RefundETH`, for an already finalized message) reports its
+confirmations and/or a `protocol_metadata` patch, and the maintenance
+transaction attaches them to the stored `crosschain_messages` row with the same
+key (`persistence::attach_detached_evidence`). It never writes a status and
+never inserts a row. Only an entry that held nothing but that evidence is
+resolved and evicted. Returns `Option`, not `Result`, because it runs before the
+transaction opens. AMB and Avalanche inherit the `None` default. See ADR-015 and
+ADR-023.
 
 ## Teleporter / ICM
 

@@ -8,10 +8,10 @@
 
 ## Scope
 
-This is part 1: the `expired` status and the clock job that proves it from the
-destination chain's confirmed block time. The on-chain proof (`MessageExpired`
-and the refund) and the channel that attaches it to a message come in a
-follow-up change, which extends this ADR.
+Part 1 (decisions 1-5): the `expired` status and the clock job that proves it
+from the destination chain's confirmed block time. Part 2 (decisions 6-10): the
+on-chain proof (`MessageExpired`), the refund attribute, the exporter event, and
+the channel that attaches late evidence to an already-stored message.
 
 ## Context
 
@@ -68,6 +68,50 @@ follow-up change, which extends this ADR.
    | Ingestion or maintenance runs during the job | `alter_existing_durably` holds the maintenance lock; the job serializes with them |
    | A crash between the alter and the flush | The fact is persisted with the entry; the next tick finds the row still `initiated`, re-applies and flushes |
 
+6. **`MessageExpired` is a second proof of `expired`.** The source messenger
+   emits `MessageExpired(messageHash, undeliveredAt)`. It implies the PRD
+   condition: the destination's `UndeliveredMessageExporter` reverts on a
+   relayed message and stamps `undeliveredAt` with its own `block.timestamp`;
+   `expireMessage` on the source requires `undeliveredAt > sentAt +
+   expiryPeriod`; and `expiryPeriod` (8 days) exceeds the protocol's
+   `EXPIRY_WINDOW` (7 days). So at a destination time past the deadline the
+   message had no relay, and a later relay would be invalid. The fold accepts
+   either proof (`ExpiryEvidence`: the clock condition or `onchain`) for a
+   confirmed active source with no active relay; an active relay still wins.
+   OP interop writes no `failed` at all.
+7. **Facts enter the entry from the confirmed read only.** `MessageExpired` and
+   `RefundETH` become `Message.expired_onchain` / `Message.refund` only in
+   `ReadMode::Confirmed` (`TxAction::Expire` / `Refund`). The overlay writes
+   their provisional ledger rows and nothing else, because a terminal status
+   must never come from a block that can still be replaced (ADR-021 decision
+   10). The confirmed read later upserts the rows `confirmed`, or the sweep's
+   ledger step retracts them; the sweep needs no change. Two different logs for
+   one fact keep the first in content order (block number, log index, block
+   hash) and report `duplicate_leg`.
+8. **`RefundETH` is an attribute; `UndeliveredMessageExported` is ledger-only.**
+   `RefundETH` becomes `extra.op_interop.refund`; the status stays `expired`.
+   `UndeliveredMessageExported` (on the destination) is recorded in the ledger
+   only, because it carries no time condition, takes its fields as arguments,
+   can name a message that does not exist, and can occur several times for one
+   message. All three late events have `op_interop_events` rows linked by
+   `(message_id, message_hash)`, written at ingestion with the batch's state;
+   the flush never writes them.
+9. **The channel is generalized to detached evidence.** The clock job expires
+   and evicts a message about 7 days after the send; `MessageExpired` comes 8+
+   days after it and `RefundETH` later still, so they land in a fresh entry with
+   no source, which never consolidates. `Consolidate::detached_evidence`
+   (formerly `detached_confirmations`, ADR-015 decision 2) now returns a
+   `DetachedEvidence`: confirmations (xDai), and a `protocol_metadata` patch
+   merged into the stored row with the flush's one-level-deep rule under
+   `op_interop` (`persistence::merged_metadata_sql`, shared with the upsert).
+   The attach never writes a status, never inserts a row, never touches stats;
+   a key is resolved when it has a stored row and the entry held nothing else
+   (`evidence_only`). An entry that also holds a relay is patched but kept.
+10. **A protocol-impossible `MessageExpired` for a `completed` message** is
+    attached to `extra` and the status stays: the terminal guard and the fold
+    both keep `completed`, and the completing consolidation reports
+    `expired_and_relayed`.
+
 ## Alternatives Considered
 
 ### Alternative 1: Compute expiry at read time
@@ -120,6 +164,8 @@ follow-up change, which extends this ADR.
   - a reorg below the confirmation tag (ADR-021 decision 10);
   - no expiry towards a destination with an unfinished catch-up or any open
     failure (delayed, never wrong);
+  - a source never indexed (below the scan floor) leaves its late entry in
+    `pending_messages` forever, as a relay-only entry does today;
   - a changed window applies to messages read afterwards;
   - on a database with old unrelayed messages, they all expire on the first
     tick after deployment;
@@ -139,13 +185,31 @@ follow-up change, which extends this ADR.
   `test_expiry_scope_and_the_no_entry_fallback`,
   `test_expiry_a_head_error_changes_nothing_and_recovers`,
   `test_expiry_window_setting_flows_into_the_deadline`.
-- `lifecycle.rs`: `test_status_table_clock_expiry`.
+- `lifecycle.rs`: `test_status_table_clock_expiry`,
+  `test_status_table_onchain_expiry`.
+- `indexer.rs`: `test_late_message_expired_without_clock_expires_the_message`,
+  `test_late_backward_catch_up_order_refund_expire_send`,
+  `test_late_refund_without_a_source_never_makes_a_row`,
+  `test_late_export_before_a_relay_is_ledger_only`,
+  `test_late_overlay_facts_write_only_provisional_ledger_rows`,
+  `test_late_overlay_fact_in_a_replaced_block_is_retracted_by_the_sweep`,
+  `test_late_expired_message_and_its_transfer_are_never_counted`.
+- `expiry.rs`: `test_expiry_then_late_message_expired_and_refund_attach_to_the_row`.
+- `message_buffer/maintenance.rs`:
+  `test_detached_metadata_patch_merges_one_level_deep_and_resolves`,
+  `test_detached_metadata_patch_keeps_non_evidence_only_and_never_inserts`.
+- `message_buffer/persistence.rs`:
+  `test_crosschain_messages_on_conflict_rendered_sql_is_pinned`.
 - `interchain-indexer-entity/src/manual/mod.rs`:
   `test_message_status_is_terminal_only_for_completed_failed_and_expired`.
 - `database.rs`: `test_stats_gate_never_counts_an_expired_op_interop_message`.
 
 ## References
 
-- ADR-018, ADR-021, ADR-022
+- ADR-015 (amended by decision 9), ADR-018, ADR-021, ADR-022
 - `interchain-indexer-logic/src/indexer/op_interop/expiry.rs`
 - `interchain-indexer-logic/src/indexer/op_interop/lifecycle.rs`
+- `interchain-indexer-logic/src/indexer/op_interop/consolidation.rs`
+  (`detached_evidence`, `lifecycle_row`)
+- `interchain-indexer-logic/src/message_buffer/persistence.rs`
+  (`attach_detached_evidence`, `merged_metadata_sql`)

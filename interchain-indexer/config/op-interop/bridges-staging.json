@@ -31,6 +31,13 @@
         "kind": "superchain_eth_bridge"
       },
       {
+        "chain_id": 420130023,
+        "address": "0x4200000000000000000000000000000000000030",
+        "version": 1,
+        "started_at_block": 509695,
+        "kind": "undelivered_message_exporter"
+      },
+      {
         "chain_id": 420130024,
         "address": "0x4200000000000000000000000000000000000022",
         "version": 1,
@@ -50,6 +57,13 @@
         "version": 1,
         "started_at_block": 1017085,
         "kind": "superchain_eth_bridge"
+      },
+      {
+        "chain_id": 420130024,
+        "address": "0x4200000000000000000000000000000000000030",
+        "version": 1,
+        "started_at_block": 1017085,
+        "kind": "undelivered_message_exporter"
       }
     ]
   }

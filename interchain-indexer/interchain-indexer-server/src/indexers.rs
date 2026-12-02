@@ -515,7 +515,7 @@ fn build_xdai_chain_configs(
     chain_configs
 }
 
-/// One `OpInteropChainConfig` per planned chain, carrying its three
+/// One `OpInteropChainConfig` per planned chain, carrying its four
 /// predeploy entries. `kind` is forwarded raw: the logic crate parses and validates it
 /// (and the address and version) when the indexer is constructed.
 fn build_op_interop_chain_configs(
@@ -754,7 +754,7 @@ pub(crate) fn plan_bridge(bridge: &BridgeConfig) -> Vec<ChainPlan<'_>> {
             // chain (`kind` stays unset, like Avalanche), so there is no
             // AMB-style proxy/mediator split to prefer a floor from. OP
             // interop takes the same minimum across the chain's contracts:
-            // all three predeploys start at the chain's activation block.
+            // all four predeploys start at the chain's activation block.
             let floor_contracts = match bridge.bridge_type {
                 BridgeType::Amb => contracts
                     .iter()
@@ -1263,7 +1263,7 @@ mod tests {
 
         assert_eq!(configs.len(), 2);
         for config in &configs {
-            assert_eq!(config.contracts.len(), 3);
+            assert_eq!(config.contracts.len(), 4);
             let mut kinds = config
                 .contracts
                 .iter()
@@ -1275,7 +1275,8 @@ mod tests {
                 vec![
                     "cross_l2_inbox",
                     "l2_to_l2_messenger",
-                    "superchain_eth_bridge"
+                    "superchain_eth_bridge",
+                    "undelivered_message_exporter"
                 ]
             );
             assert!(
@@ -1289,7 +1290,7 @@ mod tests {
                     .contracts
                     .iter()
                     .all(|contract| contract.started_at_block == config.start_block),
-                "all three predeploys start at the activation block"
+                "all four predeploys start at the activation block"
             );
         }
         assert_eq!(

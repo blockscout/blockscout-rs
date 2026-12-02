@@ -16,7 +16,7 @@ use sea_orm::{
 use std::collections::HashSet;
 
 use super::{
-    BufferItem, Consolidate, ConsolidatedMessage, DestinationExecution, DetachedConfirmations, Key,
+    BufferItem, Consolidate, ConsolidatedMessage, DestinationExecution, DetachedEvidence, Key,
 };
 use crate::{
     bulk::{self, batched_upsert, run_in_chunks},
@@ -53,6 +53,22 @@ fn keep_terminal_sql() -> String {
     format!(
         "crosschain_messages.status::text IN ({terminal}) \
          AND EXCLUDED.status::text NOT IN ({terminal})"
+    )
+}
+
+/// The `protocol_metadata` merge rule as a SQL expression over two `jsonb`
+/// operands: a plain, shallow `||` for every namespace but `op_interop`, which
+/// merges **one level deep** (see `crosschain_messages_on_conflict`). Shared by
+/// the flush upsert and `attach_detached_evidence`, so both merge identically.
+fn merged_metadata_sql(stored: &str, incoming: &str) -> String {
+    format!(
+        "(CASE WHEN jsonb_exists({stored}, 'op_interop') \
+                AND jsonb_exists({incoming}, 'op_interop') \
+               THEN jsonb_set({stored} || {incoming}, '{{op_interop}}', \
+                              ({stored} -> 'op_interop') \
+                              || ({incoming} -> 'op_interop')) \
+               ELSE {stored} || {incoming} \
+          END)"
     )
 }
 
@@ -131,15 +147,7 @@ fn crosschain_messages_on_conflict() -> OnConflict {
     // spelled out because `?` is a bind placeholder inside `Expr::cust`.
     const STORED_METADATA: &str = "COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb)";
     const INCOMING_METADATA: &str = "COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb)";
-    let merged_metadata_sql = format!(
-        "(CASE WHEN jsonb_exists({STORED_METADATA}, 'op_interop') \
-                AND jsonb_exists({INCOMING_METADATA}, 'op_interop') \
-               THEN jsonb_set({STORED_METADATA} || {INCOMING_METADATA}, '{{op_interop}}', \
-                              ({STORED_METADATA} -> 'op_interop') \
-                              || ({INCOMING_METADATA} -> 'op_interop')) \
-               ELSE {STORED_METADATA} || {INCOMING_METADATA} \
-          END)"
-    );
+    let merged_metadata_sql = merged_metadata_sql(STORED_METADATA, INCOMING_METADATA);
     let protocol_metadata_sql = format!(
         "NULLIF(\
          CASE WHEN ({dst_result_sql}) IS NOT NULL \
@@ -1170,9 +1178,10 @@ pub(super) fn token_keys_from_flushed_for_enrichment(
     out.into_iter().collect()
 }
 
-/// Attaches confirmations of entries that cannot consolidate on their own to
-/// already-stored `crosschain_messages` rows with the same key, and returns the
-/// keys whose entries held nothing else (`confirmation_only`): safe to clear
+/// Attaches the evidence of entries that cannot consolidate on their own
+/// (confirmations and/or a `protocol_metadata` patch) to already-stored
+/// `crosschain_messages` rows with the same key, and returns the keys whose
+/// entries held nothing else (`evidence_only`): safe to clear
 /// from `pending_messages` and evict from hot once this transaction commits.
 ///
 /// Existence is checked with a `SELECT` in this same transaction -- never by
@@ -1184,9 +1193,13 @@ pub(super) fn token_keys_from_flushed_for_enrichment(
 ///
 /// Returns immediately, with zero statements, when `detached` is empty --
 /// Hard Constraint 3 (AMB/Avalanche's path must stay bit-for-bit unchanged).
-pub(super) async fn attach_detached_confirmations(
+///
+/// A metadata patch is merged into the stored row with the flush's rule
+/// (`merged_metadata_sql`); it never writes `status`, never inserts and never
+/// touches stats.
+pub(super) async fn attach_detached_evidence(
     tx: &DatabaseTransaction,
-    detached: &[(Key, DetachedConfirmations)],
+    detached: &[(Key, DetachedEvidence)],
 ) -> Result<Vec<Key>, DbErr> {
     if detached.is_empty() {
         return Ok(Vec::new());
@@ -1237,23 +1250,51 @@ pub(super) async fn attach_detached_confirmations(
             "detached confirmations must carry the key of the entry that reported them"
         );
         rows.extend(entry.confirmations.iter().cloned());
-        if entry.confirmation_only {
+        if entry.evidence_only {
             resolved.push(*key);
         }
     }
 
     batched_upsert(tx, &rows, amb_messages_confirmations_on_conflict()).await?;
 
+    let merge = merged_metadata_sql("COALESCE(protocol_metadata, '{}'::jsonb)", "$1::jsonb");
+    let patch_sql = format!(
+        "UPDATE crosschain_messages SET protocol_metadata = NULLIF({merge}, '{{}}'::jsonb) \
+         WHERE id = $2 AND bridge_id = $3"
+    );
+    let mut patched = 0usize;
+    for (key, entry) in detached {
+        let Some(patch) = entry
+            .protocol_metadata
+            .as_ref()
+            .filter(|_| stored.contains(&(key.message_id, key.bridge_id as i32)))
+        else {
+            continue;
+        };
+        tx.execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            patch_sql.as_str(),
+            [
+                patch.clone().into(),
+                key.message_id.into(),
+                (key.bridge_id as i32).into(),
+            ],
+        ))
+        .await?;
+        patched += 1;
+    }
+
     // Only when something was attached: during catch-up most cycles carry
     // candidates whose message is not stored yet, which is not news.
-    if !rows.is_empty() {
+    if !rows.is_empty() || patched > 0 {
         tracing::debug!(
             bridge_id = detached[0].0.bridge_id,
             candidate_keys = detached.len(),
             stored_keys = stored.len(),
             attached_confirmations = rows.len(),
+            patched_metadata = patched,
             resolved_keys = resolved.len(),
-            "attached detached confirmations to stored messages"
+            "attached detached evidence to stored messages"
         );
     }
 
@@ -1403,8 +1444,8 @@ mod tests {
     };
 
     use super::{
-        BridgeId, ConsolidatedMessage, DestinationExecution, DetachedConfirmations, Key,
-        apply_destination_execution_reconciliation, attach_detached_confirmations,
+        BridgeId, ConsolidatedMessage, DestinationExecution, DetachedEvidence, Key,
+        apply_destination_execution_reconciliation, attach_detached_evidence,
         crosschain_messages_on_conflict, delete_replaced_messages, flush_to_final_storage,
         keep_terminal_sql, reconcile_destination_executions, remove_finalized_from_pending,
         terminal_statuses_sql,
@@ -1470,6 +1511,16 @@ mod tests {
                 "status literal {literal} outside the derived guard: {sql}"
             );
         }
+    }
+
+    #[test]
+    fn test_crosschain_messages_on_conflict_rendered_sql_is_pinned() {
+        // Captured before `merged_metadata_sql` was factored out: the refactor
+        // must not change a byte of the rendered upsert.
+        assert_eq!(
+            rendered_crosschain_messages_upsert_sql(),
+            "INSERT INTO \"crosschain_messages\" (\"id\", \"bridge_id\", \"status\", \"src_chain_id\") VALUES ($1, $2, CAST($3 AS \"message_status\"), $4) ON CONFLICT (\"id\", \"bridge_id\") DO UPDATE SET \"status\" = CASE WHEN crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired') THEN crosschain_messages.status ELSE EXCLUDED.status END, \"init_timestamp\" = LEAST(crosschain_messages.init_timestamp, EXCLUDED.init_timestamp), \"last_update_timestamp\" = GREATEST(crosschain_messages.last_update_timestamp, EXCLUDED.last_update_timestamp), \"src_chain_id\" = COALESCE(EXCLUDED.src_chain_id, crosschain_messages.src_chain_id), \"dst_chain_id\" = CASE WHEN crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired') THEN crosschain_messages.dst_chain_id ELSE COALESCE(EXCLUDED.dst_chain_id, crosschain_messages.dst_chain_id) END, \"src_tx_hash\" = COALESCE(EXCLUDED.src_tx_hash, crosschain_messages.src_tx_hash), \"dst_tx_hash\" = CASE WHEN crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired') THEN crosschain_messages.dst_tx_hash ELSE COALESCE(EXCLUDED.dst_tx_hash, crosschain_messages.dst_tx_hash) END, \"sender_address\" = COALESCE(EXCLUDED.sender_address, crosschain_messages.sender_address), \"recipient_address\" = CASE WHEN crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired') THEN crosschain_messages.recipient_address ELSE COALESCE(EXCLUDED.recipient_address, crosschain_messages.recipient_address) END, \"payload\" = COALESCE(EXCLUDED.payload, crosschain_messages.payload), \"protocol_metadata\" = NULLIF(CASE WHEN (CASE WHEN crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired') THEN crosschain_messages.dst_chain_id ELSE COALESCE(EXCLUDED.dst_chain_id, crosschain_messages.dst_chain_id) END) IS NOT NULL THEN (CASE WHEN jsonb_exists(COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb), 'op_interop') AND jsonb_exists(COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb), 'op_interop') THEN jsonb_set(COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) || COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb), '{op_interop}', (COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) -> 'op_interop') || (COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb) -> 'op_interop')) ELSE COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) || COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb) END) - 'unresolved_destination' ELSE (CASE WHEN jsonb_exists(COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb), 'op_interop') AND jsonb_exists(COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb), 'op_interop') THEN jsonb_set(COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) || COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb), '{op_interop}', (COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) -> 'op_interop') || (COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb) -> 'op_interop')) ELSE COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) || COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb) END) END, '{}'::jsonb)"
+        );
     }
 
     /// One row of the status-merge matrix: `source_only_ready_to_claim` with
@@ -3694,7 +3745,7 @@ mod tests {
         );
     }
 
-    // --- `attach_detached_confirmations` (xdai-lost-confirmations) ---
+    // --- `attach_detached_evidence` (xdai-lost-confirmations) ---
 
     /// A confirmation row for `(message_id, BRIDGE_ID)` by validator
     /// `[validator; 20]`, naming transaction `[tx_byte; 32]`.
@@ -3718,16 +3769,17 @@ mod tests {
     fn detached_for(
         message_id: i64,
         validators: &[u8],
-        confirmation_only: bool,
-    ) -> (Key, DetachedConfirmations) {
+        evidence_only: bool,
+    ) -> (Key, DetachedEvidence) {
         (
             Key::new(message_id, BRIDGE_ID as BridgeId),
-            DetachedConfirmations {
+            DetachedEvidence {
+                protocol_metadata: None,
                 confirmations: validators
                     .iter()
                     .map(|validator| confirmation_model(message_id, *validator, 0xC0))
                     .collect(),
-                confirmation_only,
+                evidence_only,
             },
         )
     }
@@ -3756,7 +3808,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_attach_detached_confirmations_writes_rows_and_resolves_confirmation_only_key() {
+    async fn test_attach_detached_evidence_writes_rows_and_resolves_evidence_only_key() {
         let test_db = init_db("attach_writes_and_resolves").await;
         let db = InterchainDatabase::new(test_db.client());
         seed_fk_prerequisites(&db).await;
@@ -3765,7 +3817,7 @@ mod tests {
         let detached = vec![detached_for(MESSAGE_ID, &[1, 2], true)];
         let conn = db.db.as_ref();
         let tx = conn.begin().await.unwrap();
-        let resolved = attach_detached_confirmations(&tx, &detached).await.unwrap();
+        let resolved = attach_detached_evidence(&tx, &detached).await.unwrap();
         tx.commit().await.unwrap();
 
         assert_eq!(resolved, vec![Key::new(MESSAGE_ID, BRIDGE_ID as BridgeId)]);
@@ -3780,8 +3832,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_attach_detached_confirmations_with_other_evidence_writes_rows_but_does_not_resolve()
-     {
+    async fn test_attach_detached_evidence_with_other_evidence_writes_rows_but_does_not_resolve() {
         let test_db = init_db("attach_other_evidence_not_resolved").await;
         let db = InterchainDatabase::new(test_db.client());
         seed_fk_prerequisites(&db).await;
@@ -3790,7 +3841,7 @@ mod tests {
         let detached = vec![detached_for(MESSAGE_ID, &[1, 2], false)];
         let conn = db.db.as_ref();
         let tx = conn.begin().await.unwrap();
-        let resolved = attach_detached_confirmations(&tx, &detached).await.unwrap();
+        let resolved = attach_detached_evidence(&tx, &detached).await.unwrap();
         tx.commit().await.unwrap();
 
         assert!(
@@ -3805,8 +3856,7 @@ mod tests {
     /// failed statement would poison the whole maintenance transaction.
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_attach_detached_confirmations_for_unstored_key_writes_nothing_and_keeps_tx_usable()
-     {
+    async fn test_attach_detached_evidence_for_unstored_key_writes_nothing_and_keeps_tx_usable() {
         let test_db = init_db("attach_unstored_key_keeps_tx_usable").await;
         let db = InterchainDatabase::new(test_db.client());
         seed_fk_prerequisites(&db).await;
@@ -3814,7 +3864,7 @@ mod tests {
         let detached = vec![detached_for(MESSAGE_ID, &[1, 2], true)];
         let conn = db.db.as_ref();
         let tx = conn.begin().await.unwrap();
-        let resolved = attach_detached_confirmations(&tx, &detached).await.unwrap();
+        let resolved = attach_detached_evidence(&tx, &detached).await.unwrap();
         assert_eq!(resolved, Vec::<Key>::new());
 
         // A poisoned transaction (SQLSTATE 25P02) would fail this.
@@ -3827,7 +3877,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_attach_detached_confirmations_keeps_first_stored_row_for_same_validator() {
+    async fn test_attach_detached_evidence_keeps_first_stored_row_for_same_validator() {
         let test_db = init_db("attach_keeps_first_stored_row").await;
         let db = InterchainDatabase::new(test_db.client());
         seed_fk_prerequisites(&db).await;
@@ -3842,14 +3892,15 @@ mod tests {
         // The same validator arrives again naming transaction B (0xB0).
         let detached = vec![(
             Key::new(MESSAGE_ID, BRIDGE_ID as BridgeId),
-            DetachedConfirmations {
+            DetachedEvidence {
+                protocol_metadata: None,
                 confirmations: vec![confirmation_model(MESSAGE_ID, 1, 0xB0)],
-                confirmation_only: true,
+                evidence_only: true,
             },
         )];
         let conn = db.db.as_ref();
         let tx = conn.begin().await.unwrap();
-        attach_detached_confirmations(&tx, &detached).await.unwrap();
+        attach_detached_evidence(&tx, &detached).await.unwrap();
         tx.commit().await.unwrap();
 
         let rows = load_confirmations(&db, MESSAGE_ID).await;
@@ -3882,7 +3933,7 @@ mod tests {
         let detached = vec![detached_for(MESSAGE_ID, &[1, 2], true)];
         let conn = db.db.as_ref();
         let tx = conn.begin().await.unwrap();
-        let resolved = attach_detached_confirmations(&tx, &detached).await.unwrap();
+        let resolved = attach_detached_evidence(&tx, &detached).await.unwrap();
         assert_eq!(resolved.len(), 1);
         remove_finalized_from_pending(&tx, &resolved).await.unwrap();
         tx.rollback().await.unwrap();
@@ -3902,7 +3953,7 @@ mod tests {
     /// result accumulated across chunks.
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_attach_detached_confirmations_cohort_over_stack_depth() {
+    async fn test_attach_detached_evidence_cohort_over_stack_depth() {
         let test_db = init_db("attach_cohort_over_stack_depth").await;
         let db = InterchainDatabase::new(test_db.client());
         seed_fk_prerequisites(&db).await;
@@ -3920,11 +3971,11 @@ mod tests {
         flush_to_final_storage(&seed_tx, seeded).await.unwrap();
         seed_tx.commit().await.unwrap();
 
-        let detached: Vec<(Key, DetachedConfirmations)> = (1..=OVER_STACK_DEPTH_COHORT)
+        let detached: Vec<(Key, DetachedEvidence)> = (1..=OVER_STACK_DEPTH_COHORT)
             .map(|id| detached_for(id, &[1], true))
             .collect();
         let tx = conn.begin().await.unwrap();
-        let mut resolved = attach_detached_confirmations(&tx, &detached).await.unwrap();
+        let mut resolved = attach_detached_evidence(&tx, &detached).await.unwrap();
         tx.commit().await.unwrap();
 
         resolved.sort_by_key(|key| key.message_id);
@@ -3946,7 +3997,7 @@ mod tests {
     /// an aborted transaction, in which any further statement fails.
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_attach_detached_confirmations_empty_input_issues_no_statement() {
+    async fn test_attach_detached_evidence_empty_input_issues_no_statement() {
         let test_db = init_db("attach_empty_input_no_statement").await;
         let db = InterchainDatabase::new(test_db.client());
 
@@ -3958,7 +4009,7 @@ mod tests {
         );
 
         assert_eq!(
-            attach_detached_confirmations(&tx, &[]).await.unwrap(),
+            attach_detached_evidence(&tx, &[]).await.unwrap(),
             Vec::<Key>::new(),
             "empty input must return before its first statement"
         );
@@ -3966,7 +4017,7 @@ mod tests {
         // Probe sanity check: non-empty input does issue a statement, and so
         // fails in the aborted transaction.
         let one = vec![detached_for(MESSAGE_ID, &[1], true)];
-        assert!(attach_detached_confirmations(&tx, &one).await.is_err());
+        assert!(attach_detached_evidence(&tx, &one).await.is_err());
         tx.rollback().await.unwrap();
     }
 

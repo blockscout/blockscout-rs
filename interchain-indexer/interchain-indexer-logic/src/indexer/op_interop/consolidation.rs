@@ -12,18 +12,22 @@ use sea_orm::ActiveValue;
 use serde::Serialize;
 
 use crate::{
-    message_buffer::{Consolidate, ConsolidatedMessage, Key},
+    message_buffer::{Consolidate, ConsolidatedMessage, DetachedEvidence, Key},
     protocol_metadata::{
         OpInterop, OpInteropEventState, OpInteropExecutingMessage, OpInteropIdentifier,
-        OpInteropLegRef, ProtocolMetadata, rfc3339_millis_z,
+        OpInteropLegRef, OpInteropMessageExpired, OpInteropRefund, ProtocolMetadata,
+        rfc3339_millis_z,
     },
 };
 
 use super::{
     eth_transfer::{EthPayload, RelayEthCheck, check_relay_eth, classify, transfer_model},
-    lifecycle::{self, LegView},
+    lifecycle::{self, ExpiryEvidence, LegView},
     metrics,
-    types::{DestinationLeg, ExecutingLeg, LogRef, Message, SourceLeg},
+    types::{
+        DestinationLeg, ExecutingLeg, ExpiryFact, LifecycleEvent, LogRef, Message, RefundFact,
+        SourceLeg,
+    },
     version::OpInteropEvent,
 };
 
@@ -54,8 +58,11 @@ impl Consolidate for Message {
             .iter()
             .map(LegView::of_destination)
             .collect();
-        let clock_frontier = self.clock_expiry.map(|fact| fact.frontier_timestamp);
-        let Some(status) = lifecycle::status(&source_views, &relay_views, clock_frontier) else {
+        let evidence = ExpiryEvidence {
+            clock_frontier: self.clock_expiry.map(|fact| fact.frontier_timestamp),
+            onchain: self.expired_onchain.is_some(),
+        };
+        let Some(status) = lifecycle::status(&source_views, &relay_views, evidence) else {
             return Ok(None);
         };
         let Some(source) = lifecycle::shown(&source_views).map(|index| &self.sources[index]) else {
@@ -95,13 +102,14 @@ impl Consolidate for Message {
 
         let payload = classify(source.sender, source.target, &source.message);
 
-        // A relay was read although the clock fact proved expiry: the relay
-        // arrived after the job's gate, or the gate was unsound. The message
-        // completes (the relay is in the entry); counted once, by the
-        // completing consolidation.
+        // A relay was read although the entry holds proof of expiry (the
+        // clock fact, or an on-chain `MessageExpired`): the relay arrived
+        // after the job's gate, or the gate was unsound, or the protocol was
+        // violated. The message completes (the relay is in the entry); counted
+        // once, by the completing consolidation.
         if is_final
             && status == MessageStatus::Completed
-            && lifecycle::status(&source_views, &[], clock_frontier) == Some(MessageStatus::Expired)
+            && lifecycle::status(&source_views, &[], evidence) == Some(MessageStatus::Expired)
         {
             metrics::OP_INTEROP_LEG_CONFLICTS_TOTAL
                 .with_label_values(&[key.bridge_id.to_string().as_str(), "expired_and_relayed"])
@@ -112,8 +120,8 @@ impl Consolidate for Message {
                 message_hash = %source.message_hash,
                 src_tx_hash = %source.log.transaction_hash,
                 dst_tx_hash = ?destination.map(|destination| destination.log.transaction_hash),
-                "OP interop message has a relay although the expiry job proved its deadline \
-                 passed; the message completes"
+                "OP interop message has a relay although it holds proof of expiry (the clock \
+                 fact or an on-chain MessageExpired); the message completes"
             );
         }
 
@@ -194,7 +202,13 @@ impl Consolidate for Message {
             payload: ActiveValue::Set(Some(source.message.to_vec())),
             protocol_metadata: ActiveValue::Set(
                 ProtocolMetadata {
-                    op_interop: Some(metadata(source, destination, executing)),
+                    op_interop: Some(metadata(
+                        source,
+                        destination,
+                        executing,
+                        self.expired_onchain.as_ref(),
+                        self.refund.as_ref(),
+                    )),
                     ..Default::default()
                 }
                 .to_json_value(),
@@ -214,6 +228,54 @@ impl Consolidate for Message {
             op_interop_events: legs,
             unsettled: self.is_unsettled(),
         }))
+    }
+
+    /// Late `MessageExpired` / `RefundETH` of an entry with no source: the
+    /// source was evicted (the clock job expires a message about a week
+    /// before these events) or is not indexed yet. A patch for the stored row
+    /// with the same key, never a status (ADR-023, ADR-015).
+    fn detached_evidence(&self, key: &Key) -> Option<DetachedEvidence> {
+        if !self.sources.is_empty() || (self.expired_onchain.is_none() && self.refund.is_none()) {
+            return None;
+        }
+        let mut namespace = serde_json::Map::new();
+        let parts = [
+            (
+                "message_expired",
+                self.expired_onchain
+                    .as_ref()
+                    .map(|fact| serde_json::to_value(message_expired_ref(fact))),
+            ),
+            (
+                "refund",
+                self.refund
+                    .as_ref()
+                    .map(|fact| serde_json::to_value(refund_ref(fact))),
+            ),
+        ];
+        for (name, part) in parts {
+            match part {
+                None => {}
+                Some(Ok(value)) => {
+                    namespace.insert(name.to_string(), value);
+                }
+                Some(Err(err)) => {
+                    tracing::error!(
+                        err = ?err,
+                        bridge_id = key.bridge_id,
+                        message_id = key.message_id,
+                        part = name,
+                        "failed to serialize OP interop detached evidence"
+                    );
+                    return None;
+                }
+            }
+        }
+        Some(DetachedEvidence {
+            confirmations: Vec::new(),
+            protocol_metadata: Some(serde_json::json!({ "op_interop": namespace })),
+            evidence_only: self.destinations.is_empty(),
+        })
     }
 }
 
@@ -463,6 +525,58 @@ pub(super) fn relayed_row(
     })
 }
 
+/// The ledger row of one late lifecycle log (`message_expired`, `refund_eth`,
+/// `undelivered_message_exported`), linked to its message by
+/// `(message_id, message_hash)`; no identifier columns. `None` only if the
+/// log's location does not fit the storage types, which `events::log_ref`
+/// already rules out.
+pub(super) fn lifecycle_row(
+    bridge_id: i32,
+    message_id: i64,
+    event: &LifecycleEvent,
+    state: OpInteropEventState,
+) -> Option<op_interop_events::ActiveModel> {
+    let log = event.log();
+    let (kind, data) = match event {
+        LifecycleEvent::Expired(fact) => (
+            OpInteropEvent::MessageExpired,
+            MessageExpiredData {
+                undelivered_at: fact.undelivered_at.to_string(),
+            }
+            .to_json(),
+        ),
+        LifecycleEvent::Refund(fact) => (
+            OpInteropEvent::RefundEth,
+            RefundEthData {
+                from: hex_address(fact.from),
+                amount: fact.amount.to_string(),
+            }
+            .to_json(),
+        ),
+        LifecycleEvent::Exported(exported) => (
+            OpInteropEvent::UndeliveredMessageExported,
+            UndeliveredMessageExportedData {
+                source: exported.source.to_string(),
+                source_messenger: hex_address(exported.source_messenger),
+                undelivered_at: exported.undelivered_at.to_string(),
+            }
+            .to_json(),
+        ),
+    };
+    StoredLogRef::new(log).map(|stored| {
+        leg_model(
+            bridge_id,
+            Some((message_id, event.message_hash())),
+            log,
+            &stored,
+            kind,
+            data,
+            StoredIdentifier::default(),
+            state,
+        )
+    })
+}
+
 /// The execution that delivered `source`'s message: among the relay's
 /// candidates, the one whose identifier and payload hash point at the held
 /// `SentMessage` log; the lowest log index if several do (two reads of the
@@ -528,6 +642,27 @@ impl RelayedMessageData {
     }
 }
 
+/// `op_interop_events.event_data` of a `message_expired` row.
+#[derive(Debug, Serialize)]
+struct MessageExpiredData {
+    undelivered_at: String,
+}
+
+/// `op_interop_events.event_data` of a `refund_eth` row.
+#[derive(Debug, Serialize)]
+struct RefundEthData {
+    from: String,
+    amount: String,
+}
+
+/// `op_interop_events.event_data` of an `undelivered_message_exported` row.
+#[derive(Debug, Serialize)]
+struct UndeliveredMessageExportedData {
+    source: String,
+    source_messenger: String,
+    undelivered_at: String,
+}
+
 /// `op_interop_events.event_data` of an `executing_message` row.
 #[derive(Debug, Serialize)]
 struct ExecutingMessageData {
@@ -555,6 +690,9 @@ trait EventData: Serialize + Sized {
 impl EventData for SentMessageData {}
 impl EventData for RelayedMessageData {}
 impl EventData for ExecutingMessageData {}
+impl EventData for MessageExpiredData {}
+impl EventData for RefundEthData {}
+impl EventData for UndeliveredMessageExportedData {}
 
 /// The on-chain `Identifier` verbatim; `uint256` members as decimal strings.
 fn identifier(executing: &ExecutingLeg) -> OpInteropIdentifier {
@@ -585,6 +723,8 @@ fn metadata(
     source: &SourceLeg,
     destination: Option<&DestinationLeg>,
     executing: Option<&ExecutingLeg>,
+    expired: Option<&ExpiryFact>,
+    refund: Option<&RefundFact>,
 ) -> OpInterop {
     OpInterop {
         nonce: source.nonce.to_string(),
@@ -602,6 +742,34 @@ fn metadata(
             identifier: identifier(executing),
         }),
         expiry_deadline: source.expiry_deadline.map(rfc3339_millis_z),
+        message_expired: expired.map(message_expired_ref),
+        refund: refund.map(refund_ref),
+    }
+}
+
+/// `extra.op_interop.message_expired`; shared by `metadata()` and the
+/// detached patch.
+fn message_expired_ref(fact: &ExpiryFact) -> OpInteropMessageExpired {
+    OpInteropMessageExpired {
+        block_number: fact.log.block_number,
+        block_hash: hex_hash(fact.log.block_hash),
+        log_index: fact.log.log_index,
+        tx_hash: hex_hash(fact.log.transaction_hash),
+        timestamp: rfc3339_millis_z(fact.log.block_timestamp),
+        undelivered_at: fact.undelivered_at.to_string(),
+    }
+}
+
+/// `extra.op_interop.refund`; shared by `metadata()` and the detached patch.
+fn refund_ref(fact: &RefundFact) -> OpInteropRefund {
+    OpInteropRefund {
+        block_number: fact.log.block_number,
+        block_hash: hex_hash(fact.log.block_hash),
+        log_index: fact.log.log_index,
+        tx_hash: hex_hash(fact.log.transaction_hash),
+        timestamp: rfc3339_millis_z(fact.log.block_timestamp),
+        recipient: hex_address(fact.from),
+        amount: fact.amount.to_string(),
     }
 }
 
@@ -1632,5 +1800,199 @@ mod tests {
                 unsettled: false,
             },
         );
+    }
+
+    // --- Late lifecycle events ---
+
+    use super::super::test_fixtures::{expiry_dest_logs, expiry_source_calls};
+
+    fn fixture_lifecycle() -> Vec<LifecycleEvent> {
+        let logs: Vec<_> = expiry_source_calls().into_iter().flatten().collect();
+        let refs: Vec<_> = logs.iter().collect();
+        let mut events =
+            plan_transaction(&registry(), &configured_chains(), SOURCE_CHAIN_ID, &refs)
+                .expect("expiry block plans")
+                .lifecycle;
+        let dest_logs = expiry_dest_logs();
+        let dest_refs: Vec<_> = dest_logs.iter().collect();
+        events.extend(
+            plan_transaction(
+                &registry(),
+                &configured_chains(),
+                DESTINATION_CHAIN_ID,
+                &dest_refs,
+            )
+            .expect("export block plans")
+            .lifecycle,
+        );
+        events
+    }
+
+    fn expiry_of(events: &[LifecycleEvent]) -> ExpiryFact {
+        match &events[0] {
+            LifecycleEvent::Expired(fact) => fact.clone(),
+            other => panic!("expected an expiry, got {other:?}"),
+        }
+    }
+
+    fn refund_of(events: &[LifecycleEvent]) -> RefundFact {
+        match &events[1] {
+            LifecycleEvent::Refund(fact) => fact.clone(),
+            other => panic!("expected a refund, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_lifecycle_rows_carry_linked_event_data_and_no_identifier() {
+        let events = fixture_lifecycle();
+        assert_eq!(events.len(), 3);
+        let rows: Vec<_> = events
+            .iter()
+            .map(|event| {
+                lifecycle_row(
+                    BRIDGE_ID,
+                    key().message_id,
+                    event,
+                    OpInteropEventState::Provisional,
+                )
+                .expect("fits the storage types")
+            })
+            .collect();
+
+        let kinds: Vec<String> = rows.iter().map(|row| value(&row.event_kind)).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "message_expired",
+                "refund_eth",
+                "undelivered_message_exported"
+            ]
+        );
+        for row in &rows {
+            assert_eq!(value(&row.message_id), Some(key().message_id));
+            assert_eq!(value(&row.message_hash), Some(MESSAGE_0_HASH.to_vec()));
+            assert_eq!(value(&row.state), "provisional");
+            assert_eq!(value(&row.src_chain_id), None);
+            assert_eq!(value(&row.src_block_number), None);
+            assert_eq!(value(&row.src_log_index), None);
+        }
+        assert_eq!(value(&rows[0].chain_id), SOURCE_CHAIN_ID as i64);
+        assert_eq!(value(&rows[2].chain_id), DESTINATION_CHAIN_ID as i64);
+
+        let undelivered_at = value(&rows[0].event_data)["undelivered_at"].clone();
+        assert!(
+            undelivered_at
+                .as_str()
+                .is_some_and(|text| text.parse::<u64>().is_ok())
+        );
+        let refund_data = value(&rows[1].event_data);
+        assert_eq!(
+            refund_data["from"],
+            "0x1111111111111111111111111111111111111111"
+        );
+        assert!(
+            refund_data["amount"]
+                .as_str()
+                .is_some_and(|text| text.parse::<u128>().is_ok())
+        );
+        let exported_data = value(&rows[2].event_data);
+        assert_eq!(exported_data["source"], SOURCE_CHAIN_ID.to_string());
+        assert!(
+            exported_data["source_messenger"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("0x"))
+        );
+        assert!(
+            exported_data["undelivered_at"]
+                .as_str()
+                .is_some_and(|text| text.parse::<u64>().is_ok())
+        );
+    }
+
+    #[test]
+    fn test_consolidate_onchain_expiry_expires_and_adds_extra() {
+        let events = fixture_lifecycle();
+        let mut message = Message {
+            sources: vec![fixture_source()],
+            ..Default::default()
+        };
+        // No clock fact: the on-chain event alone proves expiry.
+        message.apply_expiry(expiry_of(&events));
+        message.apply_refund(refund_of(&events));
+
+        let consolidated = consolidated(&message);
+
+        assert!(consolidated.is_final);
+        let row = &consolidated.message;
+        assert_eq!(value(&row.status), MessageStatus::Expired);
+        let metadata = value(&row.protocol_metadata).expect("metadata is written");
+        assert_eq!(metadata["op_interop"]["message_expired"]["log_index"], 3);
+        assert_eq!(metadata["op_interop"]["refund"]["log_index"], 5);
+        assert_eq!(
+            metadata["op_interop"]["refund"]["recipient"],
+            "0x1111111111111111111111111111111111111111"
+        );
+        // The flush never writes lifecycle rows.
+        assert_eq!(event_kinds(&consolidated), vec!["sent_message"]);
+    }
+
+    #[test]
+    fn test_consolidate_onchain_expiry_beside_a_relay_completes() {
+        let events = fixture_lifecycle();
+        let mut message = Message {
+            sources: vec![fixture_source()],
+            destinations: vec![fixture_destination()],
+            ..Default::default()
+        };
+        message.apply_expiry(expiry_of(&events));
+
+        let consolidated = consolidated(&message);
+
+        assert_eq!(
+            value(&consolidated.message.status),
+            MessageStatus::Completed
+        );
+        assert!(consolidated.is_final);
+    }
+
+    #[test]
+    fn test_detached_evidence_only_for_a_sourceless_entry_with_facts() {
+        let events = fixture_lifecycle();
+        assert!(Message::default().detached_evidence(&key()).is_none());
+
+        let mut message = Message::default();
+        message.apply_refund(refund_of(&events));
+        let detached = message
+            .detached_evidence(&key())
+            .expect("a refund detaches");
+        assert!(detached.confirmations.is_empty());
+        assert!(detached.evidence_only);
+        let patch = detached.protocol_metadata.expect("a patch");
+        assert_eq!(patch["op_interop"]["refund"]["log_index"], 5);
+        assert!(patch["op_interop"].get("message_expired").is_none());
+        assert_eq!(
+            patch["op_interop"].as_object().unwrap().len(),
+            1,
+            "only the present parts"
+        );
+
+        message.apply_expiry(expiry_of(&events));
+        let patch = message
+            .detached_evidence(&key())
+            .unwrap()
+            .protocol_metadata
+            .unwrap();
+        assert_eq!(patch["op_interop"]["message_expired"]["log_index"], 3);
+        assert_eq!(patch["op_interop"]["refund"]["log_index"], 5);
+
+        // A relay in the entry: attach, but keep waiting for the source.
+        let mut with_relay = message.clone();
+        with_relay.destinations = vec![fixture_destination()];
+        assert!(!with_relay.detached_evidence(&key()).unwrap().evidence_only);
+
+        // With a source the entry consolidates on its own: no detaching.
+        let mut with_source = message;
+        with_source.sources = vec![fixture_source()];
+        assert!(with_source.detached_evidence(&key()).is_none());
     }
 }

@@ -31,8 +31,9 @@ use super::{
     eth_transfer::{EthPayload, EthTransfer, classify},
     metrics,
     types::{
-        DestinationLeg, ExecutingLeg, LegOutcome, LogRef, Message, RelayEth, SourceLeg,
-        key_from_message_hash, message_hash, payload_hash,
+        DestinationLeg, ExecutingLeg, ExpiryFact, ExportedEvent, LegOutcome, LifecycleEvent,
+        LogRef, Message, RefundFact, RelayEth, SourceLeg, key_from_message_hash, message_hash,
+        payload_hash,
     },
     version::{L2_TO_L2_MESSENGER, OpInteropEvent, grammar_for},
 };
@@ -45,6 +46,10 @@ use super::{
 pub(super) enum TxAction {
     Send(SourceLeg),
     Relay(DestinationLeg),
+    /// An on-chain `MessageExpired`; applied from confirmed reads only.
+    Expire(ExpiryFact),
+    /// A `RefundETH`; applied from confirmed reads only.
+    Refund(RefundFact),
 }
 
 impl TxAction {
@@ -54,6 +59,9 @@ impl TxAction {
         match self {
             Self::Send(leg) => leg.state = state,
             Self::Relay(leg) => leg.state = state,
+            // A fact carries no state: the overlay never applies it, and the
+            // confirmed read is confirmed by definition.
+            Self::Expire(_) | Self::Refund(_) => {}
         }
     }
 
@@ -63,7 +71,7 @@ impl TxAction {
     /// expires); the caller reports it, it is never an error.
     pub(super) fn stamp_expiry_deadline(&mut self, window: Duration) -> bool {
         let Self::Send(leg) = self else {
-            return true;
+            return true; // not a send: nothing to stamp
         };
         leg.expiry_deadline = chrono::Duration::from_std(window)
             .ok()
@@ -142,6 +150,10 @@ pub(super) struct TxPlan {
     /// Every decoded ExecutingMessage of the transaction, of any origin,
     /// ascending by log index: one ledger row each.
     pub(super) executions: Vec<ExecutingLeg>,
+    /// Every decoded late lifecycle log (`MessageExpired`, `RefundETH`,
+    /// `UndeliveredMessageExported`), ascending by log index: one ledger row
+    /// each.
+    pub(super) lifecycle: Vec<LifecycleEvent>,
 }
 
 /// Whose log an `ExecutingMessage` reads. `as_str` is the `origin` metric label.
@@ -243,6 +255,9 @@ enum Decoded {
     },
     SendEth(v1::SendETH),
     RelayEth(v1::RelayETH),
+    Expired(ExpiryFact),
+    Refund(RefundFact),
+    Exported(ExportedEvent),
 }
 
 fn decode(
@@ -306,6 +321,45 @@ fn decode(
                 .inner
                 .data,
         ),
+        OpInteropEvent::MessageExpired => {
+            let decoded = log
+                .log_decode::<v1::MessageExpired>()
+                .context("failed to decode MessageExpired")?
+                .inner
+                .data;
+            Decoded::Expired(ExpiryFact {
+                log: log_ref,
+                message_hash: decoded.messageHash,
+                undelivered_at: decoded.undeliveredAt,
+            })
+        }
+        OpInteropEvent::RefundEth => {
+            let decoded = log
+                .log_decode::<v1::RefundETH>()
+                .context("failed to decode RefundETH")?
+                .inner
+                .data;
+            Decoded::Refund(RefundFact {
+                log: log_ref,
+                message_hash: decoded.messageHash,
+                from: decoded.from,
+                amount: decoded.amount,
+            })
+        }
+        OpInteropEvent::UndeliveredMessageExported => {
+            let decoded = log
+                .log_decode::<v1::UndeliveredMessageExported>()
+                .context("failed to decode UndeliveredMessageExported")?
+                .inner
+                .data;
+            Decoded::Exported(ExportedEvent {
+                log: log_ref,
+                message_hash: decoded.messageHash,
+                source: decoded.source,
+                source_messenger: decoded.sourceMessenger,
+                undelivered_at: decoded.undeliveredAt,
+            })
+        }
     })
 }
 
@@ -485,6 +539,17 @@ pub(super) fn plan_transaction(
                     source: event.source,
                 });
             }
+            // The late lifecycle events never touch the relay window or the
+            // ETH pairing slots.
+            Decoded::Expired(fact) => {
+                plan.lifecycle.push(LifecycleEvent::Expired(fact.clone()));
+                plan.actions.push(TxAction::Expire(fact));
+            }
+            Decoded::Refund(fact) => {
+                plan.lifecycle.push(LifecycleEvent::Refund(fact.clone()));
+                plan.actions.push(TxAction::Refund(fact));
+            }
+            Decoded::Exported(event) => plan.lifecycle.push(LifecycleEvent::Exported(event)),
         }
     }
 
@@ -563,9 +628,18 @@ pub(super) async fn apply_actions(
 }
 
 async fn apply_action(ctx: &EventContext<'_>, action: TxAction) -> Result<()> {
+    // A terminal status must never come from a block that can still be
+    // replaced (ADR-021 decision 10): the overlay writes the provisional
+    // ledger row of a fact and nothing else.
+    if matches!(action, TxAction::Expire(_) | TxAction::Refund(_)) && ctx.mode == ReadMode::Overlay
+    {
+        return Ok(());
+    }
     let (message_hash, log) = match &action {
         TxAction::Send(leg) => (leg.message_hash, leg.log.clone()),
         TxAction::Relay(leg) => (leg.message_hash, leg.log.clone()),
+        TxAction::Expire(fact) => (fact.message_hash, fact.log.clone()),
+        TxAction::Refund(fact) => (fact.message_hash, fact.log.clone()),
     };
     let key = key_from_message_hash(&message_hash, ctx.bridge_id)?;
 
@@ -575,6 +649,8 @@ async fn apply_action(ctx: &EventContext<'_>, action: TxAction) -> Result<()> {
         outcome = Some(match action {
             TxAction::Send(leg) => message.apply_source(leg),
             TxAction::Relay(leg) => message.apply_destination(leg),
+            TxAction::Expire(fact) => message.apply_expiry(fact),
+            TxAction::Refund(fact) => message.apply_refund(fact),
         });
         Ok(())
     };
@@ -614,7 +690,8 @@ async fn apply_action(ctx: &EventContext<'_>, action: TxAction) -> Result<()> {
                 block_hash = %log.block_hash,
                 log_index = log.log_index,
                 conflict = "duplicate_leg",
-                "a second confirmed log for one side of an OP interop message; both are kept"
+                "a second confirmed log for one side or one fact of an OP interop message; \
+                     legs keep both, facts keep the first in content order"
             );
         }
         Some(LegOutcome::KeyCollision) => {
@@ -1523,5 +1600,75 @@ mod tests {
         let mut bad_time = complete;
         bad_time.block_timestamp = Some(u64::MAX);
         assert!(log_ref(DESTINATION_CHAIN_ID, &bad_time).is_err());
+    }
+
+    #[test]
+    fn test_plan_transaction_expiry_source_fixture_yields_send_expire_refund() {
+        use super::super::test_fixtures::{expiry_dest_logs, expiry_source_calls};
+
+        let logs: Vec<Log> = expiry_source_calls().into_iter().flatten().collect();
+        let planned = plan(SOURCE_CHAIN_ID, &logs).expect("expiry block plans");
+
+        assert!(matches!(
+            planned.actions.as_slice(),
+            [TxAction::Send(_), TxAction::Expire(_), TxAction::Refund(_)]
+        ));
+        assert_eq!(planned.lifecycle.len(), 2);
+        let (TxAction::Expire(expire), TxAction::Refund(refund)) =
+            (&planned.actions[1], &planned.actions[2])
+        else {
+            panic!("expected expire and refund");
+        };
+        assert_eq!(expire.message_hash, MESSAGE_0_HASH);
+        assert_eq!(expire.log.log_index, 3);
+        assert_eq!(refund.message_hash, MESSAGE_0_HASH);
+        assert_eq!(refund.log.log_index, 5);
+        assert_eq!(refund.from, Address::repeat_byte(0x11));
+        assert_eq!(
+            planned.lifecycle[0],
+            LifecycleEvent::Expired(expire.clone())
+        );
+        assert_eq!(planned.lifecycle[1], LifecycleEvent::Refund(refund.clone()));
+        assert_eq!(
+            count(&planned, Observation::Event(OpInteropEvent::MessageExpired)),
+            1
+        );
+        assert_eq!(
+            count(&planned, Observation::Event(OpInteropEvent::RefundEth)),
+            1
+        );
+        assert_eq!(
+            count(&planned, Observation::SendEthMissing),
+            0,
+            "the lifecycle events never touch the ETH pairing slots"
+        );
+
+        let destination = plan(DESTINATION_CHAIN_ID, &expiry_dest_logs()).expect("export plans");
+        assert!(destination.actions.is_empty(), "the export is ledger only");
+        assert_eq!(destination.lifecycle.len(), 1);
+        let LifecycleEvent::Exported(exported) = &destination.lifecycle[0] else {
+            panic!("expected an export");
+        };
+        assert_eq!(exported.message_hash, MESSAGE_0_HASH);
+        assert_eq!(exported.source, U256::from(SOURCE_CHAIN_ID));
+        assert_eq!(
+            count(
+                &destination,
+                Observation::Event(OpInteropEvent::UndeliveredMessageExported)
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn test_set_state_and_deadline_are_no_ops_for_facts() {
+        let logs = super::super::test_fixtures::expiry_source_calls().remove(1);
+        let mut planned = plan(SOURCE_CHAIN_ID, &logs).unwrap();
+        let before = planned.actions.clone();
+        for action in &mut planned.actions {
+            action.set_state(OpInteropEventState::Provisional);
+            assert!(action.stamp_expiry_deadline(Duration::from_secs(1)));
+        }
+        assert_eq!(planned.actions, before);
     }
 }
