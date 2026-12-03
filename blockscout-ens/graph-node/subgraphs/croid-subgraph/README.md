@@ -21,3 +21,7 @@ with the `.cro` base node and without the NameWrapper and the pre-migration regi
   registry (`setSubnodeRecord`), the reverse of ENS's `register`.
   `handleNameRegistered` therefore creates the `Domain` itself instead of skipping
   the registration.
+
+Deploy it as `croid-subgraph` with the graph-node deployer
+(`just deploy-subgraph croid` from `blockscout-ens`) or with this directory's
+`justfile`.

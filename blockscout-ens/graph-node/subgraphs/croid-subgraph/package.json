@@ -6,19 +6,7 @@
   "scripts": {
     "codegen": "graph codegen --output-dir src/types/",
     "test": "graph test",
-    "setup": "yarn codegen && yarn create-local && yarn deploy-local",
-    "create-local": "graph create graphprotocol/ens --node http://127.0.0.1:8020",
-    "deploy-local": "graph deploy graphprotocol/ens --ipfs http://localhost:5001 --node http://127.0.0.1:8020/ --version-label 0.0.1",
-    "remove-local": "graph remove graphprotocol/ens --node http://127.0.0.1:8020",
-    "docker:setup": "yarn codegen && yarn docker:create-local && yarn docker:deploy-local",
-    "docker:create-local": "graph create graphprotocol/ens --node http://ens-app_graph-node_1:8020",
-    "docker:deploy-local": "graph deploy graphprotocol/ens --ipfs http://ens-app_ipfs_1:5001 --node http://ens-app_graph-node_1:8020/ --version-label 0.0.1",
-    "docker:remove-local": "graph remove graphprotocol/ens --node http://ens-app_graph-node_1:8020",
-    "build": "graph build",
-    "deploy": "graph deploy --network mainnet --product hosted-service ensdomains/ens",
-    "deploy:goerli": "graph deploy --network goerli --product hosted-service ensdomains/ensgoerli",
-    "deploy:sepolia": "graph deploy --network sepolia --studio enssepolia",
-    "watch-local": "graph deploy graphprotocol/ens --watch --debug --node http://127.0.0.1:8020/ --ipfs http://localhost:5001"
+    "build": "graph build"
   },
   "devDependencies": {
     "@ensdomains/content-hash": "^2.5.3",
