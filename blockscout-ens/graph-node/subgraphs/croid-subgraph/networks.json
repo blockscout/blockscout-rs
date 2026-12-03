@@ -1,0 +1,27 @@
+{
+  "cronos-mainnet": {
+    "ENSRegistry": {
+      "address": "0x7F4C61116729d5b27E5f180062Fdfbf32E9283E5",
+      "startBlock": 4322726
+    },
+    "Resolver": {
+      "startBlock": 4322726
+    },
+    "BaseRegistrar": {
+      "address": "0xf884647Dfa84696d9373F36eE413CCc48093F924",
+      "startBlock": 4322738
+    },
+    "EthRegistrarController": {
+      "address": "0x0cb56F1c023B7BA29ddd7B9e30283EE3DE2187D7",
+      "startBlock": 5782905
+    },
+    "TokenRegistrarController": {
+      "address": "0x85667Fc746a388f47518996B0724d1Ff2505D716",
+      "startBlock": 5783013
+    },
+    "LaunchRegistrarController": {
+      "address": "0xAfF2b5CF1950E8Fb22907CcD643728a5Dc75278B",
+      "startBlock": 4322742
+    }
+  }
+}

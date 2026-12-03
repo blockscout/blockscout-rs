@@ -119,6 +119,11 @@
       "subgraph_path": "../subgraphs/etn-subgraph",
       "subgraph_name": "etn-subgraph",
       "network": "electroneum-mainnet"
+    },
+    "croid": {
+      "subgraph_path": "../subgraphs/croid-subgraph",
+      "subgraph_name": "croid-subgraph",
+      "network": "cronos-mainnet"
     }
   }
 }
