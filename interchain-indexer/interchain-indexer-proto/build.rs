@@ -54,6 +54,14 @@ fn compile(
         .field_attribute("GetClusterBridgedTokensRequest.order", "#[serde(default)]")
         .field_attribute("GetClusterChainsStatsRequest.sort", "#[serde(default)]")
         .field_attribute("GetClusterChainsStatsRequest.order", "#[serde(default)]");
+    // Output only. `extra` is a `google.protobuf.Struct`, whose fields
+    // `prost_wkt_types` keeps in a `HashMap` and serializes in that map's
+    // order, which changes from one process to the next. Sort its keys at
+    // every level so the JSON is stable (`src/sorted_struct.rs`).
+    config.field_attribute(
+        "InterchainMessage.extra",
+        "#[serde(serialize_with = \"crate::sorted_struct::serialize_option\")]",
+    );
     config.compile_protos(protos, includes)?;
     let descriptor_bytes = fs::read(descriptor_file).unwrap();
     let descriptor = FileDescriptorSet::decode(&descriptor_bytes[..]).unwrap();
