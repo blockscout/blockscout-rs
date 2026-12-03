@@ -4,6 +4,16 @@
 //! between the chains of one dependency set, read up to a confirmed block tag
 //! and from logs alone. See ADR-018.
 
+use crate::log_stream::HeadBlockTag;
+
+/// The block tag that confirms a block: the confirmed stream reads up to it,
+/// the overlay reads above it up to `latest`. On an RPC whose op-node follows
+/// op-supernode, `safe` is cross-safe, where the PRD's "relayed (final)"
+/// begins. Not configurable: `finalized` is no sounder on an RPC that is not
+/// wired that way, and `latest` would need a rollback of confirmed rows.
+/// See ADR-018.
+const CONFIRMATION_TAG: HeadBlockTag = HeadBlockTag::Safe;
+
 mod abi;
 mod consolidation;
 mod eth_transfer;

@@ -35,6 +35,7 @@ use crate::{
 };
 
 use super::{
+    CONFIRMATION_TAG,
     abi::OpInteropRegistry,
     consolidation,
     events::{self, EventContext, ReadMode, TxAction, TxPlan},
@@ -250,7 +251,7 @@ impl OpInteropIndexer {
         tracing::info!(
             bridge_id = ctx.bridge_id,
             chain_count = ctx.chains.len(),
-            confirmation_block_tag = ctx.settings.confirmation_block_tag.as_str(),
+            confirmation_block_tag = CONFIRMATION_TAG.as_str(),
             "starting OP interop indexer"
         );
 
@@ -267,7 +268,7 @@ impl OpInteropIndexer {
                 &ctx.db,
                 ctx.settings.pull_interval_ms,
                 ctx.settings.batch_size,
-                ctx.settings.confirmation_block_tag.into(),
+                CONFIRMATION_TAG,
                 true,
             )
             .await?;
@@ -792,11 +793,7 @@ impl CrosschainIndexer for OpInteropIndexer {
             ),
             (
                 "confirmation_block_tag".to_string(),
-                serde_json::json!(self.settings.confirmation_block_tag.as_str()),
-            ),
-            (
-                "optimistic_overlay".to_string(),
-                serde_json::json!(self.settings.optimistic_overlay),
+                serde_json::json!(CONFIRMATION_TAG.as_str()),
             ),
         ]);
 

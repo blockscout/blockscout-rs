@@ -129,6 +129,11 @@ docs still describe them.
 | Testnet | OP Sepolia (11155420) + Unichain Sepolia (1301) | 2026-12-03 | interop-prep notice |
 | Mainnet | OP Mainnet (10) + Unichain (130) | 2026-12-15 *or* 2027-01-11 | interop-prep notice (contradicts itself) |
 
+- **[V] Update 2026-12-03** (interop-prep notice, read 2026-12-03): OP Sepolia
+  and Unichain Sepolia activate on 2026-12-10 16:00:01 UTC (`1796918401`), OP
+  Mainnet and Unichain on 2027-01-11 16:00:01 UTC (`1799683201`), the latter
+  subject to governance approval. Required releases: op-supernode v1.2.0,
+  op-node v1.21.0, op-reth v2.10.0 or later.
 - **[V]** https://docs.optimism.io/notices/interop-prep.md: "the exact
   timestamps are not yet set"; mainnet is "pending governance approval". Its
   first sentence says January 11, 2027 (changed by optimism PR #23721,
@@ -440,6 +445,13 @@ struct Identifier { address origin; uint256 blockNumber; uint256 logIndex; uint2
 - **[V]** `safe` is cross-checked only when the RPC's op-node runs as a Light CL
   following an op-supernode. Otherwise "the op-node's safe head advances past
   the activation block without cross-chain validation" (interop-prep notice).
+- **[V] Update 2026-12-03:** the same notice says that on such a node both
+  `safe` and `finalized` cannot be trusted; it keeps running (the notice
+  mentions no halt or warning). So `finalized` is not a fallback for an unwired RPC. The notice
+  requires every op-node of a set member, RPC nodes and replicas included, to
+  run as a Light CL following a supernode its operator runs or trusts; an
+  `eth_*` endpoint from a provider cannot stand in, and OP runs no public
+  follow source. Safe heads of the set's chains advance together.
 
 ## Step-by-Step Flow
 
@@ -599,8 +611,8 @@ never expire; messages to non-member chains stay pending forever.
   keyed by `messageHash` only and must update a stored row. This is the same
   class of problem as AMB/xDai late confirmations (ADR-014, ADR-015).
 - **Finality.** *Implemented differently from both options:* the indexer
-  reads only up to the `finalized` (default) or `safe` tag, so nothing needs
-  retracting (`HeadBlockTag` in `log_stream.rs`, ADR-018). Original analysis:
+  reads only up to the `safe` tag, fixed in code since 2026-12-03, so nothing
+  below it is retracted (`HeadBlockTag` in `log_stream.rs`, ADR-018). Original analysis:
   `LogStream` follows `latest` with no reorg handling. Options:
   cap the realtime head at the `safe` tag (lag of minutes, needs a
   supernode-wired RPC), or accept `latest` and mark rows provisional until safe.
@@ -728,8 +740,9 @@ never expire; messages to non-member chains stay pending forever.
   deposits-only block becomes a phantom relay or read. Indexing at `safe`
   avoids it; at `latest`, it needs reorg detection (parent-hash continuity, as
   op-interop-mon does).
-- **RPC not supernode-wired.** `safe` advances without cross-chain checks; the
-  index looks consistent but carries no cross-chain guarantee.
+- **RPC not supernode-wired.** `safe` and `finalized` advance without
+  cross-chain checks; the index looks consistent but carries no cross-chain
+  guarantee.
 - **Late events without a row.** `MessageExpired` or `RefundETH` for a message
   not indexed (before the scan floor) must not create phantom messages; same
   rule as ADR-015.
@@ -773,7 +786,9 @@ Update this note when:
 - Will public RPC endpoints for OP Mainnet/Unichain be supernode-wired Light
   CLs (trustworthy `safe`), and will they expose `eth_getBlockReceipts` and
   `debug_traceTransaction` (callTracer) for source resolution and consumer
-  attribution?
+  attribution? *Partly answered 2026-12-03:* the notice requires every
+  op-node to be a Light CL; whether the endpoints Blockscout uses comply is
+  still to be confirmed per endpoint.
 - Does `receipt_fetch.rs` decode Lagoon receipts (tx type `0x7D`,
   `opGasRefund`) with alloy's `Ethereum` network types?
 - Status model: add `expired` to `MessageStatus`, or keep terminal outcome in

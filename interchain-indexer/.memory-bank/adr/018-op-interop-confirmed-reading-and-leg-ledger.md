@@ -44,6 +44,30 @@ call as before.
 up to `latest`. It writes only provisional ledger rows and buffer legs, records
 no block and moves no checkpoint; only the confirmed stream confirms.
 
+*Amended 2026-12-03:* the tag is fixed in code at `safe` (`CONFIRMATION_TAG`
+in `indexer/op_interop/mod.rs`) for both the confirmed stream and the
+overlay's starting point. `confirmation_block_tag` is removed; a config that
+still sets it fails at startup (`deny_unknown_fields`). Why:
+
+- The PRD's "relayed (final)" begins when the source leg is
+  "cross-safe/finalized", that is at cross-safe. At `finalized` a relayed
+  message stayed `pending_finality` about 20 minutes longer than that (staging
+  run 2026-12-01/02: ~31 minutes from send to `completed`).
+- The reason for the old default does not hold. OP's interop-prep notice
+  (docs.optimism.io/notices/interop-prep) says that on an op-node which is not
+  a Light CL following op-supernode, neither `safe` nor `finalized` can be
+  trusted, and it requires every op-node, RPC nodes included, to run as a
+  Light CL from Lagoon on. A correctly wired RPC is a precondition for both
+  tags, and on such an RPC `safe` is cross-safe.
+- Not closed: an L1 reorg before L1 finality can still roll a cross-safe
+  block back. Normally the batch is posted again and the same block, with the
+  same hash, is derived; a deep L1 reorg can change it. Nothing below the tag
+  is rolled back or detected (ADR-021 decision 10), so such a block leaves its
+  confirmed rows, statuses and stats in place.
+
+The overlay read above the tag is no longer optional either: it always runs
+(ADR-022, amendment 2026-12-03).
+
 ### 2. Fetch logs only
 
 No receipts and no block headers. Block hash and block timestamp come from the
@@ -116,6 +140,8 @@ messages, stats and cursors that the pipeline was built without.
 A tag on `bridges.json` instead of an indexer setting. Rejected: the tag is an
 operational choice about RPC topology (`safe` is cross-chain validated only
 behind op-supernode), not a property of the dependency set.
+*Amended 2026-12-03:* the tag is no longer configurable at all (decision 1);
+the RPC topology is a precondition for any tag, not a reason to pick one.
 
 ### Alternative 3: JSON ABI in the config
 
@@ -155,6 +181,8 @@ ledger deliberately has no link to the message table.
 ### Negative
 
 - Indexed data lags the chain by 20 to 30 minutes at `finalized`.
+  *Amended 2026-12-03:* at `safe` (decision 1), by minutes: 3 to 9 on the
+  devnets and the demo pair, 200 to 600 blocks on the staging pair.
 - `sender_address` is the `sendMessage` caller, a contract for most traffic,
   not the transaction origin: no transaction is fetched.
 - A one-sided replay (retry or rescan of only one chain's block) of an

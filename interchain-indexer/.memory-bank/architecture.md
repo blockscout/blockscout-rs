@@ -73,8 +73,8 @@ with any non-confirmed candidate is written with the guarded overwrite
 (`crosschain_messages_overwrite_unsettled`) and, while partial, persisted to
 `pending_messages` with its flush; `sweep::sweep` retracts provisional rows
 the confirmed stream passed (ADR-022). One overlay
-loop per chain (`overlay.rs`) always runs the sweep, and with
-`optimistic_overlay` it also reads above the confirmed reach up to `latest`;
+loop per chain (`overlay.rs`) runs the sweep and reads above the confirmed
+reach up to `latest`, always (no setting since 2026-12-03);
 the per-chain `ChainProgress` holds the reach (raised before a confirmed batch
 writes) and the sweep frontier (raised after its failures are recorded).
 `expiry.rs` runs one clock-expiry job per bridge: past the destination's

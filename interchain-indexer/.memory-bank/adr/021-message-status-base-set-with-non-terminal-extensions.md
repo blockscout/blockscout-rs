@@ -81,7 +81,10 @@
     upsert cannot clear destination columns; stats have no decrement path;
     checkpoints only move forward).
     With `finalized` it needs an L1 finality violation; with `safe` an L1
-    reorg can roll the safe head back, so the risk is not zero. Handling it
+    reorg can roll the safe head back, so the risk is not zero.
+    *Amended 2026-12-03:* the OP boundary is now `safe`, fixed in code
+    (ADR-018 decision 1), so the `safe` case is the one that applies, and
+    it stays open. Handling it
     would be a separate repair path (detection below the tag, a dedicated
     statement that bypasses the upsert, stats subtraction), never a
     relaxation of the guard.

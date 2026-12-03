@@ -1,6 +1,6 @@
 # ENVs — `config/op-interop`
 
-OP Stack native interop only, in three independent two-chain sets, each its own dependency set and bridge. The indexer reads `L2ToL2CrossDomainMessenger` messages between the two chains of a set, up to the `finalized` block tag by default.
+OP Stack native interop only, in three independent two-chain sets, each its own dependency set and bridge. The indexer reads `L2ToL2CrossDomainMessenger` messages between the two chains of a set, up to the `safe` block tag (fixed in code).
 
 - [Devnet set](#devnet-set): OP Labs `sepolia-devnet-4` (chain `420130019`) and `sepolia-devnet-5` (chain `420130020`), `bridge_id` `2004`. Lagoon is active; a test message was sent there, but it could not be executed on the destination. Superseded by the staging set: on 2026-12-01 neither RPC accepted connections.
 - [Demo set](#demo-set): OP Labs `interop-demo-0` (chain `420120232`) and `interop-demo-1` (chain `420120233`), `bridge_id` `2005`. Carries real traffic in both directions.
@@ -188,7 +188,6 @@ takes ~12k calls at `max_rps` `2`. Use one RPC backend per chain, as above.
 INTERCHAIN_INDEXER__CHAINS_CONFIG=config/op-interop/chains-demo.json
 INTERCHAIN_INDEXER__BRIDGES_CONFIG=config/op-interop/bridges-demo.json
 INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__BATCH_SIZE=10000
-INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__OPTIMISTIC_OVERLAY=true
 ```
 
 `just run-op-demo` starts the service with exactly these values.
@@ -335,7 +334,6 @@ blocks per call. HTTP 429 appears at about 2.5 calls per second, hence
 INTERCHAIN_INDEXER__CHAINS_CONFIG=config/op-interop/chains-staging.json
 INTERCHAIN_INDEXER__BRIDGES_CONFIG=config/op-interop/bridges-staging.json
 INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__BATCH_SIZE=100
-INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__OPTIMISTIC_OVERLAY=true
 ```
 
 `just run-op-staging` starts the service with exactly these values.
@@ -455,16 +453,18 @@ Applies to whichever set is loaded. The values are the defaults.
 ```bash
 INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__PULL_INTERVAL_MS=2000
 INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__BATCH_SIZE=500
-INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__CONFIRMATION_BLOCK_TAG=finalized
-INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__OPTIMISTIC_OVERLAY=false
 ```
 
-`OPTIMISTIC_OVERLAY=true` also reads above the confirmation tag and shows
+The optimistic overlay always runs: it also reads above `safe` and shows
 messages as provisional within seconds; it roughly doubles `eth_getLogs` per
-chain. `just run-op-demo`, `just run-op-devnet` and `just run-op-staging` turn it on. On the Lagoon
-devnets, whose tags have stalled for days, every relayed message then stays
-`pending_finality`.
+chain. On the Lagoon devnets, whose tags have stalled for days, every relayed
+message stays `pending_finality`.
 
-`CONFIRMATION_BLOCK_TAG` is `finalized` or `safe`; `latest` is not accepted.
+The confirmation tag is `safe` and is not configurable. Neither it nor the
+overlay is a setting any more: a leftover `CONFIRMATION_BLOCK_TAG` or
+`OPTIMISTIC_OVERLAY` fails startup as an unknown key. `safe` is
+cross-chain validated only when the RPC's op-node is a Light CL following
+op-supernode.
+
 See `README.md`'s `INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__*` block for the
 full field reference, including `failure_retry`.

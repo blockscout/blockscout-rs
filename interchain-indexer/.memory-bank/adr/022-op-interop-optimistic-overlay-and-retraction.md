@@ -90,7 +90,8 @@ The runtime (overlay loop, frontier, setting) is described below.
 - **The overlay loop:** one future per chain inside the indexer's run future,
   next to the `RangeDriver`, dropped with it. Each `pull_interval_ms` tick:
   1. sweep to `sweep_frontier` (always);
-  2. if `optimistic_overlay` is on, resolve `latest`; on the first tick after
+  2. resolve `latest` (*amended 2026-12-03:* always; before, only with
+     `optimistic_overlay` on); on the first tick after
      a start, resolve the confirmation tag head once and start above it
      (reading nothing until that succeeds);
   3. read `[max(next_from, confirmed_reach + 1), …]` with no lock held;
@@ -109,6 +110,15 @@ The runtime (overlay loop, frontier, setting) is described below.
   `indexer_failures`, errors counted and dropped.
 - **The setting:** `optimistic_overlay` (default `false`), the rollout lever
   for the frontend and the stats service.
+  *Amended 2026-12-03:* removed; the overlay always runs, and a config that
+  still sets the key fails at startup (`deny_unknown_fields`). The V0
+  statement of work requires a message to appear as soon as its
+  `SentMessage` is read and a relay to show while its source is still
+  unsafe, so production needs the overlay on anyway. Given up with the
+  setting: the kill switch (turning the overlay off now takes a release)
+  and the rollout lever, so the frontend must render `pending_finality` /
+  `invalidated` wherever this ships, and the stats-service discrepancies
+  below are live, though they need a retraction and so are rare.
 - **RPC:** about double the `eth_getLogs` per chain; paced by the pool's
   limiter.
 - **Consequences:** the external stats service counts a provisional relay as

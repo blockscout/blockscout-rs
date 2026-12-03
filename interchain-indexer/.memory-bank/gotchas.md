@@ -3467,17 +3467,19 @@ its write. The lock is never held across an RPC call. See ADR-022.
 
 ## With A Stalled Confirmation Tag, Every OP Message Stays `pending_finality`
 
-On the Lagoon devnets the `finalized` tag stalled for more than a day. With
-`optimistic_overlay` on, every relayed message there stays `pending_finality`
-until the tag passes its block. That is correct, not a bug.
+On the Lagoon devnets the `finalized` tag stalled for more than a day. With the
+overlay, every relayed message there stays `pending_finality` until the tag
+(`safe` since 2026-12-03) passes its block. That is correct, not a bug.
 
 ## The External Stats Service Counts Provisional Relays And `invalidated` Rows
 
 It counts a provisional relay as received (`dst_tx_hash IS NOT NULL`) until its
 retraction clears it and that day is recomputed; a day whose only received
 message was retracted keeps its value until a full recompute; its all-message
-charts count `invalidated` rows. Keep `optimistic_overlay` off until the stats
-service excludes `invalidated`. See ADR-022.
+charts count `invalidated` rows. Since 2026-12-03 the overlay cannot be turned
+off, so these discrepancies are live wherever OP interop runs, until the stats
+service excludes `invalidated`. They need a retraction, which needs an unsafe
+block to be replaced, so they are rare. See ADR-022.
 
 ## OP Ledger Observations Cannot Be Rebuilt By A Reindex
 

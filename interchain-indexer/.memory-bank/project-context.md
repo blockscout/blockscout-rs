@@ -86,12 +86,12 @@ current production logic is concentrated in the Avalanche path.
   - source: `interchain-indexer-logic/src/indexer/avalanche/mod.rs`
 - `OpInteropIndexer`
   - per-bridge indexer for OP Stack interop messenger messages; reads
-    `finalized` (or `safe`) blocks only, no receipts, writes the
+    `safe` blocks only (fixed in code), no receipts, writes the
     `op_interop_events` ledger, including every `CrossL2Inbox` execution; four contract kinds per chain
     (`cross_l2_inbox`, `l2_to_l2_messenger`, `superchain_eth_bridge`,
     `undelivered_message_exporter`); ETH
-    transfers are derived from the message payload in `eth_transfer.rs`; optional
-    optimistic overlay (`optimistic_overlay`)
+    transfers are derived from the message payload in `eth_transfer.rs`; an
+    optimistic overlay above `safe`, always on
   - source: `interchain-indexer-logic/src/indexer/op_interop/`
 - `LogStream`
   - catchup + realtime log streaming with checkpoint-aware cursors

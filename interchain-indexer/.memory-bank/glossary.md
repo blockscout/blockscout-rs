@@ -293,7 +293,8 @@ the ledger.
 ## Optimistic Overlay (OP Interop)
 
 The per-chain loop (`op_interop::overlay`) that reads `(confirmed head, latest]`
-when `optimistic_overlay` is on and shows its messages as provisional. It is
+and shows its messages as provisional. It always runs (no setting since
+2026-12-03). It is
 not a scanner of record: no checkpoint, no failure rows (ADR-022).
 
 ## Confirmed Reach

@@ -13,6 +13,7 @@ use crate::{
 };
 
 use super::{
+    CONFIRMATION_TAG,
     events::ReadMode,
     indexer::{OpInteropIndexer, RunContext},
     metrics::OP_INTEROP_OVERLAY_ERRORS_TOTAL,
@@ -74,8 +75,7 @@ pub(super) async fn tick(ctx: &RunContext, chain_id: i64, state: &mut OverlaySta
     };
     let provider = &chain.provider;
 
-    // 1. Sweep, always: provisional rows of an earlier run must resolve even
-    // with the overlay off. The read below does not depend on it.
+    // 1. Sweep. The read below does not depend on it.
     let frontier = progress
         .sweep_frontier
         .load(std::sync::atomic::Ordering::SeqCst);
@@ -87,12 +87,7 @@ pub(super) async fn tick(ctx: &RunContext, chain_id: i64, state: &mut OverlaySta
         }
     }
 
-    // 2.
-    if !ctx.settings.optimistic_overlay {
-        return report;
-    }
-
-    // 3. Latest.
+    // 2. Latest.
     let head = match resolve_head_block(provider, HeadBlockTag::Latest).await {
         Ok(Some(head)) => {
             LOG_STREAM_HEAD_BLOCK
@@ -117,12 +112,12 @@ pub(super) async fn tick(ctx: &RunContext, chain_id: i64, state: &mut OverlaySta
         }
     };
 
-    // 4. First tick after a start: start above the confirmation tag head.
+    // 3. First tick after a start: start above the confirmation tag head.
     let next_from = match state.next_from {
         Some(next_from) => next_from,
         None => {
-            let tag = ctx.settings.confirmation_block_tag;
-            match resolve_head_block(provider, tag.into()).await {
+            let tag = CONFIRMATION_TAG;
+            match resolve_head_block(provider, tag).await {
                 Ok(Some(tag_head)) => {
                     let next_from = tag_head.saturating_add(1);
                     state.next_from = Some(next_from);
@@ -159,7 +154,7 @@ pub(super) async fn tick(ctx: &RunContext, chain_id: i64, state: &mut OverlaySta
         }
     };
 
-    // 5. Range.
+    // 4. Range.
     let reach = *progress.confirmed_reach.lock().await;
     let from = next_from.max(reach.saturating_add(1));
     if from > head {
@@ -173,8 +168,16 @@ pub(super) async fn tick(ctx: &RunContext, chain_id: i64, state: &mut OverlaySta
         return report;
     }
     let to = head.min(from.saturating_add(ctx.settings.batch_size.saturating_sub(1)));
+    tracing::info!(
+        bridge_id,
+        chain_id,
+        from_block = from,
+        to_block = to,
+        size =? (to - from + 1),
+        "scanning OVERLAY  logs"
+    );
 
-    // 6. Fetch, no lock held.
+    // 5. Fetch, no lock held.
     let filter = match ctx.registry.filter_for_chain(chain_id) {
         Ok(filter) => filter,
         Err(err) => {
@@ -208,7 +211,7 @@ pub(super) async fn tick(ctx: &RunContext, chain_id: i64, state: &mut OverlaySta
         "overlay read a range"
     );
 
-    // 7. Process, under the reach lock: the confirmed stream raises the reach
+    // 6. Process, under the reach lock: the confirmed stream raises the reach
     // before it writes, so a log at or below it is its own.
     {
         let reach = progress.confirmed_reach.lock().await;
@@ -233,7 +236,7 @@ pub(super) async fn tick(ctx: &RunContext, chain_id: i64, state: &mut OverlaySta
         }
     }
 
-    // 8.
+    // 7.
     state.next_from = Some(to.saturating_add(1));
     report
 }
@@ -267,19 +270,17 @@ mod tests {
         message_buffer::MessageBuffer,
     };
 
-    /// Both chains on `mock`, the overlay on and `batch_size` 100. The
+    /// Both chains on `mock` and `batch_size` 100. The
     /// `DESTINATION` reach and frontier are `895_600`.
     async fn overlay_context(
         db: &InterchainDatabase,
         buffer: std::sync::Arc<MessageBuffer<super::super::types::Message>>,
         mock: &HeadMockService,
-        overlay: bool,
     ) -> RunContext {
         let mut ctx = run_context(db, buffer);
         for chain in &mut ctx.chains {
             chain.provider = mock.provider();
         }
-        ctx.settings.optimistic_overlay = overlay;
         ctx.settings.batch_size = 100;
         ctx.progress[&DESTINATION].reset(895_600).await;
         ctx
@@ -308,7 +309,7 @@ mod tests {
         let mock = HeadMockService::new(895_800, vec![TaggedHead::Block(895_650)])
             .with_logs(vec![ScriptedLogs::Logs(relay_logs())]);
         let buffer = new_buffer(&db, Duration::from_secs(60));
-        let ctx = overlay_context(&db, buffer.clone(), &mock, true).await;
+        let ctx = overlay_context(&db, buffer.clone(), &mock).await;
         let mut state = OverlayState::default();
 
         let report = tick(&ctx, DESTINATION, &mut state).await;
@@ -319,7 +320,7 @@ mod tests {
             .filter(|(method, _)| method == "eth_getBlockByNumber")
             .collect();
         assert_eq!(tag_calls.len(), 1);
-        assert_eq!(tag_calls[0].1, json!(["finalized", false]));
+        assert_eq!(tag_calls[0].1, json!(["safe", false]));
         assert_eq!(report.read, Some((895_651, 895_750)));
         all_rows_have_state(&db, "provisional").await;
         assert!(
@@ -349,7 +350,7 @@ mod tests {
             ],
         )
         .with_logs(vec![empty()]);
-        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock, true).await;
+        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock).await;
         let mut state = OverlayState::default();
 
         for _ in 0..2 {
@@ -369,7 +370,7 @@ mod tests {
         let (_guard, db) = setup("op_overlay_loop_later_ticks").await;
         let mock = HeadMockService::new(895_800, vec![TaggedHead::Block(895_650)])
             .with_logs(vec![empty(), empty()]);
-        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock, true).await;
+        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock).await;
         let mut state = OverlayState::default();
 
         tick(&ctx, DESTINATION, &mut state).await;
@@ -394,7 +395,7 @@ mod tests {
         let gate = LogsGate::default();
         let mock = HeadMockService::new(895_800, vec![])
             .with_logs(vec![ScriptedLogs::Gated(relay_logs(), gate.clone())]);
-        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock, true).await;
+        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock).await;
         let mut state = OverlayState {
             next_from: Some(895_690),
         };
@@ -443,7 +444,7 @@ mod tests {
         let (_guard, db) = setup("op_overlay_loop_holds_reach_lock").await;
         let mock =
             HeadMockService::new(895_800, vec![]).with_logs(vec![ScriptedLogs::Logs(relay_logs())]);
-        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock, true).await;
+        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock).await;
         let mut state = OverlayState {
             next_from: Some(895_690),
         };
@@ -512,7 +513,7 @@ mod tests {
     async fn test_overlay_fetch_error_keeps_next_from() {
         let (_guard, db) = setup("op_overlay_loop_fetch_error").await;
         let mock = HeadMockService::new(895_800, vec![]).with_logs(vec![ScriptedLogs::Error]);
-        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock, true).await;
+        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock).await;
         let mut state = OverlayState {
             next_from: Some(895_690),
         };
@@ -529,7 +530,7 @@ mod tests {
     async fn test_overlay_caps_the_range_at_latest_and_reads_nothing_above_it() {
         let (_guard, db) = setup("op_overlay_loop_cap_at_latest").await;
         let mock = HeadMockService::new(895_720, vec![]).with_logs(vec![empty()]);
-        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock, true).await;
+        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock).await;
         let mut state = OverlayState {
             next_from: Some(895_690),
         };
@@ -546,10 +547,10 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_overlay_on_still_sweeps() {
+    async fn test_overlay_tick_sweeps() {
         let (_guard, db) = setup("op_overlay_loop_on_sweeps").await;
         let mock = HeadMockService::new(895_800, vec![]).with_logs(vec![empty()]);
-        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock, true).await;
+        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock).await;
         feed_overlay(&ctx, SOURCE, send_batch()).await;
         ctx.progress[&SOURCE].raise_frontier(498_922);
         let mut state = OverlayState {
@@ -558,24 +559,6 @@ mod tests {
 
         let report = tick(&ctx, SOURCE, &mut state).await;
 
-        assert_eq!(report.swept.map(|outcome| outcome.retracted), Some(1));
-        all_rows_have_state(&db, "retracted").await;
-    }
-
-    #[tokio::test]
-    #[ignore = "needs database"]
-    async fn test_overlay_off_only_sweeps() {
-        let (_guard, db) = setup("op_overlay_loop_off_only_sweeps").await;
-        let mock = HeadMockService::new(895_800, vec![]);
-        let buffer = new_buffer(&db, Duration::from_secs(60));
-        let ctx = overlay_context(&db, buffer, &mock, false).await;
-        feed_overlay(&ctx, SOURCE, send_batch()).await;
-        ctx.progress[&SOURCE].raise_frontier(498_922);
-        let mut state = OverlayState::default();
-
-        let report = tick(&ctx, SOURCE, &mut state).await;
-
-        assert!(mock.calls().is_empty(), "no RPC call at all");
         assert_eq!(report.swept.map(|outcome| outcome.retracted), Some(1));
         all_rows_have_state(&db, "retracted").await;
     }
