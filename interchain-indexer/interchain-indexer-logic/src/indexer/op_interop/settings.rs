@@ -72,7 +72,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({})).expect("empty settings deserialize");
 
         assert_eq!(settings, OpInteropIndexerSettings::default());
-        assert_eq!(settings.pull_interval_ms, Duration::from_millis(2000));
+        assert_eq!(settings.pull_interval_ms, Duration::from_millis(1000));
         assert_eq!(settings.batch_size, 500);
         assert_eq!(settings.failure_retry, FailureRetrySettings::default());
         assert_eq!(settings.expiry_window_secs, Duration::from_secs(604_800));
