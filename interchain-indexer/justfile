@@ -76,27 +76,12 @@ run-testnet:
     INTERCHAIN_INDEXER__TOKEN_INFO__BLOCKSCOUT_TOKEN_INFO__URL=https://contracts-info-test.k8s-dev.blockscout.com \
     cargo run --bin interchain-indexer-server
 
-run-op-devnet:
-    INTERCHAIN_INDEXER__DATABASE__CONNECT__URL={{DATABASE_URL}} \
-    INTERCHAIN_INDEXER__DATABASE__RUN_MIGRATIONS=true \
-    INTERCHAIN_INDEXER__CHAINS_CONFIG=config/op-interop/chains-devnet.json \
-    INTERCHAIN_INDEXER__BRIDGES_CONFIG=config/op-interop/bridges-devnet.json \
-    cargo run --bin interchain-indexer-server
-
-run-op-demo:
-    INTERCHAIN_INDEXER__DATABASE__CONNECT__URL={{DATABASE_URL}} \
-    INTERCHAIN_INDEXER__DATABASE__RUN_MIGRATIONS=true \
-    INTERCHAIN_INDEXER__CHAINS_CONFIG=config/op-interop/chains-demo.json \
-    INTERCHAIN_INDEXER__BRIDGES_CONFIG=config/op-interop/bridges-demo.json \
-    INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__BATCH_SIZE=10000 \
-    cargo run --bin interchain-indexer-server
-
 run-op-staging:
     INTERCHAIN_INDEXER__DATABASE__CONNECT__URL={{DATABASE_URL}} \
     INTERCHAIN_INDEXER__DATABASE__RUN_MIGRATIONS=true \
     INTERCHAIN_INDEXER__CHAINS_CONFIG=config/op-interop/chains-staging.json \
     INTERCHAIN_INDEXER__BRIDGES_CONFIG=config/op-interop/bridges-staging.json \
-    INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__BATCH_SIZE=100 \
+    INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__BATCH_SIZE=200 \
     cargo run --bin interchain-indexer-server
 
 run-dev:
@@ -104,6 +89,9 @@ run-dev:
 
 run-dev-testnet:
     dotenv -e .env-testnet -- just run-testnet
+
+run-dev-op-staging:
+    dotenv -e .env-op-staging -- just run-op-staging
 
 generate-entities *args:
     sea-orm-cli generate entity -o interchain-indexer-entity/src/codegen

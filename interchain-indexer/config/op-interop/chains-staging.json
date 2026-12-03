@@ -5,9 +5,10 @@
     "icon": "",
     "rpcs": [
       {
-        "optimism": {
+        "public": {
           "url": "https://op-int-0.optimism.io/rpc",
-          "max_rps": 2
+          "max_rps": 1,
+          "cooldown_secs": 10
         }
       }
     ]
@@ -18,9 +19,10 @@
     "icon": "",
     "rpcs": [
       {
-        "optimism": {
+        "public": {
           "url": "https://uni-int-0.optimism.io/rpc",
-          "max_rps": 2
+          "max_rps": 1,
+          "cooldown_secs": 10
         }
       }
     ]

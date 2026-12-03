@@ -45,7 +45,7 @@ impl Default for OpInteropIndexerSettings {
 /// One head request plus one log request per interval keeps a chain near one
 /// call per second in steady state (the block time is 2 s).
 fn default_pull_interval() -> Duration {
-    Duration::from_millis(2000)
+    Duration::from_millis(1000)
 }
 
 /// Clear of the 1000-block `eth_getLogs` cap seen on OP Stack RPCs.
