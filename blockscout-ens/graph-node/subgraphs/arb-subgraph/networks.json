@@ -35,6 +35,26 @@
       "address": "0xB7dA95Ec908Cba7587b2243CA45D5A2Fa92cE618",
       "startBlock": 71095078
     },
+    "LegacyRegistrarController6": {
+      "address": "0x3f20e8A2b6990C1712717f5Dea8C532952bE6c90",
+      "startBlock": 74528416
+    },
+    "LegacyRegistrarController7": {
+      "address": "0x816592127416b55F8D1E98F1c569f60c59bf907f",
+      "startBlock": 96283465
+    },
+    "LegacyRegistrarController8": {
+      "address": "0x7dc5101111a607c49C5D2bA6C36D5b331B5D1C7D",
+      "startBlock": 124420182
+    },
+    "LegacyRegistrarController9": {
+      "address": "0x36bDa80739B6cF725a324454fB060Fe963348d2B",
+      "startBlock": 146605358
+    },
+    "LegacyRegistrarController10": {
+      "address": "0x6f4b79a1618498F0F273dDE939be1DD16Ea7b4f5",
+      "startBlock": 178290936
+    },
     "": ""
   },
   "arb-faucet": {
@@ -70,6 +90,26 @@
       "startBlock": 0
     },
     "LegacyRegistrarController5": {
+      "address": "",
+      "startBlock": 0
+    },
+    "LegacyRegistrarController6": {
+      "address": "",
+      "startBlock": 0
+    },
+    "LegacyRegistrarController7": {
+      "address": "",
+      "startBlock": 0
+    },
+    "LegacyRegistrarController8": {
+      "address": "",
+      "startBlock": 0
+    },
+    "LegacyRegistrarController9": {
+      "address": "",
+      "startBlock": 0
+    },
+    "LegacyRegistrarController10": {
       "address": "",
       "startBlock": 0
     },
