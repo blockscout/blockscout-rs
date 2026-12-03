@@ -63,6 +63,21 @@ Existing package-level enums with bare value names (`SortOrder`,
 inputs; renaming them would break the live request contract, so they stay as
 they are. Do not add new ones.
 
+## Integers Inside A `google.protobuf.Struct` Are Decimal Strings
+
+`InterchainMessage.extra` is a `google.protobuf.Struct`. Its only number type
+is a double, so a JSON integer put into it reaches the client as `579196.0`,
+and above 2^53 loses precision. A `PublicMetadata::extra_value` builder
+(`protocol_metadata.rs`) therefore emits every integer as a decimal string,
+with `decimal(...)`: `extra` holds no JSON numbers, and
+`test_render_extra_holds_no_json_numbers` enforces it. The stored
+`protocol_metadata` JSONB keeps numbers; the conversion happens only at render.
+
+`IndexerStatus.extra_info` (status endpoint) is the same type and still
+carries numbers (`chains_count`, `poll_interval_ms`, `batch_size`, …). It
+predates this rule and is a live contract for every indexer, so it is left as
+it is.
+
 ## Logging
 
 Use `tracing` with field-style syntax (static messages, dynamic fields):

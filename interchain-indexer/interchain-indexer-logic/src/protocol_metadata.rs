@@ -364,7 +364,17 @@ pub trait PublicMetadata {
     /// [`Self::EXTRA_KEY`]. Built field by field on purpose: the stored
     /// payload may grow fields that must not be served, so `Serialize` on the
     /// storage type is deliberately not reused here.
+    ///
+    /// It holds no JSON numbers: an integer goes out as a decimal string
+    /// ([`decimal`]).
     fn extra_value(&self) -> Value;
+}
+
+/// An integer for `extra`, as a decimal string. `extra` is served as a
+/// `google.protobuf.Struct`, whose only number type is a double, so a JSON
+/// number would reach a client as `630285.0`.
+fn decimal(value: u64) -> Value {
+    Value::String(value.to_string())
 }
 
 impl PublicMetadata for UnresolvedDestination {
@@ -428,9 +438,9 @@ impl PublicMetadata for MultipleExecutions {
 impl OpInteropLegRef {
     fn extra_value(&self) -> Value {
         let mut out = Map::new();
-        out.insert("block_number".to_string(), self.block_number.into());
+        out.insert("block_number".to_string(), decimal(self.block_number));
         out.insert("block_hash".to_string(), self.block_hash.clone().into());
-        out.insert("log_index".to_string(), self.log_index.into());
+        out.insert("log_index".to_string(), decimal(self.log_index));
         out.insert("safety".to_string(), self.safety.as_str().into());
         if let Some(tx_hash) = &self.tx_hash {
             out.insert("tx_hash".to_string(), tx_hash.clone().into());
@@ -442,9 +452,9 @@ impl OpInteropLegRef {
 impl OpInteropMessageExpired {
     fn extra_value(&self) -> Value {
         let mut out = Map::new();
-        out.insert("block_number".to_string(), self.block_number.into());
+        out.insert("block_number".to_string(), decimal(self.block_number));
         out.insert("block_hash".to_string(), self.block_hash.clone().into());
-        out.insert("log_index".to_string(), self.log_index.into());
+        out.insert("log_index".to_string(), decimal(self.log_index));
         out.insert("tx_hash".to_string(), self.tx_hash.clone().into());
         out.insert("timestamp".to_string(), self.timestamp.clone().into());
         out.insert(
@@ -458,9 +468,9 @@ impl OpInteropMessageExpired {
 impl OpInteropRefund {
     fn extra_value(&self) -> Value {
         let mut out = Map::new();
-        out.insert("block_number".to_string(), self.block_number.into());
+        out.insert("block_number".to_string(), decimal(self.block_number));
         out.insert("block_hash".to_string(), self.block_hash.clone().into());
-        out.insert("log_index".to_string(), self.log_index.into());
+        out.insert("log_index".to_string(), decimal(self.log_index));
         out.insert("tx_hash".to_string(), self.tx_hash.clone().into());
         out.insert("timestamp".to_string(), self.timestamp.clone().into());
         out.insert("recipient".to_string(), self.recipient.clone().into());
@@ -511,7 +521,10 @@ impl PublicMetadata for OpInterop {
                 "msg_hash".to_string(),
                 executing_message.msg_hash.clone().into(),
             );
-            executing_out.insert("log_index".to_string(), executing_message.log_index.into());
+            executing_out.insert(
+                "log_index".to_string(),
+                decimal(executing_message.log_index),
+            );
             executing_out.insert("identifier".to_string(), Value::Object(identifier_out));
             out.insert(
                 "executing_message".to_string(),
@@ -903,6 +916,38 @@ mod tests {
         })
     }
 
+    /// `op_interop_completed_json` as served in `extra`: the same fields, with
+    /// every integer as a decimal string.
+    fn op_interop_completed_extra_json() -> Value {
+        serde_json::json!({
+            "nonce": "0",
+            "source": {
+                "block_number": "498922",
+                "block_hash": "0x8580247817bcfdd8f258ebd2f9a73aeddb4b87953114a723da65206fa002c8b5",
+                "log_index": "1",
+                "safety": "confirmed"
+            },
+            "destination": {
+                "block_number": "895701",
+                "block_hash": "0x7ea9e26557b70150ae7360da608f0f231e30397b4e5b4c98f4edd431d6630c73",
+                "log_index": "3",
+                "safety": "confirmed"
+            },
+            "executing_message": {
+                "msg_hash": "0xbb39b9f3ce34b43c1ae2bcc42aa7a2ceb451b20cdd22f2396d2ea6ce16bf31fb",
+                "log_index": "0",
+                "identifier": {
+                    "origin": "0x4200000000000000000000000000000000000023",
+                    "chain_id": "420130019",
+                    "block_number": "498922",
+                    "log_index": "1",
+                    "timestamp": "1794670098"
+                }
+            },
+            "expiry_deadline": "2026-11-25T10:00:00.000Z"
+        })
+    }
+
     #[test]
     fn test_op_interop_metadata_serializes_sparsely() {
         let initiated = op_interop_initiated()
@@ -989,15 +1034,31 @@ mod tests {
         let round_tripped = ProtocolMetadata::from_json_value(Some(present.clone())).unwrap();
         assert_eq!(round_tripped, op_interop_expired_with_refund());
 
-        // The public render carries every stored field of both.
+        // The public render carries every stored field of both, integers as
+        // decimal strings.
         let extra = Value::Object(op_interop_expired_with_refund().render_extra());
         assert_eq!(
             extra["op_interop"]["message_expired"],
-            present["op_interop"]["message_expired"]
+            serde_json::json!({
+                "block_number": "500000",
+                "block_hash": "0x01",
+                "log_index": "3",
+                "tx_hash": "0x02",
+                "timestamp": "2026-11-26T10:00:00.000Z",
+                "undelivered_at": "1795000000"
+            })
         );
         assert_eq!(
             extra["op_interop"]["refund"],
-            present["op_interop"]["refund"]
+            serde_json::json!({
+                "block_number": "500001",
+                "block_hash": "0x03",
+                "log_index": "5",
+                "tx_hash": "0x04",
+                "timestamp": "2026-11-26T10:00:02.000Z",
+                "recipient": "0x1111111111111111111111111111111111111111",
+                "amount": "1000000000000000000"
+            })
         );
     }
 
@@ -1033,14 +1094,14 @@ mod tests {
         let extra = Value::Object(op_interop_completed().render_extra());
         assert_eq!(
             extra,
-            serde_json::json!({"op_interop": op_interop_completed_json()})
+            serde_json::json!({"op_interop": op_interop_completed_extra_json()})
         );
 
         let extra = Value::Object(op_interop_initiated().render_extra());
         let rendered = extra.get("op_interop").expect("namespace is rendered");
         assert_eq!(rendered["nonce"], "0");
-        assert_eq!(rendered["source"]["block_number"], 498_922);
-        assert_eq!(rendered["source"]["log_index"], 1);
+        assert_eq!(rendered["source"]["block_number"], "498922");
+        assert_eq!(rendered["source"]["log_index"], "1");
         assert!(rendered.get("destination").is_none());
         assert!(rendered.get("executing_message").is_none());
         assert!(rendered.get("expiry_deadline").is_none());
@@ -1075,6 +1136,77 @@ mod tests {
         .expect("old leg ref decodes");
         assert_eq!(old.safety, OpInteropEventState::Confirmed);
         assert_eq!(old.tx_hash, None);
+    }
+
+    /// `extra` is a `google.protobuf.Struct`, so a JSON number in it reaches a
+    /// client as a double (`630285.0`). Rendered with every namespace and
+    /// every optional part present, it must hold none. The literals list every
+    /// field, so a new one fails to compile here until it is given a value.
+    #[test]
+    fn test_render_extra_holds_no_json_numbers() {
+        fn numbers_at(value: &Value, path: String, found: &mut Vec<String>) {
+            match value {
+                Value::Number(_) => found.push(path),
+                Value::Array(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        numbers_at(item, format!("{path}[{index}]"), found);
+                    }
+                }
+                Value::Object(fields) => {
+                    for (key, field) in fields {
+                        numbers_at(field, format!("{path}.{key}"), found);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let completed = op_interop_completed().op_interop.unwrap();
+        let expired = op_interop_expired_with_refund().op_interop.unwrap();
+        let metadata = ProtocolMetadata {
+            unresolved_destination: sample().unresolved_destination,
+            multiple_executions: multiple_executions_sample().multiple_executions,
+            op_interop: Some(OpInterop {
+                nonce: completed.nonce,
+                source: completed.source,
+                destination: Some(OpInteropLegRef {
+                    block_number: 895_701,
+                    block_hash: "0x02".to_string(),
+                    log_index: 3,
+                    safety: OpInteropEventState::Retracted,
+                    tx_hash: Some("0x7155".to_string()),
+                }),
+                executing_message: completed.executing_message,
+                expiry_deadline: completed.expiry_deadline,
+                message_expired: expired.message_expired,
+                refund: expired.refund,
+            }),
+        };
+        let extra = Value::Object(metadata.render_extra());
+        for key in [
+            "unresolved_destination",
+            "multiple_executions",
+            "op_interop",
+        ] {
+            assert!(extra.get(key).is_some(), "{key} is rendered");
+        }
+        for part in [
+            "source",
+            "destination",
+            "executing_message",
+            "expiry_deadline",
+            "message_expired",
+            "refund",
+        ] {
+            assert!(
+                extra["op_interop"].get(part).is_some(),
+                "{part} is rendered"
+            );
+        }
+
+        let mut found = Vec::new();
+        numbers_at(&extra, "extra".to_string(), &mut found);
+        assert!(found.is_empty(), "JSON numbers in extra: {found:?}");
     }
 
     #[test]
