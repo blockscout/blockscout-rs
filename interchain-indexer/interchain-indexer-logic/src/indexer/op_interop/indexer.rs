@@ -28,7 +28,7 @@ use crate::{
         range_driver::{BatchError, RangeDriver, RangeProcessor},
         xdai::NATIVE_SENTINEL,
     },
-    log_stream::{LogBatch, ScanDirection},
+    log_stream::{CatchupCompleteHook, LogBatch, ScanDirection},
     message_buffer::MessageBuffer,
     protocol_metadata::OpInteropEventState,
     secret::redact_urls,
@@ -56,8 +56,9 @@ pub struct OpInteropContractConfig {
     pub started_at_block: u64,
 }
 
-/// One chain this bridge indexes: its provider and its three predeploy
-/// entries (`cross_l2_inbox`, `l2_to_l2_messenger`, `superchain_eth_bridge`).
+/// One chain this bridge indexes: its provider and its four predeploy
+/// entries (`cross_l2_inbox`, `l2_to_l2_messenger`, `superchain_eth_bridge`,
+/// `undelivered_message_exporter`).
 #[derive(Clone)]
 pub struct OpInteropChainConfig {
     pub chain_id: i64,
@@ -125,6 +126,21 @@ impl ChainProgress {
             .fetch_max(to_block, Ordering::SeqCst)
             .max(to_block)
     }
+}
+
+/// The catch-up completion hook of every OP stream: the buffer's hot entries
+/// go to `pending_messages` before the completion write, so a restart right
+/// after it loses no entry that only memory held. A lost source would leave
+/// its message `initiated` for good; a lost relay would let the clock job
+/// expire a delivered message.
+fn persist_hot_before_catchup_complete(
+    buffer: &Arc<MessageBuffer<Message>>,
+) -> CatchupCompleteHook {
+    let buffer = buffer.clone();
+    Arc::new(move || {
+        let buffer = buffer.clone();
+        Box::pin(async move { buffer.persist_hot().await })
+    })
 }
 
 /// The persisted `realtime_cursor − 1`, or 0 without a checkpoint. On a
@@ -270,6 +286,7 @@ impl OpInteropIndexer {
                 ctx.settings.batch_size,
                 CONFIRMATION_TAG,
                 true,
+                Some(persist_hot_before_catchup_complete(&ctx.buffer)),
             )
             .await?;
             streams.push((chain_id, stream));
@@ -3484,5 +3501,196 @@ pub(super) mod tests {
                 .is_empty()
         );
         assert_status_matches_fold(&db).await;
+    }
+
+    /// One chain's catch-up over `block` alone, with the OP completion hook,
+    /// polled until the completion is written. Realtime has no safe head and
+    /// waits.
+    async fn catch_up_one_block(
+        db: &InterchainDatabase,
+        ctx: &RunContext,
+        chain_id: i64,
+        block: u64,
+        logs: Vec<Log>,
+    ) {
+        use futures::StreamExt;
+
+        use crate::log_stream::{
+            HeadBlockTag, LogStream,
+            test_support::{ScriptedLogs, TaggedHead},
+        };
+
+        db.seed_catchup_floor(BRIDGE_ID, chain_id, block, block, block + 1)
+            .await
+            .unwrap();
+        let mock = HeadMockService::new(block + 1, vec![TaggedHead::Null])
+            .with_logs(vec![ScriptedLogs::Logs(logs)]);
+        let mut stream = LogStream::builder(mock.provider())
+            .filter(ctx.registry.filter_for_chain(chain_id).unwrap())
+            .poll_interval(Duration::from_secs(3600))
+            .batch_size(100)
+            .genesis_block(block)
+            .realtime_cursor(block + 1)
+            .catchup_cursor(block)
+            .bridge_id(BRIDGE_ID)
+            .chain_id(chain_id)
+            .head_tag(HeadBlockTag::Safe)
+            .db(Arc::new(db.clone()))
+            .before_catchup_complete(persist_hot_before_catchup_complete(&ctx.buffer))
+            .catchup()
+            .realtime()
+            .build()
+            .unwrap();
+        let batch = stream.next().await.unwrap();
+        assert_eq!(batch.direction, ScanDirection::Catchup);
+        feed(ctx, chain_id, batch.logs).await;
+        ctx.buffer.run().await.unwrap();
+        // Past the last catch-up yield: the hook and the completion write run.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), stream.next())
+                .await
+                .is_err()
+        );
+        let checkpoint = db
+            .get_checkpoint(BRIDGE_ID as u64, chain_id as u64)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            checkpoint.catchup_max_cursor,
+            block as i64 - 1,
+            "catch-up is complete"
+        );
+    }
+
+    /// A restart right after the source chain's catch-up completed. A
+    /// confirmed `initiated` entry is not written through, and the completion
+    /// write took the cursor below its block, so only memory held it; the
+    /// completion hook wrote it to `pending_messages`. The relay read after the
+    /// restart completes the message.
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_catchup_completion_keeps_a_hot_source_across_a_restart() {
+        let (_guard, db) = setup("op_catchup_completion_hot_source").await;
+        let buffer = new_buffer(&db, Duration::from_secs(3600));
+        let ctx = run_context(&db, buffer.clone());
+        catch_up_one_block(&db, &ctx, SOURCE, SOURCE_BLOCK, send_batch()).await;
+        assert_eq!(
+            message_0(&db).await.unwrap().status,
+            MessageStatus::Initiated
+        );
+        assert_eq!(pending_count(&db).await, 1, "the hook persisted the source");
+        drop(ctx);
+        drop(buffer);
+
+        let buffer = new_buffer(&db, Duration::from_secs(3600));
+        let ctx = run_context(&db, buffer.clone());
+        feed(&ctx, DESTINATION, relay_logs()).await;
+        buffer.run().await.unwrap();
+        assert_eq!(
+            message_0(&db).await.unwrap().status,
+            MessageStatus::Completed
+        );
+        assert_eq!(pending_count(&db).await, 0);
+    }
+
+    /// The same on the destination: a relay read before its source is a
+    /// not-ready entry, in memory only until `hot_ttl`. Lost, the message
+    /// would stay `initiated` and the clock job would expire a delivered
+    /// message.
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_catchup_completion_keeps_a_hot_relay_across_a_restart() {
+        let (_guard, db) = setup("op_catchup_completion_hot_relay").await;
+        let buffer = new_buffer(&db, Duration::from_secs(3600));
+        let ctx = run_context(&db, buffer.clone());
+        let relay_block = relay_logs()[0].block_number.unwrap();
+        catch_up_one_block(&db, &ctx, DESTINATION, relay_block, relay_logs()).await;
+        assert!(message_0(&db).await.is_none(), "no source, no row");
+        assert_eq!(pending_count(&db).await, 1, "the hook persisted the relay");
+        drop(ctx);
+        drop(buffer);
+
+        let buffer = new_buffer(&db, Duration::from_secs(3600));
+        let ctx = run_context(&db, buffer.clone());
+        feed(&ctx, SOURCE, send_batch()).await;
+        buffer.run().await.unwrap();
+        assert_eq!(
+            message_0(&db).await.unwrap().status,
+            MessageStatus::Completed
+        );
+        assert_eq!(pending_count(&db).await, 0);
+    }
+
+    /// An entry with a retracted source candidate stays unsettled for good.
+    /// Its `RefundETH` enters it while maintenance commits the `expired`
+    /// snapshot, so the version check keeps the newer entry; the next flush
+    /// goes through the overwrite, which refuses the now-terminal row whole.
+    /// The merge that follows it must still put the refund into `extra`.
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_a_refund_kept_by_the_version_check_reaches_an_expired_row() {
+        let (_guard, db) = setup("op_refund_during_terminal_flush").await;
+        let buffer = new_buffer(&db, Duration::from_secs(3600));
+        let ctx = run_context(&db, buffer.clone());
+        feed_overlay(&ctx, SOURCE, send_batch()).await;
+        buffer.run().await.unwrap();
+        sweep_at(&ctx, SOURCE, SOURCE_BLOCK).await;
+        feed(&ctx, SOURCE, late_send()).await;
+        feed(&ctx, SOURCE, late_expire()).await;
+
+        // The refund's ledger rows are written; its buffer action waits until
+        // maintenance has planned and written the terminal snapshot.
+        let refund_logs = late_refund();
+        let refs = refund_logs.iter().collect::<Vec<_>>();
+        let plan =
+            events::plan_transaction(&ctx.registry, &ctx.configured_chains, SOURCE as u64, &refs)
+                .unwrap();
+        let tx_hash = refund_logs[0].transaction_hash.unwrap();
+        let blocks = vec![refund_logs[0].block_number.unwrap()];
+        write_ledger_rows(
+            &ctx,
+            &[(tx_hash, blocks, plan.clone())],
+            OpInteropEventState::Confirmed,
+        )
+        .await
+        .unwrap();
+        let lock = lock_ledger(&db).await;
+        let flushing = tokio::spawn({
+            let buffer = buffer.clone();
+            async move { buffer.run().await.unwrap() }
+        });
+        wait_for_ledger_lock_waiters(&db, 1).await;
+        let event_ctx = EventContext {
+            bridge_id: BRIDGE_ID,
+            chain_id: SOURCE as u64,
+            registry: &ctx.registry,
+            configured_chains: &ctx.configured_chains,
+            buffer: &buffer,
+            mode: ReadMode::Confirmed,
+        };
+        events::apply_actions(
+            &event_ctx,
+            plan.actions,
+            tx_hash,
+            refund_logs[0].block_number,
+        )
+        .await
+        .unwrap();
+        lock.commit().await.unwrap();
+        flushing.await.unwrap();
+        assert!(
+            entry_is_buffered(&buffer),
+            "the version check keeps the entry with the refund"
+        );
+
+        buffer.run().await.unwrap();
+        let row = message_0(&db).await.unwrap();
+        assert_eq!(row.status, MessageStatus::Expired);
+        assert!(
+            op_interop(&row).get("refund").is_some(),
+            "the refund reaches the expired row"
+        );
+        assert!(!entry_is_buffered(&buffer), "evicted once written");
     }
 }

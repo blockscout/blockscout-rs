@@ -3515,7 +3515,8 @@ with the same `from_block`/`to_block`.
 
 Size `batch_size` from the densest blocks on the busiest chain of the set, not
 from the RPC's block-range limit. The OP staging pair (`config/op-interop`,
-staging set) needs `100`: a 500-block window there already hit the cap.
+staging set) runs at `200`: a 500-block window there already hit the cap, and
+a 200-block window held at most ~10000 of the ~12600 logs the cap allows.
 
 ## OP Interop: The Flush Does Not Know The Clock
 
@@ -3572,3 +3573,37 @@ select also skips rows whose stored `op_interop.source.safety` is not
 `confirmed`, so provisional sources are not restored every minute for
 nothing. Any batched job that re-selects with `LIMIT` and no cursor has the
 same trap.
+
+## Terminal Guards Can Drop Late Facts After A CAS-Retained Flush
+
+**Symptom (fixed 2026-12-07):** a confirmed `RefundETH` was in
+`op_interop_events` but missing from `extra.op_interop.refund` of an `expired`
+message whose source had once been reorged.
+
+**Root cause:** an OP entry that ever held a retracted candidate stays
+`is_unsettled()` for good, so every flush of it goes through
+`crosschain_messages_overwrite_unsettled`, whose `WHERE` refuses a terminal
+row whole, `protocol_metadata` included. When `RefundETH` entered the entry
+while maintenance committed its `expired` snapshot, the version check kept the
+newer entry (correctly), but its next flush met the now-terminal row, wrote
+nothing, and maintenance evicted the entry as final.
+
+**Fix:** `flush_to_final_storage` also runs the regular merge for unsettled
+entries with a terminal status, after the overwrite (ADR-022, amendment
+2026-12-07). A guard that refuses a row whole is only safe when the entry it
+refused for is not evicted afterwards; check the eviction side of any new
+guarded write.
+
+## Catch-Up Completion Skips The Hot-Entry Cursor Barrier
+
+A hot buffer entry holds the cursors at its blocks, so a restart re-reads
+anything only memory held. The catch-up completion write is the exception:
+`mark_catchup_complete` sets `catchup_max_cursor` to `start_block - 1` with
+`LEAST`, past every hot entry of the finished catch-up, and nothing raises it
+again. An entry that is not written through (a confirmed `initiated` source,
+a relay read before its source) lives only in memory until `hot_ttl`, so a
+restart in that window loses it for good. OP streams pass
+`LogStream::before_catchup_complete`, which persists every hot entry
+(`MessageBuffer::persist_hot`) first (ADR-023, amendment 2026-12-07).
+Avalanche, AMB and xDai do not, and keep the window: a lost entry leaves its
+message `initiated`. Passing the same hook is a one-line change for them.

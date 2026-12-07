@@ -10,7 +10,8 @@ use prometheus::{IntCounterVec, IntGaugeVec, register_int_counter_vec, register_
 lazy_static! {
     /// Interop logs decoded, by event. `event` is a closed set:
     /// `sent_message`, `executing_message`, `relayed_message`, `send_eth`,
-    /// `relay_eth`.
+    /// `relay_eth`, `message_expired`, `refund_eth`,
+    /// `undelivered_message_exported`.
     ///
     /// Counted per processing attempt, so a retried or rescanned block counts
     /// again. On one chain, `relayed_message` should grow together with
@@ -92,8 +93,9 @@ lazy_static! {
     .unwrap();
 
     /// OP interop ledger rows the confirmation sweep retracted (ADR-022).
-    /// `event_kind` is a closed set: `sent_message`, `relayed_message`,
-    /// `executing_message`.
+    /// `event_kind` is a closed set, the ledger's: `sent_message`,
+    /// `relayed_message`, `executing_message`, `message_expired`,
+    /// `refund_eth`, `undelivered_message_exported`.
     pub static ref OP_INTEROP_LEGS_RETRACTED_TOTAL: IntCounterVec = register_int_counter_vec!(
         "interchain_indexer_op_interop_legs_retracted_total",
         "OP interop ledger rows the confirmation sweep retracted",

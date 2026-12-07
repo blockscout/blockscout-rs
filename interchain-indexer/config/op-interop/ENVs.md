@@ -23,7 +23,7 @@ Every block below stands alone. Copy a chain block to add that chain, a bridge b
 
 | Bridge | Name | `type` / `indexer_type` | Contracts |
 | --- | --- | --- | --- |
-| `2004` | OP Interop (sepolia-devnet-4/5) | `op_interop` / `op_interop` | 6 |
+| `2004` | OP Interop (sepolia-devnet-4/5) | `op_interop` / `op_interop` | 8 |
 
 The endpoints answer HTTP 429 above about three calls per second, hence `max_rps` `2`. Use one RPC backend (or a consistently wired pool) per chain: nodes can disagree about the confirmed head.
 
@@ -34,7 +34,8 @@ INTERCHAIN_INDEXER__CHAINS_CONFIG=config/op-interop/chains-devnet.json
 INTERCHAIN_INDEXER__BRIDGES_CONFIG=config/op-interop/bridges-devnet.json
 ```
 
-`just run-op-devnet` starts the service with exactly these two files.
+Start the service with exactly these two files; this set has no `just`
+recipe.
 
 ### Chains
 
@@ -164,7 +165,7 @@ INTERCHAIN_INDEXER_BRIDGES__2004__CONTRACTS__420130020__0x4200000000000000000000
 
 | Bridge | Name | `type` / `indexer_type` | Contracts |
 | --- | --- | --- | --- |
-| `2005` | OP Interop (interop-demo-0/1) | `op_interop` / `op_interop` | 6 |
+| `2005` | OP Interop (interop-demo-0/1) | `op_interop` / `op_interop` | 8 |
 
 Both chains share one genesis timestamp; demo 0 has 2 s blocks and demo 1 has
 1 s blocks, so the one interop activation time (2026-09-11 17:00:00 UTC) falls
@@ -178,8 +179,8 @@ payload and `ExecutingMessage` payload hash are byte-identical to grammar
 `version` `1`. That was checked against every predeploy log on both chains,
 so `version` stays `1`.
 
-`eth_getLogs` allows up to 100000 blocks per call, so `just run-op-demo` raises
-`BATCH_SIZE` to `10000`; at the default `500` the 5.9M-block catch-up of demo 1
+`eth_getLogs` allows up to 100000 blocks per call, so `BATCH_SIZE` is raised to
+`10000` for this set; at the default `500` the 5.9M-block catch-up of demo 1
 takes ~12k calls at `max_rps` `2`. Use one RPC backend per chain, as above.
 
 ### Config files
@@ -190,7 +191,7 @@ INTERCHAIN_INDEXER__BRIDGES_CONFIG=config/op-interop/bridges-demo.json
 INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__BATCH_SIZE=10000
 ```
 
-`just run-op-demo` starts the service with exactly these values.
+Start the service with exactly these values; this set has no `just` recipe.
 
 ### Chains
 
@@ -304,12 +305,12 @@ INTERCHAIN_INDEXER_BRIDGES__2005__CONTRACTS__420120233__0x4200000000000000000000
 
 | Chain | Name | RPC providers |
 | --- | --- | --- |
-| `420130023` | OP Staging op-int-0 | `optimism` |
-| `420130024` | OP Staging uni-int-0 | `optimism` |
+| `420130023` | OP Staging op-int-0 | `public` |
+| `420130024` | OP Staging uni-int-0 | `public` |
 
 | Bridge | Name | `type` / `indexer_type` | Contracts |
 | --- | --- | --- | --- |
-| `2006` | OP Interop (op-int-0/uni-int-0) | `op_interop` / `op_interop` | 6 |
+| `2006` | OP Interop (op-int-0/uni-int-0) | `op_interop` / `op_interop` | 8 |
 
 superchain-ops task `sep/128` migrated the pair into one dependency set; the
 superchain-registry lists exactly these two chains as its dependencies. Lagoon
@@ -319,21 +320,28 @@ blocks), the first block where the interop proxies have an implementation. The
 predeploys report `CrossL2Inbox` 1.1.0, `L2ToL2CrossDomainMessenger` 2.1.0 and
 `SuperchainETHBridge` 2.0.0, which is exactly grammar `version` `1`.
 
-`BATCH_SIZE` is `100`, set by `just run-op-staging`. Do not raise it. Each
-chain emitted ~25000 `SentMessage` in the first ~6 hours after activation, up
-to 144 interop logs in a single block. The endpoint caps the response size: at the default `500` an
-`eth_getLogs` window on op-int-0 failed with `-32020 backend response too
-large`. The indexer retries a failed window unchanged and never splits it, so
-that chain would stall there for good. `eth_getLogs` also allows at most 1000
-blocks per call. HTTP 429 appears at about 2.5 calls per second, hence
-`max_rps` `2`. Use one RPC backend per chain, as above.
+`BATCH_SIZE` is `200`, set by `just run-op-staging` unless the environment
+already sets it (for example from `.env-op-staging` through
+`just run-dev-op-staging`, for a backend without the limits below). Do not
+raise it against these endpoints. Each chain emitted ~25000 `SentMessage` in
+the first ~6 hours after activation, up to 144 interop logs in a single block.
+The endpoint caps the response size at about 10 MiB (~12600 logs): at the
+default `500` an `eth_getLogs` window on op-int-0 failed with `-32020 backend
+response too large`. The densest 100-block window of the load test held 5025
+logs, so a 200-block window held at most ~10000, under the cap but with little
+headroom. The indexer retries a failed window unchanged and never splits it,
+so that chain would stall there for good. `eth_getLogs` also allows at most
+1000 blocks per call: a `BATCH_SIZE` above 1000 fails on every window. HTTP 429
+appears at about 2.5 calls per second, hence `max_rps` `1` with
+`cooldown_secs` `10` (see the gotcha "`max_rps` Does Not Cover The Pool's
+Health Probes"). Use one RPC backend per chain, as above.
 
 ### Config files
 
 ```bash
 INTERCHAIN_INDEXER__CHAINS_CONFIG=config/op-interop/chains-staging.json
 INTERCHAIN_INDEXER__BRIDGES_CONFIG=config/op-interop/bridges-staging.json
-INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__BATCH_SIZE=100
+INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__BATCH_SIZE=200
 ```
 
 `just run-op-staging` starts the service with exactly these values.
@@ -345,7 +353,7 @@ INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__BATCH_SIZE=100
 One variable:
 
 ```bash
-INTERCHAIN_INDEXER_CHAINS__420130023='{"name":"OP Staging op-int-0","icon":"","rpcs":[{"optimism":{"url":"https://op-int-0.optimism.io/rpc","max_rps":2}}]}'
+INTERCHAIN_INDEXER_CHAINS__420130023='{"name":"OP Staging op-int-0","icon":"","rpcs":[{"public":{"url":"https://op-int-0.optimism.io/rpc","max_rps":1,"cooldown_secs":10}}]}'
 ```
 
 Field by field:
@@ -353,9 +361,10 @@ Field by field:
 ```bash
 INTERCHAIN_INDEXER_CHAINS__420130023__NAME='OP Staging op-int-0'
 INTERCHAIN_INDEXER_CHAINS__420130023__ICON=''
-# rpc provider "optimism"
-INTERCHAIN_INDEXER_CHAINS__420130023__RPCS__OPTIMISM__URL=https://op-int-0.optimism.io/rpc
-INTERCHAIN_INDEXER_CHAINS__420130023__RPCS__OPTIMISM__MAX_RPS=2
+# rpc provider "public"
+INTERCHAIN_INDEXER_CHAINS__420130023__RPCS__PUBLIC__URL=https://op-int-0.optimism.io/rpc
+INTERCHAIN_INDEXER_CHAINS__420130023__RPCS__PUBLIC__MAX_RPS=1
+INTERCHAIN_INDEXER_CHAINS__420130023__RPCS__PUBLIC__COOLDOWN_SECS=10
 ```
 
 #### Chain `420130024` — OP Staging uni-int-0
@@ -363,7 +372,7 @@ INTERCHAIN_INDEXER_CHAINS__420130023__RPCS__OPTIMISM__MAX_RPS=2
 One variable:
 
 ```bash
-INTERCHAIN_INDEXER_CHAINS__420130024='{"name":"OP Staging uni-int-0","icon":"","rpcs":[{"optimism":{"url":"https://uni-int-0.optimism.io/rpc","max_rps":2}}]}'
+INTERCHAIN_INDEXER_CHAINS__420130024='{"name":"OP Staging uni-int-0","icon":"","rpcs":[{"public":{"url":"https://uni-int-0.optimism.io/rpc","max_rps":1,"cooldown_secs":10}}]}'
 ```
 
 Field by field:
@@ -371,9 +380,10 @@ Field by field:
 ```bash
 INTERCHAIN_INDEXER_CHAINS__420130024__NAME='OP Staging uni-int-0'
 INTERCHAIN_INDEXER_CHAINS__420130024__ICON=''
-# rpc provider "optimism"
-INTERCHAIN_INDEXER_CHAINS__420130024__RPCS__OPTIMISM__URL=https://uni-int-0.optimism.io/rpc
-INTERCHAIN_INDEXER_CHAINS__420130024__RPCS__OPTIMISM__MAX_RPS=2
+# rpc provider "public"
+INTERCHAIN_INDEXER_CHAINS__420130024__RPCS__PUBLIC__URL=https://uni-int-0.optimism.io/rpc
+INTERCHAIN_INDEXER_CHAINS__420130024__RPCS__PUBLIC__MAX_RPS=1
+INTERCHAIN_INDEXER_CHAINS__420130024__RPCS__PUBLIC__COOLDOWN_SECS=10
 ```
 
 ### Bridges

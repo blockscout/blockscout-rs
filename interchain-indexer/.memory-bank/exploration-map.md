@@ -126,7 +126,9 @@
 - `.memory-bank/adr/018-op-interop-confirmed-reading-and-leg-ledger.md`
 - `.memory-bank/adr/019-op-interop-eth-transfer-from-message-payload.md`
 - `.memory-bank/adr/020-op-interop-ledger-records-every-inbox-execution.md`
+- `.memory-bank/adr/021-message-status-base-set-with-non-terminal-extensions.md`
 - `.memory-bank/adr/022-op-interop-optimistic-overlay-and-retraction.md`
+- `.memory-bank/adr/023-op-interop-expiry-is-a-terminal-status.md`
 
 ## If You Need to Understand Incoming ICTT Reconstruction / ICM Payload Decoding
 

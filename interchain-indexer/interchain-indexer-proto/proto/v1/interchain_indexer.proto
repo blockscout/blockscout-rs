@@ -269,7 +269,7 @@ message GetBridgesRequest {}
 message Bridge {
   uint32 id = 1;
   string name = 2;
-  // "lockmint" | "avalanche_native" | "amb"
+  // "lockmint" | "avalanche_native" | "amb" | "xdai" | "op_interop"
   optional string type = 3;
   bool enabled = 4;
   optional string ui_url = 5;

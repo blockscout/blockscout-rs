@@ -697,8 +697,9 @@ fn reject_unset_asset_linkage(transfers: &[crosschain_transfers::ActiveModel]) {
 
 /// Writes the consolidated entries. Messages are partitioned by `unsettled`:
 /// settled ones go through the non-regressing merge, unsettled ones through the
-/// guarded overwrite (ADR-022); a flush holds one entry per key, so the two sets
-/// are disjoint.
+/// guarded overwrite (ADR-022), and unsettled ones with a terminal status
+/// through the merge as well, for a row the overwrite refused; a flush holds
+/// one entry per key, so the two sets are disjoint.
 pub(super) async fn flush_to_final_storage(
     tx: &DatabaseTransaction,
     consolidated_entries: Vec<ConsolidatedMessage>,
@@ -743,6 +744,21 @@ pub(super) async fn flush_to_final_storage(
     // Through `batched_upsert`, never `Insert::exec`: a chunk whose every row
     // the guard refuses must be `Ok`, not `DbErr::RecordNotInserted`.
     batched_upsert(tx, &unsettled, crosschain_messages_overwrite_unsettled()).await?;
+    // The overwrite refuses a terminal row whole, `protocol_metadata`
+    // included. An unsettled entry that is final again after its row turned
+    // terminal (a late `RefundETH` that entered it while an earlier terminal
+    // flush committed, so the version check kept it) is evicted after this
+    // flush, so its new facts must land now. The merge writes them: the guard
+    // keeps the stored status, the metadata merges one level deep, and a row
+    // the overwrite did rewrite is left as it is.
+    let unsettled_terminal: Vec<_> = unsettled
+        .iter()
+        .filter(
+            |message| matches!(&message.status, ActiveValue::Set(status) if status.is_terminal()),
+        )
+        .cloned()
+        .collect();
+    batched_upsert(tx, &unsettled_terminal, crosschain_messages_on_conflict()).await?;
     // Empty for every indexer but OP interop: `batched_upsert` issues no
     // statement for an empty slice.
     upsert_op_interop_events(tx, op_interop_events).await?;

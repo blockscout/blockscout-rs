@@ -27,7 +27,8 @@ CREATE TABLE op_interop_events (
     block_number     BIGINT    NOT NULL,
     block_timestamp  TIMESTAMP NOT NULL,
     tx_hash          BYTEA     NOT NULL,
-    event_kind       TEXT      NOT NULL,  -- 'sent_message' | 'executing_message' | 'relayed_message'
+    event_kind       TEXT      NOT NULL,  -- 'sent_message' | 'executing_message' | 'relayed_message' |
+                                          -- 'message_expired' | 'refund_eth' | 'undelivered_message_exported'
     -- The message key (equal to crosschain_messages.id once the message row
     -- exists). Set when the leg is read for sent_message / relayed_message
     -- rows, and by the flush for the delivering execution; never cleared. A

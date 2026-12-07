@@ -81,7 +81,7 @@ run-op-staging:
     INTERCHAIN_INDEXER__DATABASE__RUN_MIGRATIONS=true \
     INTERCHAIN_INDEXER__CHAINS_CONFIG=config/op-interop/chains-staging.json \
     INTERCHAIN_INDEXER__BRIDGES_CONFIG=config/op-interop/bridges-staging.json \
-    INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__BATCH_SIZE=200 \
+    INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__BATCH_SIZE=${INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__BATCH_SIZE:-200} \
     cargo run --bin interchain-indexer-server
 
 run-dev:

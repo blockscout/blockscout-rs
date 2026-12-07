@@ -1968,7 +1968,7 @@ definitions:
         type: string
       type:
         type: string
-        title: '"lockmint" | "avalanche_native" | "amb"'
+        title: '"lockmint" | "avalanche_native" | "amb" | "xdai" | "op_interop"'
       enabled:
         type: boolean
       ui_url:

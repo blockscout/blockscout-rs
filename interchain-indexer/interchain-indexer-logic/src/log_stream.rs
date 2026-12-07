@@ -114,6 +114,11 @@ pub(crate) async fn resolve_head_block(
     }))
 }
 
+/// Run before the catch-up stream persists its completion; see
+/// `LogStream::before_catchup_complete`.
+pub type CatchupCompleteHook =
+    Arc<dyn Fn() -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync>;
+
 #[derive(Builder)]
 #[builder(finish_fn(name = build_config))]
 pub struct LogStream {
@@ -148,6 +153,13 @@ pub struct LogStream {
     /// when the catchup stream finishes scanning down to `genesis_block`.
     /// Required for catchup completion to survive restarts.
     db: Option<Arc<InterchainDatabase>>,
+    /// Run before the completion write, and retried every `poll_interval`
+    /// until it succeeds. The write lowers `catchup_max_cursor` below every
+    /// block of the finished catch-up, past the buffer entries that still hold
+    /// it there, so a restart re-reads none of them: a consumer whose entries
+    /// can live only in memory makes them durable here. `None` (the default)
+    /// writes the completion at once, as before.
+    before_catchup_complete: Option<CatchupCompleteHook>,
     #[builder(setters(vis = ""))]
     enable_catchup: bool,
     #[builder(setters(vis = ""))]
@@ -216,6 +228,7 @@ impl LogStream {
         let bridge_id = self.bridge_id;
         let chain_id = self.chain_id;
         let db = self.db.clone();
+        let before_catchup_complete = self.before_catchup_complete.clone();
 
         tracing::info!(
             bridge_id,
@@ -271,6 +284,18 @@ impl LogStream {
                 }
 
                 tokio::time::sleep(poll_interval).await;
+            }
+
+            if let Some(hook) = &before_catchup_complete {
+                while let Err(err) = hook().await {
+                    tracing::error!(
+                        err = ?err,
+                        bridge_id,
+                        chain_id,
+                        "failed to prepare the catchup completion, retrying"
+                    );
+                    tokio::time::sleep(poll_interval).await;
+                }
             }
 
             let realtime_cursor_on_insert = safe_catchup_completion_realtime_cursor(

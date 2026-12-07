@@ -58,6 +58,19 @@ the channel that attaches late evidence to an already-stored message.
    buffer actions of those batches. A valid relay (`exec_ts <= ts(F)`) is
    therefore already in the entry or in the database. The clock is the
    destination's own block time, never the wall clock.
+
+   *Amended 2026-12-07:* "in the entry" must survive a restart. A hot entry
+   holds the catch-up cursor at its block, but the catch-up completion write
+   (`mark_catchup_complete`) moved the cursor below every block of the
+   finished catch-up, past those entries, and a relay read before its source
+   is not written anywhere until `hot_ttl`. A restart within that window
+   lost it, and the job later expired a delivered message (a lost source
+   left its message `initiated` for good instead). OP streams now pass
+   `LogStream::before_catchup_complete`, which writes every hot entry to
+   `pending_messages` (`MessageBuffer::persist_hot`) before the completion
+   write and is retried until it succeeds. Avalanche, AMB and xDai do not
+   pass it and keep the window, where a lost entry leaves a message
+   `initiated`.
 4. **The job writes through the buffer.** It puts a clock fact
    (`Message.clock_expiry`) into the existing entries with
    `alter_existing_durably` and runs one maintenance cycle. `lifecycle::status`
@@ -269,6 +282,9 @@ the channel that attaches late evidence to an already-stored message.
   `test_expiry_a_row_that_cannot_expire_neither_blocks_the_pass_nor_is_touched`,
   `test_expiry_never_turns_a_completed_message_expired`.
 - `types.rs`: `test_message_clock_expiry_is_stored_only_when_it_proves_expiry`.
+- `indexer.rs`: `test_catchup_completion_keeps_a_hot_source_across_a_restart`,
+  `test_catchup_completion_keeps_a_hot_relay_across_a_restart`,
+  `test_a_refund_kept_by_the_version_check_reaches_an_expired_row`.
 - `consolidation.rs`: `test_expired_and_relayed_branches`.
 - `lifecycle.rs`: `test_status_table_clock_expiry`,
   `test_status_table_onchain_expiry`.

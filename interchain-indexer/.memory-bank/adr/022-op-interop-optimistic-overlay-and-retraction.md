@@ -63,7 +63,14 @@ The runtime (overlay loop, frontier, setting) is described below.
    EXCLUDED.col WHERE` the stored row is neither terminal nor counted) and,
    while partial, persisted to `pending_messages` in the same maintenance
    transaction. A canonical row never reflects a buffer state a crash could
-   lose.
+   lose. *Amended 2026-12-07:* an unsettled entry with a terminal status is
+   also written with the regular merge, after the overwrite. An entry that
+   once held a retracted candidate stays unsettled for good, so a late fact
+   (`RefundETH`) that entered it while an earlier terminal flush committed
+   (the version check keeps the newer entry) met an overwrite that refused
+   the now-terminal row whole; the entry was then evicted with the fact
+   unwritten. The merge keeps the stored status and adds the metadata, and
+   leaves a row the overwrite did rewrite as it is.
 7. **No block recorded.** Overlay and sweep mutations record no block
    (`alter_unrecorded`, `alter_existing_durably`), so `realtime_cursor` never
    passes the confirmed head.

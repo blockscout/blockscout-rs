@@ -178,7 +178,7 @@ code (e.g. `alloy-transport-http`'s debug span) may render.
 | `bridge_id` | *(taken from the path)* | yes | — |
 | `name` | `__NAME` | yes | — |
 | `type` | `__TYPE` | yes | — (`amb`, `avalanche_native`, …) |
-| `indexer_type` | `__INDEXER_TYPE` | no | `unknown` (`icm_ictt` \| `amb`) |
+| `indexer_type` | `__INDEXER_TYPE` | no | `unknown` (`icm_ictt` \| `amb` \| `xdai` \| `op_interop`) |
 | `enabled` | `__ENABLED` | yes | — |
 | `api_url` | `__API_URL` | yes (may be `null`) | — |
 | `ui_url` | `__UI_URL` | yes (may be `null`) | — |

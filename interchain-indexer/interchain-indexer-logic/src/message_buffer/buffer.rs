@@ -243,6 +243,28 @@ impl<T: Consolidate + Default> MessageBuffer<T> {
         Ok(existing)
     }
 
+    /// Writes every hot entry to `pending_messages` and keeps it hot, under the
+    /// maintenance lock, so no cycle offloads or evicts an entry in between.
+    /// Run before catch-up completion is persisted
+    /// (`LogStream::before_catchup_complete`): that write moves the catch-up
+    /// cursor past the blocks hot entries hold it at, so after a restart only
+    /// the cold tier still has them. A snapshot keeps its version, so a dirty
+    /// entry restored from it is flushed as it would have been.
+    pub async fn persist_hot(&self) -> Result<()> {
+        let _maintenance = self.maintenance_lock.write().await;
+        let snapshots: Vec<(Key, BufferItem<T>)> = self
+            .inner
+            .iter()
+            .map(|entry| (*entry.key(), entry.value().clone()))
+            .collect();
+        super::persistence::upsert_pending_entries(
+            self.stats.interchain_db().db.as_ref(),
+            &snapshots,
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Test-only: whether `key` currently has a hot-tier entry. Lets tests outside
     /// `message_buffer` assert eviction/absence without widening `inner`.
     #[cfg(test)]

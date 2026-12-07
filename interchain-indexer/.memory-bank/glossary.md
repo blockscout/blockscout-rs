@@ -70,8 +70,9 @@ exists”; it depends on execution success and, for ICTT, transfer completion.
 
 ## Terminal Status
 
-`completed` or `failed`: the row never again holds a non-terminal status
-(ADR-021, `MessageStatus::is_terminal`). Not the same as `is_final` (the
+`completed`, `failed` or OP interop `expired`: the row never again holds a
+non-terminal status (ADR-021, ADR-023, `MessageStatus::is_terminal`). A stored
+`completed` never becomes `expired`. Not the same as `is_final` (the
 buffer entry may be evicted) or as countable (stats may count the row).
 
 ## Checkpoint
