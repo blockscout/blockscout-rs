@@ -3533,3 +3533,42 @@ clock job expires and evicts a message about 7 days after the send;
 `MessageExpired` comes 8+ days after it and `RefundETH` later still. Both land
 in a fresh entry with no source and reach the stored row only through
 `Consolidate::detached_evidence` (ADR-023, ADR-015).
+
+## An OP Clock Fact Must Prove Expiry Where It Is Stored
+
+**Symptom (fixed 2026-12-07):** an OP interop message whose source was
+retracted and re-included later stayed `initiated` for good, although the
+destination's frontier had passed its new deadline.
+
+**Root cause:** `Message.clock_expiry` kept the first fact it was given. The
+expiry job could set it while the source was provisional, which expires
+nothing. A re-included source has a later block time, so its deadline can be
+later than the held fact's frontier time, and later ticks kept that old fact.
+The same rule made the job touch every selected entry on every tick: an entry
+that could not expire was re-versioned once a minute until its `u16` buffer
+version overflowed (about 45 days), and from then on the destination's whole
+pass failed.
+
+**Fix:** `Message::prove_clock_expiry` stores a fact only when the entry folds
+to `expired` with it and did not before, and then replaces the held one. An
+entry that cannot expire yet is not changed and not versioned. A regression
+test must move the re-included source's timestamp, not only its block hash
+(`test_expiry_a_reincluded_source_expires_against_a_later_frontier`).
+
+## A Batch Pass That Stops On Zero Progress Starves The Rows After It
+
+**Symptom (fixed 2026-12-07):** newer OP interop messages to a destination
+never expired while older due rows to it could not expire yet (provisional
+sources whose confirmed read failed or lags).
+
+**Root cause:** the expiry pass re-read the first 1000 due rows by
+`(init_timestamp, id)` and stopped when that batch expired nothing, so the
+same unready rows were the whole pass on every tick. Removing only the
+zero-progress break turns it into an infinite loop over the same batch.
+
+**Fix:** one pass walks the due rows in keyset order past the last inspected
+`(init_timestamp, id)` until a short batch, whatever each batch expired. The
+select also skips rows whose stored `op_interop.source.safety` is not
+`confirmed`, so provisional sources are not restored every minute for
+nothing. Any batched job that re-selects with `LIMIT` and no cursor has the
+same trap.

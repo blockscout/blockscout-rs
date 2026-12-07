@@ -67,6 +67,22 @@ the channel that attaches late evidence to an already-stored message.
    that has no entry in either tier (not expected: an `initiated` message is
    never final and cold entries are never deleted), which is counted as
    `missing_entry`.
+
+   *Amended 2026-12-07:* the fact goes in only where it proves expiry now
+   (`Message::prove_clock_expiry`: the entry folds to `expired` with it and
+   did not before), and then replaces a held one. Before, the first fact was
+   kept whatever happened to the source, and every selected entry was
+   touched on every tick. A source retracted and re-included later has a
+   later deadline that the first frontier may not pass, so such a message
+   stayed `initiated` for good; and an entry that could not expire was
+   re-versioned every minute until its `u16` version overflowed (about 45
+   days), after which the whole pass of its destination failed. One pass now
+   walks the due rows in keyset order `(init_timestamp, id)` to the end:
+   before, it re-read the first batch and stopped when that batch expired
+   nothing, so up to 1000 rows that could not expire yet hid every later due
+   message of the destination. The select also skips rows whose stored
+   `op_interop.source.safety` is not `confirmed` (the fold needs a confirmed
+   source); a row stored without one is selected.
 5. **Concurrency.**
 
    | Situation | Result |
@@ -74,7 +90,8 @@ the channel that attaches late evidence to an already-stored message.
    | A relay is already in the entry (read, not flushed) | The fold sees it: `completed` or `pending_finality`, never `expired`; the relay wins, and `expired_and_relayed` is reported only for an anomaly (decision 10) |
    | An `initiated` flush arrives after `expired` (a rescan of the source block) | The terminal guard keeps `expired`; the fresh source-only entry is not selected again, because the row is no longer `initiated` |
    | Ingestion or maintenance runs during the job | `alter_existing_durably` holds the maintenance lock; the job serializes with them |
-   | A crash between the alter and the flush | The fact is persisted with the entry; the next tick finds the row still `initiated`, re-applies and flushes |
+   | A crash between the alter and the flush | The fact is persisted with the entry, which is dirty; the next tick finds the row still `initiated`, restores the entry and its cycle flushes it |
+   | The message completes and is evicted between the select and the alter, and a rescan leaves a source-only entry | The fact lands in that entry and the fold says `expired`; the upsert guard keeps the stored `completed` (decision 10, *amended 2026-12-07*) |
 
 6. **`MessageExpired` is a second proof of `expired`.** The source messenger
    emits `MessageExpired(messageHash, undeliveredAt)`. It implies the PRD
@@ -117,7 +134,12 @@ the channel that attaches late evidence to an already-stored message.
    (`evidence_only`). An entry that also holds a relay is patched but kept.
 10. **A protocol-impossible `MessageExpired` for a `completed` message** is
     attached to `extra` and the status stays: the terminal guard and the fold
-    both keep `completed`. In the usual order (relay, eviction, then
+    both keep `completed`. *Amended 2026-12-07:* the guard now does. Before,
+    it kept a stored terminal status only against a non-terminal one, so an
+    `expired` flushed from a source-only leftover entry replaced a stored
+    `completed` that stayed counted. A stored `completed` now wins over an
+    incoming `expired`; every other terminal move is unchanged, and
+    `expired -> completed` still passes. In the usual order (relay, eviction, then
     `MessageExpired`) the fact arrives in a fresh entry and is attached to
     `extra` through the channel with no metric. Only a fact that meets a relay
     inside one entry is counted as `expired_and_relayed`, and only when it is
@@ -241,7 +263,12 @@ the channel that attaches late evidence to an already-stored message.
   `test_expiry_a_head_error_changes_nothing_and_recovers`,
   `test_expiry_window_setting_flows_into_the_deadline`,
   `test_expiry_messages_sent_before_the_scan_floor_stay_initiated`,
-  `test_expiry_a_missing_start_block_gates`.
+  `test_expiry_a_missing_start_block_gates`,
+  `test_expiry_a_reincluded_source_expires_against_a_later_frontier`,
+  `test_expiry_a_provisional_source_is_not_selected`,
+  `test_expiry_a_row_that_cannot_expire_neither_blocks_the_pass_nor_is_touched`,
+  `test_expiry_never_turns_a_completed_message_expired`.
+- `types.rs`: `test_message_clock_expiry_is_stored_only_when_it_proves_expiry`.
 - `consolidation.rs`: `test_expired_and_relayed_branches`.
 - `lifecycle.rs`: `test_status_table_clock_expiry`,
   `test_status_table_onchain_expiry`.
@@ -257,7 +284,8 @@ the channel that attaches late evidence to an already-stored message.
   `test_detached_metadata_patch_merges_one_level_deep_and_resolves`,
   `test_detached_metadata_patch_keeps_non_evidence_only_and_never_inserts`.
 - `message_buffer/persistence.rs`:
-  `test_crosschain_messages_on_conflict_rendered_sql_is_pinned`.
+  `test_crosschain_messages_on_conflict_rendered_sql_is_pinned`,
+  `test_status_merge_keeps_terminal_against_non_terminal_and_never_clears_destination`.
 - `interchain-indexer-entity/src/manual/mod.rs`:
   `test_message_status_is_terminal_only_for_completed_failed_and_expired`.
 - `database.rs`: `test_stats_gate_never_counts_an_expired_op_interop_message`.

@@ -37,8 +37,8 @@ fn pending_messages_on_conflict() -> OnConflict {
     .to_owned()
 }
 
-/// The terminal `message_status` labels as an SQL list, `'completed',
-/// 'failed'` today, derived from `MessageStatus::is_terminal` (ADR-021).
+/// The terminal `message_status` labels as an SQL list, derived from
+/// `MessageStatus::is_terminal` (ADR-021, ADR-023).
 fn terminal_statuses_sql() -> String {
     MessageStatus::iter()
         .filter(MessageStatus::is_terminal)
@@ -46,13 +46,24 @@ fn terminal_statuses_sql() -> String {
         .join(", ")
 }
 
-/// The upsert's terminal guard: the stored status is terminal and the
-/// incoming one is not. Then the stored status and destination columns win.
+/// The upsert's terminal guard. The stored status and destination columns win
+/// when:
+/// - the stored status is terminal and the incoming one is not (ADR-021); or
+/// - a stored `completed` meets an incoming `expired` (ADR-023, decision 10):
+///   a delivered message never becomes expired, whatever entry the expiry
+///   proof lands in (a source-only leftover of a rescan, for one).
+///
+/// Every other terminal -> terminal move takes the incoming status
+/// (Avalanche `failed -> completed`).
 fn keep_terminal_sql() -> String {
     let terminal = terminal_statuses_sql();
     format!(
-        "crosschain_messages.status::text IN ({terminal}) \
-         AND EXCLUDED.status::text NOT IN ({terminal})"
+        "((crosschain_messages.status::text IN ({terminal}) \
+         AND EXCLUDED.status::text NOT IN ({terminal})) \
+         OR (crosschain_messages.status::text = '{completed}' \
+         AND EXCLUDED.status::text = '{expired}'))",
+        completed = MessageStatus::Completed.to_value(),
+        expired = MessageStatus::Expired.to_value(),
     )
 }
 
@@ -85,7 +96,8 @@ fn merged_metadata_sql(stored: &str, incoming: &str) -> String {
 /// Instead we merge, so the outcome is order-independent:
 /// - **status** never regresses out of a terminal state
 ///   (`MessageStatus::is_terminal`, ADR-021) — if the stored row is terminal
-///   and the incoming one is not, the stored status wins;
+///   and the incoming one is not, the stored status wins; a stored
+///   `completed` also wins over an incoming `expired` (ADR-023);
 /// - **destination identity** (`dst_*`, recipient) is preserved while keeping a
 ///   terminal status, and otherwise prefers the incoming value without nulling;
 /// - **source/other columns** are filled from whichever side carries them
@@ -1478,11 +1490,11 @@ mod tests {
     }
 
     #[test]
-    fn test_keep_terminal_sql_renders_the_former_literal() {
+    fn test_keep_terminal_sql_renders_the_pinned_literal() {
         assert_eq!(terminal_statuses_sql(), "'completed', 'failed', 'expired'");
         assert_eq!(
             keep_terminal_sql(),
-            "crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired')"
+            "((crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired')) OR (crosschain_messages.status::text = 'completed' AND EXCLUDED.status::text = 'expired'))"
         );
         for status in MessageStatus::iter() {
             let label = status.to_value();
@@ -1515,11 +1527,11 @@ mod tests {
 
     #[test]
     fn test_crosschain_messages_on_conflict_rendered_sql_is_pinned() {
-        // Captured before `merged_metadata_sql` was factored out: the refactor
-        // must not change a byte of the rendered upsert.
+        // Pinned byte for byte: a change to the guard or to the metadata merge
+        // shows here.
         assert_eq!(
             rendered_crosschain_messages_upsert_sql(),
-            "INSERT INTO \"crosschain_messages\" (\"id\", \"bridge_id\", \"status\", \"src_chain_id\") VALUES ($1, $2, CAST($3 AS \"message_status\"), $4) ON CONFLICT (\"id\", \"bridge_id\") DO UPDATE SET \"status\" = CASE WHEN crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired') THEN crosschain_messages.status ELSE EXCLUDED.status END, \"init_timestamp\" = LEAST(crosschain_messages.init_timestamp, EXCLUDED.init_timestamp), \"last_update_timestamp\" = GREATEST(crosschain_messages.last_update_timestamp, EXCLUDED.last_update_timestamp), \"src_chain_id\" = COALESCE(EXCLUDED.src_chain_id, crosschain_messages.src_chain_id), \"dst_chain_id\" = CASE WHEN crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired') THEN crosschain_messages.dst_chain_id ELSE COALESCE(EXCLUDED.dst_chain_id, crosschain_messages.dst_chain_id) END, \"src_tx_hash\" = COALESCE(EXCLUDED.src_tx_hash, crosschain_messages.src_tx_hash), \"dst_tx_hash\" = CASE WHEN crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired') THEN crosschain_messages.dst_tx_hash ELSE COALESCE(EXCLUDED.dst_tx_hash, crosschain_messages.dst_tx_hash) END, \"sender_address\" = COALESCE(EXCLUDED.sender_address, crosschain_messages.sender_address), \"recipient_address\" = CASE WHEN crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired') THEN crosschain_messages.recipient_address ELSE COALESCE(EXCLUDED.recipient_address, crosschain_messages.recipient_address) END, \"payload\" = COALESCE(EXCLUDED.payload, crosschain_messages.payload), \"protocol_metadata\" = NULLIF(CASE WHEN (CASE WHEN crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired') THEN crosschain_messages.dst_chain_id ELSE COALESCE(EXCLUDED.dst_chain_id, crosschain_messages.dst_chain_id) END) IS NOT NULL THEN (CASE WHEN jsonb_exists(COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb), 'op_interop') AND jsonb_exists(COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb), 'op_interop') THEN jsonb_set(COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) || COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb), '{op_interop}', (COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) -> 'op_interop') || (COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb) -> 'op_interop')) ELSE COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) || COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb) END) - 'unresolved_destination' ELSE (CASE WHEN jsonb_exists(COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb), 'op_interop') AND jsonb_exists(COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb), 'op_interop') THEN jsonb_set(COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) || COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb), '{op_interop}', (COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) -> 'op_interop') || (COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb) -> 'op_interop')) ELSE COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) || COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb) END) END, '{}'::jsonb)"
+            "INSERT INTO \"crosschain_messages\" (\"id\", \"bridge_id\", \"status\", \"src_chain_id\") VALUES ($1, $2, CAST($3 AS \"message_status\"), $4) ON CONFLICT (\"id\", \"bridge_id\") DO UPDATE SET \"status\" = CASE WHEN ((crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired')) OR (crosschain_messages.status::text = 'completed' AND EXCLUDED.status::text = 'expired')) THEN crosschain_messages.status ELSE EXCLUDED.status END, \"init_timestamp\" = LEAST(crosschain_messages.init_timestamp, EXCLUDED.init_timestamp), \"last_update_timestamp\" = GREATEST(crosschain_messages.last_update_timestamp, EXCLUDED.last_update_timestamp), \"src_chain_id\" = COALESCE(EXCLUDED.src_chain_id, crosschain_messages.src_chain_id), \"dst_chain_id\" = CASE WHEN ((crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired')) OR (crosschain_messages.status::text = 'completed' AND EXCLUDED.status::text = 'expired')) THEN crosschain_messages.dst_chain_id ELSE COALESCE(EXCLUDED.dst_chain_id, crosschain_messages.dst_chain_id) END, \"src_tx_hash\" = COALESCE(EXCLUDED.src_tx_hash, crosschain_messages.src_tx_hash), \"dst_tx_hash\" = CASE WHEN ((crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired')) OR (crosschain_messages.status::text = 'completed' AND EXCLUDED.status::text = 'expired')) THEN crosschain_messages.dst_tx_hash ELSE COALESCE(EXCLUDED.dst_tx_hash, crosschain_messages.dst_tx_hash) END, \"sender_address\" = COALESCE(EXCLUDED.sender_address, crosschain_messages.sender_address), \"recipient_address\" = CASE WHEN ((crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired')) OR (crosschain_messages.status::text = 'completed' AND EXCLUDED.status::text = 'expired')) THEN crosschain_messages.recipient_address ELSE COALESCE(EXCLUDED.recipient_address, crosschain_messages.recipient_address) END, \"payload\" = COALESCE(EXCLUDED.payload, crosschain_messages.payload), \"protocol_metadata\" = NULLIF(CASE WHEN (CASE WHEN ((crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired')) OR (crosschain_messages.status::text = 'completed' AND EXCLUDED.status::text = 'expired')) THEN crosschain_messages.dst_chain_id ELSE COALESCE(EXCLUDED.dst_chain_id, crosschain_messages.dst_chain_id) END) IS NOT NULL THEN (CASE WHEN jsonb_exists(COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb), 'op_interop') AND jsonb_exists(COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb), 'op_interop') THEN jsonb_set(COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) || COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb), '{op_interop}', (COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) -> 'op_interop') || (COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb) -> 'op_interop')) ELSE COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) || COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb) END) - 'unresolved_destination' ELSE (CASE WHEN jsonb_exists(COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb), 'op_interop') AND jsonb_exists(COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb), 'op_interop') THEN jsonb_set(COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) || COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb), '{op_interop}', (COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) -> 'op_interop') || (COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb) -> 'op_interop')) ELSE COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) || COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb) END) END, '{}'::jsonb)"
         );
     }
 
@@ -1549,13 +1561,16 @@ mod tests {
     }
 
     /// ADR-021, the upsert guard over every `(stored, incoming)` status pair.
-    /// The stored status wins only when it is terminal and the incoming one is
-    /// not; every other pair takes the incoming status. This pins:
+    /// The stored status wins when it is terminal and the incoming one is
+    /// not, and for a stored `completed` against an incoming `expired`
+    /// (ADR-023, decision 10); every other pair takes the incoming status.
+    /// This pins:
     /// - a stored `failed` against every non-terminal incoming status;
     /// - non-terminal -> non-terminal moves, allowed both ways;
     /// - `failed -> completed`, the protocol retry of clause 2;
     /// - `completed -> failed`, passing: the accepted stale-flush gap
-    ///   (ADR-021, decision 2).
+    ///   (ADR-021, decision 2);
+    /// - `completed -> expired`, refused; `expired -> completed`, passing.
     /// Shape A carries a different non-null destination, the only shape that
     /// tells the guard from `COALESCE`. Shape B carries none: an upsert never
     /// clears a destination column, which is why a retraction cannot be an
@@ -1607,7 +1622,8 @@ mod tests {
         flush_all(&db, incoming_rows).await;
 
         for (id, stored, incoming, incoming_destination) in cases {
-            let keep = stored.is_terminal() && !incoming.is_terminal();
+            let keep = (stored.is_terminal() && !incoming.is_terminal())
+                || (stored == MessageStatus::Completed && incoming == MessageStatus::Expired);
             let (expected_status, expected_destination) = match (keep, incoming_destination) {
                 (true, _) | (false, None) => (
                     if keep {

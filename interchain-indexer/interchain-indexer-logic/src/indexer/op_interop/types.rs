@@ -6,6 +6,7 @@ use alloy::{
 };
 use anyhow::{Context, Result};
 use chrono::NaiveDateTime;
+use interchain_indexer_entity::sea_orm_active_enums::MessageStatus;
 use serde::{Deserialize, Serialize};
 
 use crate::{message_buffer::Key, protocol_metadata::OpInteropEventState};
@@ -194,8 +195,9 @@ pub(crate) struct Message {
     #[serde(default, alias = "destination", deserialize_with = "one_or_many")]
     pub(crate) destinations: Vec<DestinationLeg>,
     /// Proof, put in by the expiry job, that the destination's confirmed
-    /// frontier passed this message's deadline (ADR-023). The fold reads it;
-    /// it is never cleared.
+    /// frontier passed this message's deadline (ADR-023). The fold reads it.
+    /// Stored only when it proves expiry (`prove_clock_expiry`); never
+    /// cleared.
     #[serde(default)]
     pub(crate) clock_expiry: Option<ClockExpiry>,
     /// The on-chain `MessageExpired` of this message, from the confirmed read.
@@ -413,14 +415,26 @@ impl Message {
         sources || destinations
     }
 
-    /// Records the clock fact; the first one is kept. Returns whether this call
-    /// set it.
-    pub(crate) fn set_clock_expiry(&mut self, fact: ClockExpiry) -> bool {
-        if self.clock_expiry.is_some() {
+    /// Puts the clock fact in when it proves expiry now: the entry folds to
+    /// `expired` with it and did not before (ADR-023). Returns whether the
+    /// entry changed.
+    ///
+    /// A fact that proves nothing is not stored, so an entry that cannot
+    /// expire yet (a provisional source, a relay read but not flushed) is
+    /// left as it is and not re-versioned on every tick; a later tick proves
+    /// it with a later frontier. A held fact is replaced by one that proves
+    /// expiry: a source retracted and re-included later has a later
+    /// deadline, which the first frontier may not pass.
+    pub(crate) fn prove_clock_expiry(&mut self, fact: ClockExpiry) -> bool {
+        if self.status() == Some(MessageStatus::Expired) {
             return false;
         }
-        self.clock_expiry = Some(fact);
-        true
+        let held = self.clock_expiry.replace(fact);
+        if self.status() == Some(MessageStatus::Expired) {
+            return true;
+        }
+        self.clock_expiry = held;
+        false
     }
 
     /// Records the on-chain expiry fact. The first log in content order is
@@ -920,28 +934,67 @@ mod tests {
     }
 
     #[test]
-    fn test_message_clock_expiry_round_trips_and_keeps_the_first_fact() {
-        let fact = |block: u64| ClockExpiry {
-            frontier_block: block,
-            frontier_timestamp: chrono::DateTime::from_timestamp(1_700_000_000 + block as i64, 0)
+    fn test_message_clock_expiry_is_stored_only_when_it_proves_expiry() {
+        let time = |secs: i64| {
+            chrono::DateTime::from_timestamp(1_700_000_000 + secs, 0)
                 .expect("valid timestamp")
-                .naive_utc(),
+                .naive_utc()
         };
+        let fact = |secs: i64| ClockExpiry {
+            frontier_block: secs as u64,
+            frontier_timestamp: time(secs),
+        };
+        let source = |deadline: i64, state: OpInteropEventState| {
+            let mut leg = with_state(source_leg(MESSAGE_0_HASH, 1, 1), state);
+            leg.expiry_deadline = Some(time(deadline));
+            leg
+        };
+
+        // A frontier at the deadline proves nothing: not stored.
         let mut message = Message::default();
-        message.apply_source(source_leg(MESSAGE_0_HASH, 1, 1));
-        assert!(message.set_clock_expiry(fact(10)));
-        assert!(
-            !message.set_clock_expiry(fact(11)),
-            "the first fact is kept"
-        );
-        assert_eq!(message.clock_expiry, Some(fact(10)));
+        message.apply_source(source(10, OpInteropEventState::Confirmed));
+        assert!(!message.prove_clock_expiry(fact(10)));
+        assert_eq!(message.clock_expiry, None);
+        assert_eq!(message.status(), Some(MessageStatus::Initiated));
+
+        // Past the deadline: stored, and the entry folds to `expired`.
+        assert!(message.prove_clock_expiry(fact(11)));
+        assert_eq!(message.clock_expiry, Some(fact(11)));
+        assert_eq!(message.status(), Some(MessageStatus::Expired));
+        // Already proven: a later fact changes nothing.
+        assert!(!message.prove_clock_expiry(fact(12)));
+        assert_eq!(message.clock_expiry, Some(fact(11)));
         // The fact does not make the entry unsettled and retraction ignores it.
         assert!(!message.is_unsettled());
         assert!(!message.retract(&[]));
-
         let json = serde_json::to_string(&message).expect("serializes");
         let back: Message = serde_json::from_str(&json).expect("round-trips");
-        assert_eq!(back.clock_expiry, Some(fact(10)));
+        assert_eq!(back.clock_expiry, Some(fact(11)));
+
+        // A provisional source cannot expire: the fact is not stored.
+        let mut message = Message::default();
+        message.apply_source(source(10, OpInteropEventState::Provisional));
+        assert!(!message.prove_clock_expiry(fact(11)));
+        assert_eq!(message.clock_expiry, None);
+
+        // Neither can an entry holding a relay.
+        let mut message = Message::default();
+        message.apply_source(source(10, OpInteropEventState::Confirmed));
+        message.apply_destination(destination_leg(MESSAGE_0_HASH, 2, 3));
+        assert!(!message.prove_clock_expiry(fact(11)));
+        assert_eq!(message.clock_expiry, None);
+
+        // A held fact that no longer proves expiry (the source was
+        // re-included with a later deadline) is replaced by one that does.
+        let mut message = Message::default();
+        message.apply_source(source(20, OpInteropEventState::Confirmed));
+        message.clock_expiry = Some(fact(11));
+        assert_eq!(message.status(), Some(MessageStatus::Initiated));
+        assert!(!message.prove_clock_expiry(fact(15)), "15 proves nothing");
+        assert_eq!(message.clock_expiry, Some(fact(11)), "kept as it was");
+        assert!(message.prove_clock_expiry(fact(21)));
+        assert_eq!(message.clock_expiry, Some(fact(21)));
+        assert_eq!(message.status(), Some(MessageStatus::Expired));
     }
 
     #[test]

@@ -63,10 +63,12 @@ fn expired_and_relayed(
 /// Waiting for the source before the first flush is what makes the row
 /// well-formed: `src_tx_hash`, sender, payload and `init_timestamp` are all
 /// source facts.
-impl Consolidate for Message {
-    fn consolidate(&self, key: &Key) -> Result<Option<ConsolidatedMessage>> {
-        let source_views: Vec<LegView> = self.sources.iter().map(LegView::of_source).collect();
-        let relay_views: Vec<LegView> = self
+impl Message {
+    /// The fold's inputs: the candidates as views, and the expiry evidence
+    /// the entry holds.
+    fn fold_inputs(&self) -> (Vec<LegView>, Vec<LegView>, ExpiryEvidence) {
+        let source_views = self.sources.iter().map(LegView::of_source).collect();
+        let relay_views = self
             .destinations
             .iter()
             .map(LegView::of_destination)
@@ -75,6 +77,20 @@ impl Consolidate for Message {
             clock_frontier: self.clock_expiry.map(|fact| fact.frontier_timestamp),
             onchain: self.expired_onchain.is_some(),
         };
+        (source_views, relay_views, evidence)
+    }
+
+    /// The status the entry folds to (`lifecycle::status`); `None` means no
+    /// canonical row yet.
+    pub(super) fn status(&self) -> Option<MessageStatus> {
+        let (source_views, relay_views, evidence) = self.fold_inputs();
+        lifecycle::status(&source_views, &relay_views, evidence)
+    }
+}
+
+impl Consolidate for Message {
+    fn consolidate(&self, key: &Key) -> Result<Option<ConsolidatedMessage>> {
+        let (source_views, relay_views, evidence) = self.fold_inputs();
         let Some(status) = lifecycle::status(&source_views, &relay_views, evidence) else {
             return Ok(None);
         };

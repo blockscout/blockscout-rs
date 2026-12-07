@@ -33,7 +33,15 @@
 //! clock fact into the entry (`alter_existing_durably`) and runs one
 //! maintenance cycle: the fold decides, and an `expired` entry is final, so it
 //! is flushed and evicted. The terminal guard of the upsert keeps `expired`
-//! against any later `initiated` flush (a rescan of the source block).
+//! against any later `initiated` flush (a rescan of the source block), and
+//! keeps `completed` against an `expired` one.
+//!
+//! The fact goes in only where it proves expiry now
+//! (`Message::prove_clock_expiry`): an entry that cannot expire yet is not
+//! versioned on every tick, and a fact held from an earlier source candidate
+//! never stands in for a later one. One pass walks the due rows in keyset
+//! order, so rows that do not expire never hide the rows after them, and it
+//! skips rows whose stored source is provisional.
 //!
 //! The one direct write is the fallback for a selected row that has no
 //! entry in either tier, which is not expected: an `initiated` message is
@@ -49,6 +57,7 @@ use crate::{
     indexer::progress::{CatchupProgress, CheckpointCursors},
     log_stream::block_timestamp,
     message_buffer::Key,
+    protocol_metadata::OpInteropEventState,
 };
 
 use super::{
@@ -215,25 +224,30 @@ pub(super) async fn expire_chain_in_batches(
         frontier_timestamp: frontier_time,
     };
     let mut expired_total = 0u64;
+    // One pass walks every due row once, in keyset order: a batch that
+    // expires nothing (rows that cannot expire yet) must not hide the rows
+    // after it.
+    let mut after: Option<DueKey> = None;
     loop {
-        let ids = select_due(ctx, chain_id, floor_time, frontier_time, batch)
+        let due = select_due(ctx, chain_id, floor_time, frontier_time, after, batch)
             .await
             .map_err(at("select"))?;
-        if ids.is_empty() {
+        let Some(&last) = due.last() else {
             break;
-        }
-        let full = ids.len() as u64 >= batch;
+        };
+        let full = due.len() as u64 >= batch;
+        let ids: Vec<i64> = due.iter().map(|key| key.id).collect();
         let keys: Vec<Key> = ids.iter().map(|id| Key::new(*id, key_bridge_id)).collect();
 
         // The mutator runs under the maintenance lock: trivial, no I/O. It
-        // reports a change even when the fact is already there, so that the
-        // entry is touched and the cycle below flushes it (a previous call may
-        // have stopped between this step and the flush).
+        // changes, and so versions, only an entry the fact proves expired
+        // now; an entry that cannot expire yet is left as it is. A previous
+        // call stopped before its flush left its entry dirty, in memory or
+        // in `pending_messages`, so the cycle below flushes it anyway.
         let existing = ctx
             .buffer
             .alter_existing_durably(&keys, |message: &mut Message| {
-                message.set_clock_expiry(fact);
-                true
+                message.prove_clock_expiry(fact)
             })
             .await
             .context("failed to put the clock expiry into the buffer")
@@ -266,9 +280,10 @@ pub(super) async fn expire_chain_in_batches(
         // Entries holding a relay complete instead of expiring.
         let expired = count_expired(ctx, &ids).await.map_err(at("flush"))?;
         expired_total += expired;
-        if !(full && expired > 0) {
+        if !full {
             break;
         }
+        after = Some(last);
     }
 
     // 5. Report.
@@ -360,25 +375,39 @@ async fn floor_time(
     ))
 }
 
-/// The ids of up to `limit` `initiated` messages to `chain_id` sent at or
-/// after `floor_time` whose stored deadline is strictly before
-/// `frontier_time`. `init_timestamp` is naive UTC
-/// and so is `frontier_time`; the deadline is stored in `extra` as RFC 3339
-/// with a `Z`, so it is compared as a UTC `timestamptz`. Counted rows
-/// (`stats_processed > 0`) are never touched. Oldest first.
+/// A due row's position in the pass: the select's `ORDER BY`.
+#[derive(Clone, Copy, Debug)]
+struct DueKey {
+    init_timestamp: NaiveDateTime,
+    id: i64,
+}
+
+/// Up to `limit` `initiated` messages to `chain_id` sent at or after
+/// `floor_time` whose stored deadline is strictly before `frontier_time` and
+/// whose stored source is confirmed, oldest first, after `after`.
+/// `init_timestamp` is naive UTC and so is `frontier_time`; the deadline is
+/// stored in `extra` as RFC 3339 with a `Z`, so it is compared as a UTC
+/// `timestamptz`. Counted rows (`stats_processed > 0`) are never touched.
+///
+/// A row whose stored source is provisional cannot expire (the fold needs a
+/// confirmed source), so it is not selected: the job would restore its entry
+/// on every tick for nothing. A row stored before legs carried a `safety` is
+/// selected. A source confirmed in its entry but not flushed yet is found by
+/// a later tick.
 async fn select_due(
     ctx: &RunContext,
     chain_id: i64,
     floor_time: NaiveDateTime,
     frontier_time: NaiveDateTime,
+    after: Option<DueKey>,
     limit: u64,
-) -> Result<Vec<i64>> {
+) -> Result<Vec<DueKey>> {
     // No index of its own (ADR-023): the scan walks the bridge's messages by
     // send time. The status is a literal, not a bind parameter, so a future
     // partial index on status can serve this select: the planner proves a
     // partial-index predicate only against constants.
     let sql = format!(
-        r"SELECT id
+        r"SELECT id, init_timestamp
 FROM crosschain_messages
 WHERE bridge_id = $1
   AND dst_chain_id = $2
@@ -387,9 +416,12 @@ WHERE bridge_id = $1
   AND init_timestamp >= $3
   AND init_timestamp < $4
   AND (protocol_metadata #>> '{{op_interop,expiry_deadline}}')::timestamptz < $5
+  AND COALESCE(protocol_metadata #>> '{{op_interop,source,safety}}', '{confirmed}') = '{confirmed}'
+  AND ($7::timestamp IS NULL OR (init_timestamp, id) > ($7::timestamp, $8::bigint))
 ORDER BY init_timestamp, id
 LIMIT $6",
-        initiated = MessageStatus::Initiated.to_value()
+        initiated = MessageStatus::Initiated.to_value(),
+        confirmed = OpInteropEventState::Confirmed.as_str(),
     );
     let rows = ctx
         .db
@@ -406,6 +438,8 @@ LIMIT $6",
                 i64::try_from(limit)
                     .context("expiry batch size does not fit i64")?
                     .into(),
+                after.map(|key| key.init_timestamp).into(),
+                after.map(|key| key.id).into(),
             ],
         ))
         .await
@@ -417,8 +451,14 @@ LIMIT $6",
         })?;
     rows.iter()
         .map(|row| {
-            row.try_get::<i64>("", "id")
-                .context("failed to read a message id")
+            Ok(DueKey {
+                init_timestamp: row
+                    .try_get("", "init_timestamp")
+                    .context("failed to read a message send time")?,
+                id: row
+                    .try_get("", "id")
+                    .context("failed to read a message id")?,
+            })
         })
         .collect()
 }
@@ -486,7 +526,7 @@ mod tests {
 
     use alloy::rpc::types::Log;
     use interchain_indexer_entity::{
-        bridges, crosschain_messages, indexer_checkpoints, indexer_failures,
+        bridges, crosschain_messages, indexer_checkpoints, indexer_failures, pending_messages,
         sea_orm_active_enums::{BridgeType, MessageStatus},
     };
     use pretty_assertions::assert_eq;
@@ -502,8 +542,9 @@ mod tests {
                 indexer::{
                     OpInteropIndexer,
                     tests::{
-                        BRIDGE_ID, DESTINATION, SOURCE, feed, feed_overlay, message_0, messages,
-                        new_buffer, op_interop, pending_count, run_context, send_batch, setup,
+                        BRIDGE_ID, DESTINATION, SOURCE, feed, feed_overlay, in_block, message_0,
+                        messages, new_buffer, op_interop, pending_count, run_context, send_batch,
+                        setup,
                     },
                 },
                 test_fixtures::{relay_logs, send_calls},
@@ -1129,5 +1170,276 @@ mod tests {
         assert_eq!(after[0].protocol_metadata, before[0].protocol_metadata);
         assert_eq!(after[0].created_at, created_at);
         assert_eq!(pending_count(&stand.db).await, 0);
+    }
+
+    /// A second send, one second after message 0, confirmed: due at
+    /// `DEADLINE + 1`.
+    fn later_send() -> Vec<Log> {
+        let first = send_batch()[0].block_number.unwrap();
+        in_block(
+            send_calls().remove(1),
+            0xD1,
+            Some(first + 1),
+            Some((SEND_TS + 1) as u64),
+        )
+    }
+
+    async fn id_sent_at(db: &InterchainDatabase, secs: i64) -> i64 {
+        messages(db)
+            .await
+            .into_iter()
+            .find(|row| row.init_timestamp == utc(secs))
+            .expect("the row exists")
+            .id
+    }
+
+    /// The `version` of a message's `pending_messages` payload.
+    async fn pending_version(db: &InterchainDatabase, id: i64) -> u64 {
+        let row = pending_messages::Entity::find_by_id((id, BRIDGE_ID))
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .expect("the entry is persisted");
+        row.payload["version"].as_u64().expect("a version")
+    }
+
+    /// An entry holds a clock fact from before its source was retracted (the
+    /// rule before 2026-12-07 kept the first fact whatever the source). The
+    /// source is re-included 10 s later, so its deadline moves past the held
+    /// fact; a later frontier still expires it.
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_expiry_a_reincluded_source_expires_against_a_later_frontier() {
+        let stand = stand("op_expiry_reincluded_source", DEADLINE + 1).await;
+        feed_overlay(&stand.ctx, SOURCE, send_batch()).await;
+        stand.buffer.run().await.unwrap();
+        assert_eq!(
+            expire_chain(&stand.ctx, DESTINATION).await.unwrap(),
+            expired(0),
+            "a provisional source cannot expire"
+        );
+        let id = message_0(&stand.db).await.unwrap().id;
+        let held = ClockExpiry {
+            frontier_block: FRONTIER,
+            frontier_timestamp: utc(DEADLINE + 1),
+        };
+        stand
+            .buffer
+            .alter_existing_durably(
+                &[Key::new(id, BRIDGE_ID as i16)],
+                |message: &mut Message| {
+                    message.clock_expiry = Some(held);
+                    true
+                },
+            )
+            .await
+            .unwrap();
+
+        // The source block is replaced; the same send lands 10 s later.
+        super::super::sweep::sweep(&stand.ctx, SOURCE, 498_922)
+            .await
+            .unwrap();
+        assert_eq!(
+            message_0(&stand.db).await.unwrap().status,
+            MessageStatus::Invalidated
+        );
+        feed(
+            &stand.ctx,
+            SOURCE,
+            in_block(
+                send_batch(),
+                0xC1,
+                Some(498_932),
+                Some((SEND_TS + 10) as u64),
+            ),
+        )
+        .await;
+        stand.buffer.run().await.unwrap();
+        let row = message_0(&stand.db).await.unwrap();
+        assert_eq!(row.status, MessageStatus::Initiated);
+        assert_eq!(
+            op_interop(&row)["expiry_deadline"],
+            rfc3339_millis_z(utc(DEADLINE + 10))
+        );
+
+        // The destination passes the new deadline.
+        stand.ctx.progress[&DESTINATION]
+            .sweep_frontier
+            .store(FRONTIER + 20, std::sync::atomic::Ordering::SeqCst);
+        stand
+            .mock
+            .set_block_timestamp(FRONTIER + 20, (DEADLINE + 20) as u64);
+        assert_eq!(
+            expire_chain(&stand.ctx, DESTINATION).await.unwrap(),
+            expired(1)
+        );
+        assert_eq!(
+            message_0(&stand.db).await.unwrap().status,
+            MessageStatus::Expired
+        );
+    }
+
+    /// A row whose stored source is provisional (here: its confirmed read
+    /// failed, while a later block of the source chain was read) is not
+    /// selected, so it does not hold back a later due message.
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_expiry_a_provisional_source_is_not_selected() {
+        let stand = stand("op_expiry_provisional_not_selected", DEADLINE + 100).await;
+        feed_overlay(&stand.ctx, SOURCE, send_batch()).await;
+        let first = send_batch()[0].block_number.unwrap();
+        stand
+            .db
+            .record_indexer_failures(
+                BRIDGE_ID,
+                SOURCE,
+                &[(
+                    BlockRange {
+                        from: first,
+                        to: first,
+                    },
+                    "source batch failed".into(),
+                )],
+            )
+            .await
+            .unwrap();
+        feed(&stand.ctx, SOURCE, later_send()).await;
+        stand.buffer.run().await.unwrap();
+        let later = id_sent_at(&stand.db, SEND_TS + 1).await;
+        let due = select_due(
+            &stand.ctx,
+            DESTINATION,
+            utc(FLOOR_TS),
+            utc(DEADLINE + 100),
+            None,
+            EXPIRY_BATCH,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            due.iter().map(|due| due.id).collect::<Vec<_>>(),
+            vec![later],
+            "the provisional source is not selected"
+        );
+
+        assert_eq!(
+            expire_chain_in_batches(&stand.ctx, DESTINATION, 1)
+                .await
+                .unwrap(),
+            expired(1)
+        );
+        assert_eq!(status_of(&stand.db, later).await, MessageStatus::Expired);
+        assert_eq!(
+            message_0(&stand.db).await.unwrap().status,
+            MessageStatus::Initiated
+        );
+    }
+
+    /// A selected row that cannot expire (its stored source has no `safety`,
+    /// as before legs carried one, but its entry's source is provisional)
+    /// neither hides the rows after it in the pass nor is re-versioned on
+    /// every tick: the entry's `u16` version would overflow after ~45 days of
+    /// one-minute ticks.
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_expiry_a_row_that_cannot_expire_neither_blocks_the_pass_nor_is_touched() {
+        let stand = stand("op_expiry_keyset_pass", DEADLINE + 100).await;
+        feed_overlay(&stand.ctx, SOURCE, send_batch()).await;
+        feed(&stand.ctx, SOURCE, later_send()).await;
+        stand.buffer.run().await.unwrap();
+        let stuck = message_0(&stand.db).await.unwrap().id;
+        let later = id_sent_at(&stand.db, SEND_TS + 1).await;
+        stand
+            .db
+            .db
+            .execute_unprepared(&format!(
+                "UPDATE crosschain_messages \
+                 SET protocol_metadata = protocol_metadata #- '{{op_interop,source,safety}}' \
+                 WHERE id = {stuck}"
+            ))
+            .await
+            .unwrap();
+        // The unsettled entry was written through at its flush.
+        let version = pending_version(&stand.db, stuck).await;
+
+        assert_eq!(
+            expire_chain_in_batches(&stand.ctx, DESTINATION, 1)
+                .await
+                .unwrap(),
+            expired(1),
+            "the pass goes on past a batch that expired nothing"
+        );
+        assert_eq!(status_of(&stand.db, later).await, MessageStatus::Expired);
+        assert_eq!(status_of(&stand.db, stuck).await, MessageStatus::Initiated);
+
+        for _ in 0..3 {
+            assert_eq!(
+                expire_chain_in_batches(&stand.ctx, DESTINATION, 1)
+                    .await
+                    .unwrap(),
+                expired(0)
+            );
+        }
+        assert_eq!(
+            pending_version(&stand.db, stuck).await,
+            version,
+            "an entry the fact cannot expire is not touched"
+        );
+        assert_eq!(status_of(&stand.db, stuck).await, MessageStatus::Initiated);
+    }
+
+    /// The job's own steps, with a maintenance cycle and a re-read of the
+    /// source block between `select_due` and the alter: the clock fact lands
+    /// in a source-only leftover of a message that completed meanwhile. The
+    /// upsert guard keeps `completed` (ADR-023, decision 10).
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_expiry_never_turns_a_completed_message_expired() {
+        let stand = stand("op_expiry_completed_stays", DEADLINE + 1).await;
+        feed_send(&stand).await;
+        // The relay is read, not flushed yet.
+        feed(&stand.ctx, DESTINATION, relay_logs()).await;
+        let due = select_due(
+            &stand.ctx,
+            DESTINATION,
+            utc(FLOOR_TS),
+            utc(DEADLINE + 1),
+            None,
+            EXPIRY_BATCH,
+        )
+        .await
+        .unwrap();
+        assert_eq!(due.len(), 1, "still initiated in the database");
+
+        // A maintenance cycle completes, counts and evicts the message.
+        stand.buffer.run().await.unwrap();
+        let row = message_0(&stand.db).await.unwrap();
+        assert_eq!(row.status, MessageStatus::Completed);
+        let stats_processed = row.stats_processed;
+        // A retry or rescan of the source block leaves a source-only entry.
+        feed_send(&stand).await;
+
+        // The job goes on with what it selected.
+        let fact = ClockExpiry {
+            frontier_block: FRONTIER,
+            frontier_timestamp: utc(DEADLINE + 1),
+        };
+        let keys: Vec<Key> = due
+            .iter()
+            .map(|due| Key::new(due.id, BRIDGE_ID as i16))
+            .collect();
+        stand
+            .buffer
+            .alter_existing_durably(&keys, |message: &mut Message| {
+                message.prove_clock_expiry(fact)
+            })
+            .await
+            .unwrap();
+        stand.buffer.run().await.unwrap();
+
+        let row = message_0(&stand.db).await.unwrap();
+        assert_eq!(row.status, MessageStatus::Completed);
+        assert_eq!(row.stats_processed, stats_processed);
+        assert!(row.dst_tx_hash.is_some(), "the destination stays");
     }
 }

@@ -2171,7 +2171,7 @@ pub(super) mod tests {
 
     /// The logs cloned into another block: a new hash and, when given, a new
     /// number and timestamp.
-    fn in_block(
+    pub(in super::super) fn in_block(
         logs: Vec<Log>,
         hash_byte: u8,
         number: Option<u64>,

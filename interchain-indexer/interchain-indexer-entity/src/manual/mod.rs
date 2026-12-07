@@ -78,7 +78,8 @@ impl crate::sea_orm_active_enums::TokenType {
 ///    lifecycle defines a terminal outcome that is neither base meaning
 ///    (delivered `completed`, failed `failed`). OP interop `expired` (the
 ///    relay deadline passed with no valid relay) is the one such value
-///    (ADR-023).
+///    (ADR-023). A stored `completed` never becomes `expired`; the upsert
+///    guard refuses that one terminal move.
 /// 4. `ConsolidatedMessage::is_final` implies a terminal status, not the
 ///    converse.
 /// 5. Status describes the protocol lifecycle only (ADR-004).

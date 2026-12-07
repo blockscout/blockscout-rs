@@ -191,7 +191,8 @@ do not reintroduce it from a stale snapshot. Source NOT NULL is unchanged.
   non-terminal), `completed`, `failed` (terminal).
 - **Terminal** means the row never again holds a non-terminal status.
   `completed` ↔ `failed` only for a protocol-defined retry (Avalanche
-  `failed → completed`).
+  `failed → completed`). A stored `completed` never becomes `expired`: the
+  upsert guard refuses that one terminal move (ADR-023, decision 10).
 - **Terminal is relative to the confirmation boundary.** Store a terminal
   status only for data the indexer treats as final. A reorg below that
   boundary is outside the model and is never handled by relaxing the guard
