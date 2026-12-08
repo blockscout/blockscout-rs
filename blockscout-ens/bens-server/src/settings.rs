@@ -52,8 +52,9 @@ pub struct SubgraphsReaderSettings {
     pub refresh_cache_schedule: String,
     #[serde(default)]
     pub refresh_cache_disabled: bool,
-    /// Maximum number of protocols a user may specify in a single protocol-scoped
-    /// request (chain id omitted). `None` disables the limit.
+    /// Maximum number of protocols a single request may cover when the caller picks them:
+    /// an explicit protocol list with the chain id omitted, or `all_protocols`.
+    /// `null` disables the limit.
     #[serde(default = "default_max_protocols_from_user_input")]
     pub max_protocols_from_user_input: Option<usize>,
     /// Deadline in seconds for one domain history request, including the
@@ -70,7 +71,7 @@ fn default_refresh_cache_schedule() -> String {
 }
 
 fn default_max_protocols_from_user_input() -> Option<usize> {
-    None
+    Some(32)
 }
 
 fn default_history_request_timeout() -> u64 {

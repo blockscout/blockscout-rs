@@ -18,7 +18,9 @@ use anyhow::{anyhow, Context};
 use nonempty::{nonempty, NonEmpty};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    future::Future,
     sync::Arc,
+    time::Duration,
 };
 use tracing::instrument;
 
@@ -32,6 +34,19 @@ lazy_static::lazy_static! {
 }
 
 const MAX_RESOLVE_ADDRESSES: usize = 100;
+
+/// Upper bound on the work one multi-protocol read may do: the SQL query with a branch per
+/// protocol, plus offchain resolution of names found by lookup (bounded on its own by the
+/// patcher's queue and resolution timeouts).
+const MULTI_PROTOCOL_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn with_read_timeout<T>(
+    fut: impl Future<Output = Result<T, SubgraphReadError>>,
+) -> Result<T, SubgraphReadError> {
+    tokio::time::timeout(MULTI_PROTOCOL_READ_TIMEOUT, fut)
+        .await
+        .map_err(|_| SubgraphReadError::Timeout(MULTI_PROTOCOL_READ_TIMEOUT))?
+}
 
 impl SubgraphReader {
     pub async fn get_domain(
@@ -168,19 +183,23 @@ impl SubgraphReader {
             sql::FindDomainsInput::Protocols(protocols.iter().map(|p| p.protocol).collect())
         };
 
-        if let sql::FindDomainsInput::Names(names) = &find_domains_input {
-            for name in names {
-                self.patcher
-                    .handle_user_domain_names(self.pg_pool_write(), name)
-                    .await?;
+        let domains = with_read_timeout(async {
+            if let sql::FindDomainsInput::Names(names) = &find_domains_input {
+                for name in names {
+                    self.patcher
+                        .handle_user_domain_names(self.pg_pool_write(), name)
+                        .await?;
+                }
             }
-        }
-        let domains = sql::find_domains(
-            self.pg_pool(),
-            find_domains_input.clone(),
-            input.only_active,
-            Some(&input.pagination),
-        )
+            let domains = sql::find_domains(
+                self.pg_pool(),
+                find_domains_input.clone(),
+                input.only_active,
+                Some(&input.pagination),
+            )
+            .await?;
+            Ok(domains)
+        })
         .await?
         .into_iter()
         .map(|domain| {
@@ -219,7 +238,10 @@ impl SubgraphReader {
             input.protocols.clone(),
             input.all_protocols,
         )?;
-        let domains = sql::find_resolved_addresses(self.pg_pool(), protocols, &input).await?;
+        let domains = with_read_timeout(async {
+            Ok(sql::find_resolved_addresses(self.pg_pool(), protocols, &input).await?)
+        })
+        .await?;
         let output = lookup_output_from_domains(domains, &self.protocoler)?;
         let paginated = input
             .pagination
@@ -240,10 +262,12 @@ impl SubgraphReader {
             input.protocols.clone(),
             input.all_protocols,
         )?;
-        let maybe_domain_name = resolve_addresses(self.pg_pool(), protocols, vec![input.address])
-            .await?
-            .into_iter()
-            .next();
+        let maybe_domain_name = with_read_timeout(async {
+            Ok(resolve_addresses(self.pg_pool(), protocols, vec![input.address]).await?)
+        })
+        .await?
+        .into_iter()
+        .next();
         if let Some(domain) = maybe_domain_name {
             let result = self
                 .get_domain(GetDomainInput {
@@ -283,14 +307,17 @@ impl SubgraphReader {
             self.protocoler
                 .protocols_from_user_input(network_id, protocols, all_protocols)?;
         let only_active = true;
-        let count = sql::count_domains_by_address(
-            self.pg_pool(),
-            protocols,
-            address,
-            only_active,
-            resolved_to,
-            owned_by,
-        )
+        let count = with_read_timeout(async {
+            Ok(sql::count_domains_by_address(
+                self.pg_pool(),
+                protocols,
+                address,
+                only_active,
+                resolved_to,
+                owned_by,
+            )
+            .await?)
+        })
         .await?;
         Ok(count)
     }
@@ -317,7 +344,10 @@ impl SubgraphReader {
         // remove duplicates
         let addresses = remove_addresses_from_batch(input.addresses);
         let addresses_len = addresses.len();
-        let result = resolve_addresses(self.pg_pool(), protocols, addresses).await?;
+        let result = with_read_timeout(async {
+            Ok(resolve_addresses(self.pg_pool(), protocols, addresses).await?)
+        })
+        .await?;
 
         let address_to_name: BTreeMap<Address, String> =
             iter_to_map(result.into_iter().filter_map(|d| {

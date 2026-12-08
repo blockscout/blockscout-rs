@@ -23,8 +23,9 @@ const PROTOCOL_DAPP_URL_TEMPLATE_NAME: &str = "protocol_dapp_url";
 pub struct Protocoler {
     networks: BTreeMap<i64, Network>,
     protocols: BTreeMap<String, Protocol>,
-    /// Maximum number of protocols a user may specify in a single protocol-scoped
-    /// request (network id omitted). `None` disables the limit.
+    /// Maximum number of protocols a single request may cover when the caller picks them:
+    /// an explicit protocol list without a network id, or `all_protocols`.
+    /// `None` disables the limit.
     max_protocols_from_user_input: Option<usize>,
 }
 
@@ -394,36 +395,47 @@ impl Protocoler {
         })
     }
 
+    /// Rejects requests that would query more protocols than `max_protocols_from_user_input`.
+    /// Every protocol becomes its own branch of the SQL query, so the limit bounds the fan-out
+    /// of a single request.
+    fn check_protocols_limit<'a>(
+        &self,
+        protocols: NonEmpty<DeployedProtocol<'a>>,
+    ) -> Result<NonEmpty<DeployedProtocol<'a>>, ProtocolError> {
+        match self.max_protocols_from_user_input {
+            Some(max) if protocols.len() > max => Err(ProtocolError::TooManyProtocols {
+                specified: protocols.len(),
+                max,
+            }),
+            _ => Ok(protocols),
+        }
+    }
+
     pub fn deployed_protocols_from_user_input(
         &self,
         network_id: Option<i64>,
         protocols: Option<NonEmpty<String>>,
         all_protocols: bool,
     ) -> Result<NonEmpty<DeployedProtocol<'_>>, ProtocolError> {
-        // `all_protocols` without a network means every protocol on every network.
-        if all_protocols && network_id.is_none() {
-            return self.all_deployed_protocols();
+        if all_protocols {
+            // `all_protocols` drops any protocol filter: every protocol on the given network,
+            // or on every network when no network is given.
+            let protocols = match network_id {
+                Some(network_id) => self.protocols_of_network(network_id, None)?,
+                None => self.all_deployed_protocols()?,
+            };
+            return self.check_protocols_limit(protocols);
         }
         if let Some(network_id) = network_id {
             // If network id is provided, this is a network-specific request and provided protocols are filters.
-            // `all_protocols` drops the filter so every protocol on the network is returned.
-            let maybe_filter = if all_protocols { None } else { protocols };
-            return self.protocols_of_network(network_id, maybe_filter);
+            return self.protocols_of_network(network_id, protocols);
         }
         if let Some(protocols) = protocols {
             // If protocols are provided, this is a protocol-specific request and we just need to search for matching protocols
             let deduped = protocols.into_iter().collect::<HashSet<_>>();
             let protocols = self.protocols_by_slugs(deduped)?;
             if let Some(protocols) = NonEmpty::from_vec(protocols) {
-                if let Some(max) = self.max_protocols_from_user_input {
-                    if protocols.len() > max {
-                        return Err(ProtocolError::TooManyProtocols {
-                            specified: protocols.len(),
-                            max,
-                        });
-                    }
-                }
-                return Ok(protocols);
+                return self.check_protocols_limit(protocols);
             }
         };
 
@@ -733,6 +745,13 @@ mod tests {
 
     #[fixture]
     fn protocoler(blockscout_client: Arc<BlockscoutClient>) -> Protocoler {
+        protocoler_with_limit(blockscout_client, Some(5))
+    }
+
+    fn protocoler_with_limit(
+        blockscout_client: Arc<BlockscoutClient>,
+        max_protocols_from_user_input: Option<usize>,
+    ) -> Protocoler {
         let networks = [
             (
                 1,
@@ -792,7 +811,7 @@ mod tests {
             ),
         ];
 
-        Protocoler::initialize(networks, protocols, Some(5))
+        Protocoler::initialize(networks, protocols, max_protocols_from_user_input)
             .expect("should initialize successfully")
     }
 
@@ -915,6 +934,69 @@ mod tests {
             .map(|p| p.protocol.info.slug.as_str())
             .collect();
         assert_eq!(actual_slugs, expected_slugs);
+    }
+
+    #[rstest]
+    #[case(None, None, true)] // all_protocols across every network
+    #[case(Some(1337), None, true)] // all_protocols scoped to a chain
+    #[case(None, Some(vec!["ens".to_string(), "gnosis".to_string()]), false)] // explicit list
+    fn test_protocols_of_user_input_respects_limit(
+        blockscout_client: Arc<BlockscoutClient>,
+        #[case] network_id: Option<i64>,
+        #[case] protocols_input: Option<Vec<String>>,
+        #[case] all_protocols: bool,
+    ) {
+        let protocols_input = protocols_input.map(|slugs| NonEmpty::from_vec(slugs).unwrap());
+
+        let limited = protocoler_with_limit(blockscout_client.clone(), Some(1));
+        let err = limited
+            .deployed_protocols_from_user_input(network_id, protocols_input.clone(), all_protocols)
+            .expect_err("two protocols exceed the limit of one");
+        assert!(
+            matches!(
+                err,
+                ProtocolError::TooManyProtocols {
+                    specified: 2,
+                    max: 1
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        let at_limit = protocoler_with_limit(blockscout_client.clone(), Some(2));
+        assert_eq!(
+            at_limit
+                .deployed_protocols_from_user_input(
+                    network_id,
+                    protocols_input.clone(),
+                    all_protocols
+                )
+                .expect("two protocols fit the limit of two")
+                .len(),
+            2
+        );
+
+        let unlimited = protocoler_with_limit(blockscout_client, None);
+        assert_eq!(
+            unlimited
+                .deployed_protocols_from_user_input(network_id, protocols_input, all_protocols)
+                .expect("no limit configured")
+                .len(),
+            2
+        );
+    }
+
+    #[rstest]
+    fn test_protocols_of_user_input_network_request_ignores_limit(
+        blockscout_client: Arc<BlockscoutClient>,
+    ) {
+        // A chain-scoped request without `all_protocols` is bounded by the network's
+        // `use_protocols`, which the operator sets, so the user limit does not apply.
+        let limited = protocoler_with_limit(blockscout_client, Some(1));
+        let protocols = limited
+            .deployed_protocols_from_user_input(Some(1337), None, false)
+            .expect("network protocols are not limited");
+        assert_eq!(protocols.len(), 2);
     }
 
     #[rstest]
