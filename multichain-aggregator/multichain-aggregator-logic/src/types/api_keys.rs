@@ -2,8 +2,8 @@
 
 use super::ChainId;
 use crate::error::{ParseError, ServiceError};
-use entity::api_keys::Model;
 use sea_orm::{DbErr, entity::prelude::Uuid};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -20,6 +20,14 @@ pub struct ApiKey {
     pub chain_id: ChainId,
 }
 
+impl ApiKey {
+    /// SHA-256 of the 16 raw UUID bytes; this is what `api_keys.key_hash` stores.
+    /// Equivalent SQL: `sha256(uuid_send('<key>'::uuid))`.
+    pub fn hash(&self) -> Vec<u8> {
+        Sha256::digest(self.key.as_bytes()).to_vec()
+    }
+}
+
 impl TryFrom<(&str, &str)> for ApiKey {
     type Error = ServiceError;
 
@@ -28,14 +36,5 @@ impl TryFrom<(&str, &str)> for ApiKey {
             key: Uuid::parse_str(v.0).map_err(ParseError::from)?,
             chain_id: v.1.parse().map_err(ParseError::from)?,
         })
-    }
-}
-
-impl From<Model> for ApiKey {
-    fn from(v: Model) -> Self {
-        Self {
-            key: v.key,
-            chain_id: v.chain_id,
-        }
     }
 }
