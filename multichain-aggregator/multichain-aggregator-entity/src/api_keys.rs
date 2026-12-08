@@ -8,9 +8,11 @@ pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i32,
     #[sea_orm(unique)]
-    pub key: Uuid,
+    pub key: Option<Uuid>,
     pub chain_id: i64,
     pub created_at: DateTime,
+    #[sea_orm(column_type = "VarBinary(StringLen::None)", unique)]
+    pub key_hash: Vec<u8>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
