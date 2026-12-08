@@ -6059,7 +6059,7 @@ dependencies = [
 [[package]]
 name = "sourcify"
 version = "0.1.0"
-source = "git+https://github.com/blockscout/blockscout-rs?rev=7b1ba7b#7b1ba7b3439a0c9858d67deb386205daaec4ac43"
+source = "git+https://github.com/blockscout/blockscout-rs?rev=6b8485a#6b8485a038e145e4fba39c0534a943d8979ce839"
 dependencies = [
  "anyhow",
  "blockscout-display-bytes",

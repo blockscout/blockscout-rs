@@ -311,6 +311,8 @@ impl DatabaseService {
         chain_id: &str,
         contract_address: &str,
     ) -> Result<Option<Source>, tonic::Status> {
+        let chain_id = sourcify_chain_id(chain_id)
+            .ok_or_else(|| tonic::Status::invalid_argument("Invalid chain id"))?;
         let contract_address = DisplayBytes::from_str(contract_address)
             .map_err(|err| {
                 tonic::Status::invalid_argument(format!("Invalid contract address: {err}"))
@@ -319,7 +321,7 @@ impl DatabaseService {
 
         let sourcify_result = self
             .sourcify_client
-            .get_contract_v2(chain_id, contract_address)
+            .get_contract_v2(&chain_id, contract_address)
             .await
             .map_err(process_sourcify_error);
 
@@ -423,5 +425,50 @@ fn event_descriptions_to_search_response(
             .into_iter()
             .map(|event| EventDescriptionWrapper::from(event).into())
             .collect(),
+    }
+}
+
+/// Returns the canonical form of a decimal chain id, or `None` if `chain_id`
+/// is anything else. The chain id becomes a path segment of the Sourcify
+/// request URL, so only plain decimal ids may reach it.
+fn sourcify_chain_id(chain_id: &str) -> Option<String> {
+    let is_decimal = !chain_id.is_empty() && chain_id.bytes().all(|b| b.is_ascii_digit());
+    is_decimal
+        .then(|| u64::from_str(chain_id).ok())
+        .flatten()
+        .map(|chain_id| chain_id.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sourcify_chain_id;
+
+    #[test]
+    fn sourcify_chain_id_accepts_decimal_ids() {
+        for (input, expected) in [("1", "1"), ("11155111", "11155111"), ("007", "7")] {
+            assert_eq!(
+                Some(expected.to_string()),
+                sourcify_chain_id(input),
+                "input={input}"
+            );
+        }
+    }
+
+    #[test]
+    fn sourcify_chain_id_rejects_non_decimal_ids() {
+        for input in [
+            "",
+            "+1",
+            "-1",
+            "0x1",
+            "1/../../files",
+            "..",
+            "1?a=b",
+            "1#frag",
+            "1%2F",
+            "18446744073709551616",
+        ] {
+            assert_eq!(None, sourcify_chain_id(input), "input={input:?}");
+        }
     }
 }
