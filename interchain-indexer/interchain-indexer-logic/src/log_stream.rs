@@ -14,7 +14,10 @@ use std::{sync::Arc, time::Duration};
 
 use crate::{
     InterchainDatabase,
-    indexer::metrics::{LOG_STREAM_HEAD_BLOCK, LOG_STREAM_HEAD_UNAVAILABLE_TOTAL},
+    indexer::{
+        failure_ledger::interval::narrowed_width,
+        metrics::{LOG_STREAM_HEAD_BLOCK, LOG_STREAM_HEAD_UNAVAILABLE_TOTAL},
+    },
     log_stream::log_stream_builder::{IsSet, IsUnset, SetEnableCatchup, SetEnableRealtime, State},
 };
 
@@ -134,6 +137,10 @@ pub struct LogStream {
     catchup_cursor: u64,
     #[builder(default = Duration::from_secs(10))]
     poll_interval: Duration,
+    /// The widest `eth_getLogs` window of the catch-up and realtime streams.
+    /// A failed request narrows the next one (`narrowed_width`, down to one
+    /// block), because a node can refuse a window as too dense for its result
+    /// or response cap; each success doubles it back up to this width.
     #[builder(default = 100)]
     batch_size: u64,
     bridge_id: Option<i32>,
@@ -220,8 +227,7 @@ impl LogStream {
         let provider = self.provider.clone();
         let filter = self.filter.clone();
         let poll_interval = self.poll_interval;
-        let batch_size = self.batch_size;
-        let batch_span = batch_size.saturating_sub(1);
+        let batch_size = self.batch_size.max(1);
         let genesis_block = self.genesis_block;
         let backward_cursor = self.catchup_cursor;
         let realtime_cursor = self.realtime_cursor;
@@ -241,8 +247,9 @@ impl LogStream {
         async_stream::stream! {
             let mut to_block = backward_cursor;
             let mut observed_logs = false;
+            let mut window = batch_size;
             while to_block >= genesis_block {
-                let from_block = to_block.saturating_sub(batch_span).max(genesis_block);
+                let from_block = to_block.saturating_sub(window - 1).max(genesis_block);
                 tracing::info!(bridge_id, chain_id, from_block, to_block, size =? (to_block - from_block + 1), "scanning CATCHUP  logs");
 
                 match fetch_logs(provider.clone(), &filter, from_block, to_block).await {
@@ -268,14 +275,17 @@ impl LogStream {
                             break;
                         }
                         to_block = from_block.saturating_sub(1);
+                        window = widened_width(window, batch_size);
                     }
                     Err(e) => {
+                        window = narrowed_width(window);
                         tracing::error!(
                             err =? e,
                             bridge_id,
                             chain_id,
                             from_block,
                             to_block,
+                            next_window = window,
                             "failed to fetch catchup logs batch, retrying"
                         );
                         tokio::time::sleep(poll_interval).await;
@@ -328,8 +338,7 @@ impl LogStream {
         let provider = self.provider.clone();
         let filter = self.filter.clone();
         let poll_interval = self.poll_interval;
-        let batch_size = self.batch_size;
-        let batch_span = batch_size.saturating_sub(1);
+        let batch_size = self.batch_size.max(1);
         let realtime_cursor = self.realtime_cursor;
         let bridge_id = self.bridge_id;
         let chain_id = self.chain_id;
@@ -355,6 +364,7 @@ impl LogStream {
 
         async_stream::stream! {
             let mut from_block = realtime_cursor;
+            let mut window = batch_size;
             loop {
                 // `Err` and "no such block yet" both mean: wait one interval and
                 // ask again. A tagged head never falls back to `latest`.
@@ -397,7 +407,7 @@ impl LogStream {
 
                 let to_block = head
                     .filter(|head| from_block <= *head)
-                    .map(|head| from_block.saturating_add(batch_span).min(head));
+                    .map(|head| from_block.saturating_add(window - 1).min(head));
 
                 let Some(to_block) = to_block else {
                     tracing::debug!(bridge_id, chain_id, from_block, head_tag = head_tag.as_str(), "waiting for new blocks");
@@ -426,8 +436,11 @@ impl LogStream {
                             };
                         }
                         from_block = to_block + 1;
+                        window = widened_width(window, batch_size);
                     }
                     Err(e) => {
+                        // The tip error says the block is not served yet, not
+                        // that the window is too dense: keep its width.
                         if is_get_logs_error_silent(&e) {
                             tracing::debug!(
                                 err =? e,
@@ -438,12 +451,14 @@ impl LogStream {
                                 "realtime logs are not available at the reported latest block yet, retrying"
                             );
                         } else {
+                            window = narrowed_width(window);
                             tracing::error!(
                                 err =? e,
                                 bridge_id,
                                 chain_id,
                                 from_block,
                                 to_block,
+                                next_window = window,
                                 "failed to fetch realtime logs"
                             );
                         }
@@ -501,6 +516,13 @@ pub(crate) async fn fetch_logs(
     let filter = filter.clone().from_block(from_block).to_block(to_block);
     let logs = provider.get_logs(&filter).await?;
     Ok(logs)
+}
+
+/// The window after a successful request: double, up to `batch_size`. A
+/// forward stream walks the whole chain and a dense patch ends, so it widens
+/// again, unlike a retry session, whose range stays the failed one.
+fn widened_width(window: u64, batch_size: u64) -> u64 {
+    window.saturating_mul(2).min(batch_size)
 }
 
 pub(crate) fn is_get_logs_error_silent(err: &Error) -> bool {
@@ -648,6 +670,17 @@ pub(crate) mod test_support {
         block_timestamps: Arc<Mutex<HashMap<u64, u64>>>,
         /// Every `eth_getBlockByNumber(<number>, false)` fails while set.
         block_error: Arc<AtomicBool>,
+        dense_blocks: Option<DenseBlocks>,
+    }
+
+    /// Blocks `from..=to` hold more logs than a node returns for a request
+    /// wider than `max_width` blocks: such an `eth_getLogs` fails, like a
+    /// node's result cap over dense blocks.
+    #[derive(Clone, Copy)]
+    struct DenseBlocks {
+        from: u64,
+        to: u64,
+        max_width: u64,
     }
 
     impl HeadMockService {
@@ -659,7 +692,30 @@ pub(crate) mod test_support {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 block_timestamps: Arc::new(Mutex::new(HashMap::new())),
                 block_error: Arc::new(AtomicBool::new(false)),
+                dense_blocks: None,
             }
+        }
+
+        /// Blocks `from..=to` are too dense for a request wider than
+        /// `max_width` blocks: such an `eth_getLogs` fails before the script
+        /// is consulted.
+        pub(crate) fn with_dense_blocks(self, from: u64, to: u64, max_width: u64) -> Self {
+            Self {
+                dense_blocks: Some(DenseBlocks {
+                    from,
+                    to,
+                    max_width,
+                }),
+                ..self
+            }
+        }
+
+        fn exceeds_dense_cap(&self, params: &Value) -> bool {
+            self.dense_blocks
+                .zip(requested_range(params))
+                .is_some_and(|(dense, (from, to))| {
+                    from <= dense.to && dense.from <= to && to - from + 1 > dense.max_width
+                })
         }
 
         /// Scripts the answer to `eth_getBlockByNumber(<number>, false)`; the
@@ -788,6 +844,11 @@ pub(crate) mod test_support {
                                 "HeadMockService: scripted head error",
                             )),
                         },
+                        "eth_getLogs" if self.exceeds_dense_cap(&params) => {
+                            Err(TransportErrorKind::custom_str(
+                                "HeadMockService: query exceeds max results",
+                            ))
+                        }
                         "eth_getLogs" => {
                             let scripted =
                                 self.logs_script.lock().expect("lock poisoned").pop_front();
@@ -1046,6 +1107,125 @@ mod tests {
         assert!(
             methods(&mock).iter().any(|method| method == "eth_getLogs"),
             "eth_getLogs was still called"
+        );
+    }
+
+    fn range_width((from, to): (u64, u64)) -> u64 {
+        to - from + 1
+    }
+
+    /// Blocks 1400..=1449 are too dense for a request wider than 10 blocks.
+    /// The catch-up stream halves its window there, covers every block once,
+    /// and widens back to `batch_size` below the dense stretch.
+    #[tokio::test]
+    async fn test_catchup_stream_narrows_through_dense_blocks_and_widens_after() {
+        let (dense_from, dense_to, cap) = (1_400, 1_449, 10);
+        // `latest` 0 keeps the realtime half waiting below its cursor.
+        let mock = HeadMockService::new(0, vec![]).with_dense_blocks(dense_from, dense_to, cap);
+        let mut stream = LogStream::builder(mock.provider())
+            .genesis_block(1_000)
+            .catchup_cursor(1_999)
+            .realtime_cursor(1_000_000)
+            .poll_interval(Duration::from_millis(1))
+            .batch_size(100)
+            .catchup()
+            .realtime()
+            .build()
+            .expect("stream builds");
+
+        let mut ranges = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(batch) = stream.next().await {
+                assert_eq!(batch.direction, ScanDirection::Catchup);
+                ranges.push((batch.from_block, batch.to_block));
+                if batch.from_block == 1_000 {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("catch-up reaches genesis");
+
+        assert_eq!(ranges.first().map(|range| range.1), Some(1_999));
+        assert_eq!(ranges.last().map(|range| range.0), Some(1_000));
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[1].1 + 1, pair[0].0, "gap or overlap between {pair:?}");
+        }
+        for &range in &ranges {
+            if range.0 <= dense_to && dense_from <= range.1 {
+                assert!(
+                    range_width(range) <= cap,
+                    "{range:?} over the dense blocks is wider than {cap}"
+                );
+            }
+        }
+        assert_eq!(
+            ranges[..6],
+            [
+                (1_900, 1_999),
+                (1_800, 1_899),
+                (1_700, 1_799),
+                (1_600, 1_699),
+                (1_500, 1_599),
+                (1_450, 1_499),
+            ]
+        );
+        assert_eq!(
+            ranges[ranges.len() - 3..],
+            [(1_196, 1_295), (1_096, 1_195), (1_000, 1_095)]
+        );
+
+        // A refused request is retried from the same top at half its width.
+        let requests = log_ranges(&mock);
+        for pair in requests.windows(2) {
+            let (refused, retry) = (pair[0], pair[1]);
+            if refused.0 <= dense_to && dense_from <= refused.1 && range_width(refused) > cap {
+                assert_eq!(retry.1, refused.1, "{pair:?}");
+                assert_eq!(
+                    range_width(retry),
+                    narrowed_width(range_width(refused)),
+                    "{pair:?}"
+                );
+            }
+        }
+    }
+
+    /// The realtime stream narrows the same way over dense blocks 150..=169
+    /// (cap 5) and widens back towards `batch_size`, bounded by the head.
+    #[tokio::test]
+    async fn test_realtime_stream_narrows_through_dense_blocks_and_widens_after() {
+        let mock = HeadMockService::new(399, vec![]).with_dense_blocks(150, 169, 5);
+        let mut stream = realtime_only_stream(&mock, 100, None);
+
+        let mut ranges = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(batch) = stream.next().await {
+                assert_eq!(batch.direction, ScanDirection::Realtime);
+                ranges.push((batch.from_block, batch.to_block));
+                if batch.to_block == 399 {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("realtime reaches the head");
+
+        assert_eq!(
+            ranges,
+            vec![
+                (100, 149),
+                (150, 153),
+                (154, 157),
+                (158, 161),
+                (162, 165),
+                (166, 169),
+                (170, 177),
+                (178, 193),
+                (194, 225),
+                (226, 289),
+                (290, 389),
+                (390, 399),
+            ]
         );
     }
 

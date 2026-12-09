@@ -12,7 +12,7 @@ use chrono::NaiveDateTime;
 
 use super::failure_ledger::{
     BlockRange, FailedInterval,
-    interval::{overlaps, subtract},
+    interval::{narrowed_width, overlaps, subtract},
     policy::next_attempt_at,
 };
 
@@ -365,7 +365,7 @@ impl RetryScheduler {
                 session.narrowing_started = true;
             }
             if session.narrowing_started {
-                session.width = (session.width / 2 + session.width % 2).max(1);
+                session.width = narrowed_width(session.width);
             }
             session.next_due_at = next_attempt_at(
                 completion_time,

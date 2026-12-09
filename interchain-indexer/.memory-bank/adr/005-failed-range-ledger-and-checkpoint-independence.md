@@ -102,6 +102,19 @@ Consequential details, each of which is load-bearing:
   `resolve`. Backoff is between complete sweeps, not between their chunks.
   Session width/cursor/due are disposable hints reconciled from durable coverage
   every tick, so a restart can repeat work but cannot lose ledger coverage.
+
+  *Amended 2026-12-09:* the halving step is `narrowed_width`
+  (`failure_ledger/interval.rs`), the only splitting rule of the service. A
+  forward stream's failed `eth_getLogs` (catch-up or realtime) is still not a
+  ledger record: the blocks were not scanned, so there is nothing to replay. The
+  stream narrows its own next request with the same `narrowed_width` and doubles
+  it back to `batch_size` after each success, because a node can refuse a window
+  as too dense for its result or response cap (op-int-0, 2026-12-07: up to 440
+  `SentMessage` a block against a 20000-log cap). Handing such a window to the
+  ledger instead was rejected. Healthy blocks would become failures, which hold
+  the OP expiry gate and the confirmation sweep. The window would clear only
+  after `split_after_attempts` sweeps of backoff. And a full RPC outage would let
+  catch-up skip to its floor, recording every window it could not read.
 - **A drain must not clear its queue before its writes succeed.** AMB's
   correlation drain applies a clone and removes the queue entry only on success.
   Removing first and applying after means a mid-drain failure loses the

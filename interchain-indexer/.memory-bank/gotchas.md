@@ -3501,22 +3501,42 @@ When bumping `blockscout-service-launcher`, bump the workspace `prometheus` to
 the version it uses (`cargo tree -d -e normal` must not list `prometheus`).
 `tests/metrics_endpoint.rs` in the server crate fails when they diverge.
 
-## A Failed `eth_getLogs` Window Is Retried Unchanged, Forever
+## A Failed `eth_getLogs` Window Narrows; One Block Over The Cap Still Stalls
 
-The catch-up and realtime streams (`log_stream.rs`) and the OP overlay retry a
-failed `eth_getLogs` call with the same `from`/`to` after `poll_interval`.
-They never split the window, and the failure never reaches the failure ledger,
-whose retry scheduler is the only code that halves a range. An error that
-depends on the window size, such as a gateway's response-size cap (`-32020
-backend response too large`), therefore stalls that chain at that height for
-good. The only sign is a repeating `failed to fetch catchup logs batch,
-retrying`, `failed to fetch realtime logs` or `overlay failed to fetch logs`
-with the same `from_block`/`to_block`.
+After a failed `eth_getLogs`, the catch-up and realtime streams
+(`log_stream.rs`) halve the next request (`narrowed_width`, the same function
+the ledger's retry sweeps use) and double it back to `batch_size` after each
+success. A window that a node refuses as too dense no longer stalls the chain:
+`-32602 query exceeds max results 20000` on the OP staging private RPC, or
+`-32020 backend response too large` on the public gateway. The realtime tip
+error (`from block is greater than latest block`) keeps the width.
 
-Size `batch_size` from the densest blocks on the busiest chain of the set, not
-from the RPC's block-range limit. The OP staging pair (`config/op-interop`,
-staging set) runs at `200`: a 500-block window there already hit the cap, and
-a 200-block window held at most ~10000 of the ~12600 logs the cap allows.
+Inside a long dense stretch every other request is refused, because the window
+grows back after each success, and each refusal logs `failed to fetch catchup
+logs batch, retrying` or `failed to fetch realtime logs` with `next_window`.
+The 2026-12-07 load test on op-int-0 is such a stretch: blocks 824910–825338
+hold 158400 `SentMessage`, up to 440 a block, so the private node took at most
+45 blocks per request. No fixed `batch_size` got through it before the change:
+2000, 200 and 100 all stalled there. After it, a stand catch-up over
+824900–825500 at `batch_size` 200 needed 25 requests, 12 of them refused, and
+stored exactly the 158400 messages an independent `eth_getLogs` count finds.
+
+What still stalls: one block with more logs than the cap, which is retried
+forever as before, and any error unrelated to size, which repeats at one block
+until it clears. A forward fetch failure never reaches the failure ledger
+(ADR-005, amendment 2026-12-09).
+
+The OP overlay (`op_interop/overlay.rs`) does not narrow. It reads from above
+the confirmed reach to the head, at most `batch_size` blocks, so it usually
+reads only the block or two that are new since the last tick. A wider read
+happens after a start or a stall. If the node refuses such a read, the overlay
+repeats it every tick and stays blind on that chain until the confirmed reach
+passes the refused blocks. Then it reads above them: no data is lost, only the
+optimistic view is late.
+
+`batch_size` is again a throughput setting, not a correctness one. The OP
+staging pair (`config/op-interop`, staging set) runs at the `justfile` default
+of `200`.
 
 ## OP Interop: The Flush Does Not Know The Clock
 
