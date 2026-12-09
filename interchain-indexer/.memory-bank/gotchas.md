@@ -3607,3 +3607,26 @@ restart in that window loses it for good. OP streams pass
 (`MessageBuffer::persist_hot`) first (ADR-023, amendment 2026-12-07).
 Avalanche, AMB and xDai do not, and keep the window: a lost entry leaves its
 message `initiated`. Passing the same hook is a one-line change for them.
+
+## `TooManyRedirects` From Every `https` RPC Means The RPC Client Has No TLS
+
+alloy re-exports `reqwest` 0.13 with `default-features = false`, and its only
+TLS backends come from alloy's `reqwest-*-tls` features. The default feature
+set includes `reqwest-rustls-tls`, so declaring alloy with
+`default-features = false` and an explicit list drops TLS unless the list names
+one of them. The build passes, the tests pass (anvil and mocks speak `http`),
+and every `https` RPC fails at runtime. #1814 shipped exactly that
+(2026-12-01).
+
+The error depends on the environment. Behind an HTTP proxy (`HTTPS_PROXY`, as
+on a developer Mac) the client sends the request to the proxy in plain text,
+the node answers `301` to the same `https` URL, and the loop ends in
+`error following redirect ... too many redirects` on every node of every chain,
+so the pool rotates between them and the indexer stops. Without a proxy, as in
+a pod, it is `error sending request`. `curl` to the same URL works either way.
+
+The workspace enables `reqwest-native-tls`: it reuses the OpenSSL stack our own
+`reqwest` 0.12 already links, so no new crate enters the lockfile and
+aws-lc-sys stays out of the build (the reason #1814 trimmed the features).
+`provider_layers::rpc_client_builder` calls `tls_backend_native()`, which
+exists only with that feature, so trimming it again fails the build instead.
