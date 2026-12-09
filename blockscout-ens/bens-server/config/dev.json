@@ -33,14 +33,6 @@
         },
         "use_protocols": ["ens", "infinityname-soneium"]
       },
-      "130": {
-        "blockscout": {
-          "url": "https://unichain.blockscout.com"
-        },
-        "use_protocols": [
-          "zns-unichain"
-        ]
-      },
       "157": {
         "blockscout": {
           "url": "https://puppyscan.shib.io/"
@@ -91,6 +83,12 @@
         "use_protocols": [
           "story"
         ]
+      },
+      "52014": {
+        "blockscout": {
+          "url": "https://blockexplorer.electroneum.com"
+        },
+        "use_protocols": ["etn"]
       }
     },
     "protocols": {
@@ -252,23 +250,6 @@
           "docs_url": "https://docs.space.id/"
         }
       },
-      "zns-unichain": {
-        "disabled": true,
-        "tld_list": ["defi"],
-        "network_id": 130,
-        "subgraph_name": "zns-unichain-subgraph",
-        "address_resolve_technique": "all_domains",
-        "specific": {
-          "type": "ens_like"
-        },
-        "meta": {
-          "short_name": "ZNS",
-          "title": "ZNS Connect Domains",
-          "description": "ZNS is a decentralized naming system designed to simplify Web3 by offering user-friendly and memorable domain names",
-          "icon_url": "https://i.imgur.com/Vx1jUlA.png",
-          "docs_url": "https://docs.znsconnect.io/"
-        }
-      },
       "infinityname-base": {
         "disabled": true,
         "tld_list": ["blue"],
@@ -303,6 +284,25 @@
           "description": "InfinityName is a decentralized naming service giving users permanent ownership of their domain names",
           "icon_url": "https://infinityname.com/img/InfinityName-logo.png",
           "docs_url": "https://infinityname.com/documentation"
+        }
+      },
+      "etn": {
+        "disabled": true,
+        "tld_list": ["etn"],
+        "network_id": 52014,
+        "subgraph_name": "etn-subgraph",
+        "address_resolve_technique": "primary_name_record",
+        "specific": {
+          "type": "ens_like",
+          "registry_contract": "0x6f311f2212593165988dff84977e24c1005dbb85",
+          "native_token_contract": "0x5207496c1248bbd2aeedd57bde44dd9d4e9f1b59"
+        },
+        "meta": {
+          "short_name": "electroneum",
+          "title": "Electroneum",
+          "description": "Electroneum Name Service is a blockchain naming system on Electroneum mainnet. It connects human-readable .etn domains with on-chain addresses.",
+          "icon_url": "https://blockscout-icons.s3.us-east-1.amazonaws.com/electroneum-logo-symbol.svg",
+          "docs_url": "https://electroneum.com/"
         }
       }
     }

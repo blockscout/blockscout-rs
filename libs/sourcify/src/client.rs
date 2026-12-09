@@ -11,6 +11,37 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// before giving up. Combined with [`DEFAULT_POLL_INTERVAL`] this yields a
 /// ~120 second ceiling, which comfortably covers Etherscan imports.
 pub const DEFAULT_MAX_POLL_ATTEMPTS: u32 = 120;
+/// Default maximum number of redirects followed per request. Redirects are only
+/// followed within the origin (scheme, host and port) of the original request.
+pub const DEFAULT_MAX_REDIRECTS: usize = 5;
+/// Default maximum size of a response body. A verified contract response
+/// carries all of its sources and metadata, so this leaves room for large
+/// multi-file contracts while bounding what a misbehaving server can make us buffer.
+pub const DEFAULT_MAX_RESPONSE_SIZE: usize = 32 * 1024 * 1024;
+
+/// Follows at most `max_redirects` redirects, and only to the origin of the
+/// original request; any other redirect fails the request.
+fn same_origin_redirect_policy(max_redirects: usize) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        // `previous` holds the original URL and every URL redirected through so far.
+        if attempt.previous().len() > max_redirects {
+            return attempt.error(format!("too many redirects (limit {max_redirects})"));
+        }
+        let is_same_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|original| original.origin() == attempt.url().origin());
+        if is_same_origin {
+            attempt.follow()
+        } else {
+            let error = format!(
+                "redirect to another origin is not allowed: {}",
+                attempt.url().origin().ascii_serialization()
+            );
+            attempt.error(error)
+        }
+    })
+}
 
 mod retryable_strategy {
     use reqwest::StatusCode;
@@ -53,6 +84,8 @@ pub struct ClientBuilder {
     request_timeout: Option<Duration>,
     poll_interval: Duration,
     max_poll_attempts: u32,
+    max_redirects: usize,
+    max_response_size: usize,
     middleware_stack: Vec<Arc<dyn Middleware>>,
 }
 
@@ -64,6 +97,8 @@ impl Default for ClientBuilder {
             request_timeout: None,
             poll_interval: DEFAULT_POLL_INTERVAL,
             max_poll_attempts: DEFAULT_MAX_POLL_ATTEMPTS,
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+            max_response_size: DEFAULT_MAX_RESPONSE_SIZE,
             middleware_stack: vec![],
         }
     }
@@ -101,6 +136,20 @@ impl ClientBuilder {
         self
     }
 
+    /// Maximum number of redirects followed per request. Redirects are only
+    /// followed within the origin of the original request regardless.
+    pub fn max_redirects(mut self, max_redirects: usize) -> Self {
+        self.max_redirects = max_redirects;
+        self
+    }
+
+    /// Maximum size of a response body, in bytes. Larger responses fail with
+    /// an internal server error.
+    pub fn max_response_size(mut self, max_response_size: usize) -> Self {
+        self.max_response_size = max_response_size;
+        self
+    }
+
     pub fn with_middleware<M: Middleware>(self, middleware: M) -> Self {
         self.with_arc_middleware(Arc::new(middleware))
     }
@@ -111,30 +160,33 @@ impl ClientBuilder {
     }
 
     pub fn build(self) -> Client {
-        let reqwest_client = match self.request_timeout {
-            Some(timeout) => reqwest::Client::builder()
-                .timeout(timeout)
-                .build()
-                .expect("failed to build reqwest client"),
-            None => reqwest::Client::new(),
-        };
+        let mut reqwest_builder =
+            reqwest::Client::builder().redirect(same_origin_redirect_policy(self.max_redirects));
+        if let Some(timeout) = self.request_timeout {
+            reqwest_builder = reqwest_builder.timeout(timeout);
+        }
+        let reqwest_client = reqwest_builder
+            .build()
+            .expect("failed to build reqwest client");
         let retry_policy = ExponentialBackoff::builder().build_with_max_retries(self.max_retries);
-        let mut client_builder = reqwest_middleware::ClientBuilder::new(reqwest_client).with(
-            RetryTransientMiddleware::new_with_policy_and_strategy(
+        let mut client_builder = reqwest_middleware::ClientBuilder::new(reqwest_client.clone())
+            .with(RetryTransientMiddleware::new_with_policy_and_strategy(
                 retry_policy,
                 retryable_strategy::SourcifyRetryableStrategy,
-            ),
-        );
+            ));
+        let mut no_retry_client_builder = reqwest_middleware::ClientBuilder::new(reqwest_client);
         for middleware in self.middleware_stack {
-            client_builder = client_builder.with_arc(middleware);
+            client_builder = client_builder.with_arc(middleware.clone());
+            no_retry_client_builder = no_retry_client_builder.with_arc(middleware);
         }
-        let client = client_builder.build();
 
         Client {
             base_url: self.base_url,
-            reqwest_client: client,
+            reqwest_client: client_builder.build(),
+            no_retry_reqwest_client: no_retry_client_builder.build(),
             poll_interval: self.poll_interval,
             max_poll_attempts: self.max_poll_attempts,
+            max_response_size: self.max_response_size,
         }
     }
 }
@@ -143,8 +195,13 @@ impl ClientBuilder {
 pub struct Client {
     pub(crate) base_url: Url,
     pub(crate) reqwest_client: ClientWithMiddleware,
+    /// Same as `reqwest_client`, without automatic retries. Used for
+    /// submissions that start costly work on Sourcify's side, where a retry
+    /// after a lost response would start that work again.
+    pub(crate) no_retry_reqwest_client: ClientWithMiddleware,
     pub(crate) poll_interval: Duration,
     pub(crate) max_poll_attempts: u32,
+    pub(crate) max_response_size: usize,
 }
 
 impl Default for Client {

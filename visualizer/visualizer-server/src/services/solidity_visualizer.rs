@@ -5,14 +5,55 @@ use crate::{
         solidity_visualizer_server::SolidityVisualizer, VisualizeContractsRequest,
         VisualizeResponse, VisualizeStorageRequest,
     },
+    settings::Sol2UmlSettings,
     types::{
         VisualizeContractsRequestWrapper, VisualizeResponseWrapper, VisualizeStorageRequestWrapper,
     },
 };
 use async_trait::async_trait;
+use std::{future::Future, time::Duration};
+use tokio::sync::Semaphore;
 
-#[derive(Default)]
-pub struct SolidityVisualizerService {}
+pub struct SolidityVisualizerService {
+    /// Bounds the number of sol2uml processes running at the same time.
+    sol2uml_slots: Semaphore,
+    /// Bounds how long one request may wait for a slot and run sol2uml.
+    timeout: Duration,
+}
+
+impl SolidityVisualizerService {
+    pub fn new(settings: &Sol2UmlSettings) -> Self {
+        Self {
+            sol2uml_slots: Semaphore::new(settings.max_concurrent_processes),
+            timeout: settings.timeout,
+        }
+    }
+
+    /// Runs `visualization` once a sol2uml slot is free, giving up after `timeout`.
+    ///
+    /// Giving up drops `visualization`, which kills its sol2uml process
+    /// (it is spawned with `kill_on_drop`) and removes its temporary directory.
+    // `tonic::Status` is what the service methods return anyway.
+    #[allow(clippy::result_large_err)]
+    async fn limited<F: Future>(&self, visualization: F) -> Result<F::Output, tonic::Status> {
+        tokio::time::timeout(self.timeout, async {
+            let _permit = self
+                .sol2uml_slots
+                .acquire()
+                .await
+                .expect("the semaphore is never closed");
+            visualization.await
+        })
+        .await
+        .map_err(|_| {
+            tracing::warn!(timeout = ?self.timeout, "visualization timed out");
+            tonic::Status::deadline_exceeded(format!(
+                "visualization did not finish within {}s",
+                self.timeout.as_secs()
+            ))
+        })
+    }
+}
 
 #[async_trait]
 impl SolidityVisualizer for SolidityVisualizerService {
@@ -22,7 +63,9 @@ impl SolidityVisualizer for SolidityVisualizerService {
         request: tonic::Request<VisualizeContractsRequest>,
     ) -> Result<tonic::Response<VisualizeResponse>, tonic::Status> {
         let request: VisualizeContractsRequestWrapper = request.into_inner().into();
-        let result = visualizer::visualize_contracts(request.try_into()?).await;
+        let result = self
+            .limited(visualizer::visualize_contracts(request.try_into()?))
+            .await?;
         result
             .map(|response| tonic::Response::new(VisualizeResponseWrapper::from(response).into()))
             .map_err(|error| match error {
@@ -41,7 +84,9 @@ impl SolidityVisualizer for SolidityVisualizerService {
         request: tonic::Request<VisualizeStorageRequest>,
     ) -> Result<tonic::Response<VisualizeResponse>, tonic::Status> {
         let request: VisualizeStorageRequestWrapper = request.into_inner().into();
-        let result = visualizer::visualize_storage(request.try_into()?).await;
+        let result = self
+            .limited(visualizer::visualize_storage(request.try_into()?))
+            .await?;
         result
             .map(|response| tonic::Response::new(VisualizeResponseWrapper::from(response).into()))
             .map_err(|error| match error {

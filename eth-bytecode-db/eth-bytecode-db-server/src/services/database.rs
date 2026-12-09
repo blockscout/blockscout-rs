@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: LicenseRef-Blockscout
 
+use super::SourcifyImporter;
 use crate::{
     proto::{
         database_server::Database, AllianceStats, BatchSearchEventDescriptionsRequest,
         BatchSearchEventDescriptionsResponse, BytecodeType, GetAllianceStatsRequest,
         SearchAllSourcesRequest, SearchAllSourcesResponse, SearchAllianceSourcesRequest,
         SearchEventDescriptionsRequest, SearchEventDescriptionsResponse, SearchSourcesRequest,
-        SearchSourcesResponse, SearchSourcifySourcesRequest, Source, VerifyResponse,
+        SearchSourcesResponse, SearchSourcifySourcesRequest, Source,
     },
-    types::{BytecodeTypeWrapper, EventDescriptionWrapper, SourceWrapper, VerifyResponseWrapper},
+    types::{BytecodeTypeWrapper, EventDescriptionWrapper, SourceWrapper},
 };
 use alloy_primitives::B256;
 use amplify::Wrapper;
@@ -18,7 +19,6 @@ use blockscout_service_launcher::database::ReadWriteRepo;
 use eth_bytecode_db::{
     search::{self},
     verification,
-    verification::sourcify_from_etherscan,
 };
 use std::{str::FromStr, sync::Arc};
 use tracing::instrument;
@@ -26,13 +26,19 @@ use tracing::instrument;
 pub struct DatabaseService {
     pub client: verification::Client,
     pub sourcify_client: sourcify::Client,
+    sourcify_importer: SourcifyImporter,
 }
 
 impl DatabaseService {
-    pub fn new_arc(client: verification::Client, sourcify_client: sourcify::Client) -> Self {
+    pub fn new_arc(
+        client: verification::Client,
+        sourcify_client: sourcify::Client,
+        sourcify_importer: SourcifyImporter,
+    ) -> Self {
         Self {
             client,
             sourcify_client,
+            sourcify_importer,
         }
     }
 }
@@ -180,30 +186,17 @@ impl Database for DatabaseService {
             .unwrap_or_default()
             .flatten();
 
-        // Importing contracts from etherscan may be quite expensive operation.
+        // Importing contracts into sourcify from etherscan may be quite expensive operation.
         // For that reason, we try to use that approach only if no other sources have been found.
         if !only_local
             && eth_bytecode_db_sources.is_empty()
             && alliance_sources.is_empty()
             && sourcify_source.is_none()
         {
-            tracing::info!(
-                contract_address = contract_address,
-                chain_id = chain_id,
-                "no sources have been found neither in eth-bytecode-db, nor in verifier-alliance, nor in sourcify.\
-                Trying to verify from etherscan"
-            );
-            let verification_request = sourcify_from_etherscan::VerificationRequest {
-                address: contract_address.clone(),
-                chain: chain_id.clone(),
-            };
-            let result =
-                sourcify_from_etherscan::verify(self.client.clone(), verification_request).await;
-
-            if let Ok(source) = result {
-                let response: VerifyResponse = VerifyResponseWrapper::ok(source).into();
-                sourcify_source = response.source;
-            }
+            sourcify_source = self
+                .sourcify_importer
+                .import(&chain_id, &contract_address)
+                .await;
         }
 
         let response = SearchAllSourcesResponse {
@@ -318,6 +311,8 @@ impl DatabaseService {
         chain_id: &str,
         contract_address: &str,
     ) -> Result<Option<Source>, tonic::Status> {
+        let chain_id = sourcify_chain_id(chain_id)
+            .ok_or_else(|| tonic::Status::invalid_argument("Invalid chain id"))?;
         let contract_address = DisplayBytes::from_str(contract_address)
             .map_err(|err| {
                 tonic::Status::invalid_argument(format!("Invalid contract address: {err}"))
@@ -326,7 +321,7 @@ impl DatabaseService {
 
         let sourcify_result = self
             .sourcify_client
-            .get_contract_v2(chain_id, contract_address)
+            .get_contract_v2(&chain_id, contract_address)
             .await
             .map_err(process_sourcify_error);
 
@@ -430,5 +425,50 @@ fn event_descriptions_to_search_response(
             .into_iter()
             .map(|event| EventDescriptionWrapper::from(event).into())
             .collect(),
+    }
+}
+
+/// Returns the canonical form of a decimal chain id, or `None` if `chain_id`
+/// is anything else. The chain id becomes a path segment of the Sourcify
+/// request URL, so only plain decimal ids may reach it.
+fn sourcify_chain_id(chain_id: &str) -> Option<String> {
+    let is_decimal = !chain_id.is_empty() && chain_id.bytes().all(|b| b.is_ascii_digit());
+    is_decimal
+        .then(|| u64::from_str(chain_id).ok())
+        .flatten()
+        .map(|chain_id| chain_id.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sourcify_chain_id;
+
+    #[test]
+    fn sourcify_chain_id_accepts_decimal_ids() {
+        for (input, expected) in [("1", "1"), ("11155111", "11155111"), ("007", "7")] {
+            assert_eq!(
+                Some(expected.to_string()),
+                sourcify_chain_id(input),
+                "input={input}"
+            );
+        }
+    }
+
+    #[test]
+    fn sourcify_chain_id_rejects_non_decimal_ids() {
+        for input in [
+            "",
+            "+1",
+            "-1",
+            "0x1",
+            "1/../../files",
+            "..",
+            "1?a=b",
+            "1#frag",
+            "1%2F",
+            "18446744073709551616",
+        ] {
+            assert_eq!(None, sourcify_chain_id(input), "input={input:?}");
+        }
     }
 }

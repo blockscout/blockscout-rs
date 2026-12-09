@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-Blockscout
 
 use crate::conversion::{
-    address_from_str_inner, event_sort_from_inner, order_direction_from_inner,
-    pagination_from_proto_by_fields, ConversionError,
+    address_from_str_inner, event_pagination_from_inner, event_sort_from_inner,
+    order_direction_from_inner, pagination_from_proto_by_fields, ConversionError,
 };
 use bens_logic::subgraph::{
     BatchResolveAddressNamesInput, GetAddressInput, GetDomainHistoryInput, GetDomainInput,
@@ -47,12 +47,14 @@ pub fn multichain_list_domain_events_from_proto(
 ) -> Result<GetDomainHistoryInput, ConversionError> {
     let order = order_direction_from_inner(proto.order());
     let sort = event_sort_from_inner(&proto.sort)?;
+    let pagination = event_pagination_from_inner(proto.page_size, proto.page_token)?;
     let input = GetDomainHistoryInput {
         name: proto.name,
         network_id: proto.chain_id,
         protocol_id: proto.protocol_id,
         order,
         sort,
+        pagination,
     };
     Ok(input)
 }

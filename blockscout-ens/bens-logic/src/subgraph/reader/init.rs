@@ -14,13 +14,36 @@ use anyhow::Context;
 use blockscout_service_launcher::database::ReadWriteRepo;
 use nonempty::NonEmpty;
 use sqlx::postgres::PgPool;
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio::sync::Semaphore;
 use tracing::instrument;
+
+/// Limits for the domain history endpoint, which fans out one Blockscout
+/// request per transaction on the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DomainHistoryLimits {
+    /// Deadline for one history request: database query plus Blockscout calls.
+    pub request_timeout: Duration,
+    /// History requests served at the same time. Requests above the limit are
+    /// rejected right away instead of queueing.
+    pub max_concurrent_requests: usize,
+}
+
+impl Default for DomainHistoryLimits {
+    fn default() -> Self {
+        Self {
+            request_timeout: Duration::from_secs(30),
+            max_concurrent_requests: 32,
+        }
+    }
+}
 
 pub struct SubgraphReader {
     pub(super) db: Arc<ReadWriteRepo>,
     pub(super) protocoler: Protocoler,
     pub(super) patcher: SubgraphPatcher,
+    pub(super) history_limits: DomainHistoryLimits,
+    pub(super) history_permits: Semaphore,
 }
 
 impl SubgraphReader {
@@ -88,11 +111,20 @@ impl SubgraphReader {
     }
 
     pub fn new(db: Arc<ReadWriteRepo>, protocoler: Protocoler, patcher: SubgraphPatcher) -> Self {
+        let history_limits = DomainHistoryLimits::default();
         Self {
             db,
             protocoler,
             patcher,
+            history_permits: Semaphore::new(history_limits.max_concurrent_requests),
+            history_limits,
         }
+    }
+
+    pub fn with_history_limits(mut self, limits: DomainHistoryLimits) -> Self {
+        self.history_permits = Semaphore::new(limits.max_concurrent_requests.max(1));
+        self.history_limits = limits;
+        self
     }
 
     /// Current read pool (`read_db()` each call — replica health / fallback).

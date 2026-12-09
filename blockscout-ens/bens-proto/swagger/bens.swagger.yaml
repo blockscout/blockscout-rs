@@ -238,6 +238,17 @@ paths:
             - ASC
             - DESC
           default: ORDER_UNSPECIFIED
+        - name: page_size
+          description: Optional. Max number of items in single response. Default is 50, max is 100
+          in: query
+          required: false
+          type: integer
+          format: int64
+        - name: page_token
+          description: Optional. Value of `.next_page_params.page_token` from previous response
+          in: query
+          required: false
+          type: string
       tags:
         - MultichainDomains
   /api/v1/domains:lookup:
@@ -540,6 +551,17 @@ paths:
           default: ORDER_UNSPECIFIED
         - name: protocol_id
           description: Protocol id of domain, default is first priority protocol on that chain
+          in: query
+          required: false
+          type: string
+        - name: page_size
+          description: Optional. Max number of items in single response. Default is 50, max is 100
+          in: query
+          required: false
+          type: integer
+          format: int64
+        - name: page_token
+          description: Optional. Value of `.next_page_params.page_token` from previous response
           in: query
           required: false
           type: string
@@ -866,6 +888,8 @@ definitions:
         items:
           type: object
           $ref: '#/definitions/v1DomainEvent'
+      next_page_params:
+        $ref: '#/definitions/v1Pagination'
   v1LookupAddressResponse:
     type: object
     properties:

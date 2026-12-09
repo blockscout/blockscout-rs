@@ -596,8 +596,9 @@ pub struct LimitsSettings {
 impl Default for LimitsSettings {
     fn default() -> Self {
         Self {
-            // ~500 years for days seems reasonable
-            requested_points_limit: 182500,
+            // 30 years of daily points: covers "all time" on the oldest chains
+            // while keeping a single response bounded
+            requested_points_limit: 10950,
         }
     }
 }

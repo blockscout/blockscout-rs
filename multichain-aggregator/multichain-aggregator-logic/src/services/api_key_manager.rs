@@ -21,7 +21,8 @@ impl ApiKeyManager {
 
     pub async fn validate_api_key(&self, api_key: ApiKey) -> Result<(), ApiKeyError> {
         let api_key =
-            api_keys::find_by_key_and_chain_id(&self.db, api_key.key, api_key.chain_id).await?;
+            api_keys::find_by_key_hash_and_chain_id(&self.db, api_key.hash(), api_key.chain_id)
+                .await?;
 
         match api_key {
             Some(_) => Ok(()),

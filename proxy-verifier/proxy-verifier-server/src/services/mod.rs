@@ -107,9 +107,10 @@ where
         list_compiler_versions(eth_bytecode_db_client, eth_bytecode_db_request)
             .await
             .map_err(|err| {
-                Status::internal(format!(
-                    "request to underlying eth-bytecode-db service failed: {err:#}"
-                ))
+                tracing::error!(
+                    "list compiler versions request to eth-bytecode-db failed: {err:#}"
+                );
+                Status::internal("request to underlying eth-bytecode-db service failed")
             })?;
 
     let evm_versions: Vec<_> = evm_versions.into_iter().map(Into::<String>::into).collect();

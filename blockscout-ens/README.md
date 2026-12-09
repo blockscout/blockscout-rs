@@ -15,10 +15,8 @@ Service is **multi-chain**, meaning that only one instance of `graph-node`, `pos
 | ens-subgraph        | Ethereum  | .eth  |      |
 | rns-subgraph        | Rootstock | .rsk  |      |
 | genome-subgraph     | Gnosis    | .gno  | SpaceID contracts |
-| bns-subgraph        | Base      | .base |      |
 | mode-subgraph       | Mode      | .mode | SpaceID contracts |
 | lightlink-subgraph  | Lightlink | .ll   | SpaceID contracts |
-| zns-subgraph        | Polygon   | .poly |      |
 | d3-connect-subgraph | Shibarium | .shib |      |
 | story-subgraph      | Story     | .ip   | SpaceID contracts |
 | gravity-subgraph    | Gravity   | .g    | SpaceID contracts |
@@ -40,7 +38,9 @@ Service is **multi-chain**, meaning that only one instance of `graph-node`, `pos
 | `BENS__TRACING__ENABLED`                         |                          |                                                               | `true`         |
 | `BENS__TRACING__FORMAT`                          |                          |                                                               | `default`      |
 | `BENS__SUBGRAPHS_READER__REFRESH_CACHE_DISABLED` |                          |                                                               | `false`        |
-| `BENS__SUBGRAPHS_READER__MAX_PROTOCOLS_FROM_USER_INPUT` |                    | max protocols per request when chain id is omitted; `null` disables the limit | `5`            |
+| `BENS__SUBGRAPHS_READER__MAX_PROTOCOLS_FROM_USER_INPUT` |                    | max protocols per request with an explicit protocol list and no chain id, or with `all_protocols`; `null` disables the limit | `32`           |
+| `BENS__SUBGRAPHS_READER__HISTORY_REQUEST_TIMEOUT` |                          | deadline in seconds for one domain history (events) request, Blockscout calls included | `30`           |
+| `BENS__SUBGRAPHS_READER__MAX_CONCURRENT_HISTORY_REQUESTS` |                 | domain history requests served at once; the rest get HTTP 429 | `32`           |
 | `BENS__REPLICA_DATABASE__CONNECT__URL`           | true                     | e.g. `postgresql://postgres:postgres@localhost:5433/postgres` |                |
 | `BENS__REPLICA_DATABASE__HEALTH_CHECK_INTERVAL`  |                          |                                                               | `10`           |
 | `BENS__REPLICA_DATABASE__MAX_LAG`                |                          |                                                               | `300`          |

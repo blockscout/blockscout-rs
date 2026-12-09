@@ -31,11 +31,12 @@ pub async fn verify(
         })?
         .into();
 
+    let chain_id = validate_chain_id(&request.chain)?;
     let (sources, metadata) = split_metadata_and_sources(request.files)?;
 
     let verified_contract = sourcify_client
         .lib_client()
-        .verify_via_metadata_v2(request.chain.as_str(), address, sources, metadata, None)
+        .verify_via_metadata_v2(&chain_id, address, sources, metadata, None)
         .await
         .map_err(error_handler::process_sourcify_error)?;
 
@@ -52,13 +53,28 @@ pub async fn verify_from_etherscan(
     sourcify_client: Arc<SourcifyApiClient>,
     request: VerifyFromEtherscanRequest,
 ) -> Result<Success, Error> {
+    let chain_id = validate_chain_id(&request.chain)?;
     let verified_contract = sourcify_client
         .lib_client()
-        .verify_from_etherscan_v2(request.chain.as_str(), request.address, None)
+        .verify_from_etherscan_v2(&chain_id, request.address, None)
         .await
         .map_err(error_handler::process_sourcify_error)?;
 
     Success::try_from(verified_contract)
+}
+
+/// Checks that `chain` is a decimal chain id and returns it in canonical form.
+///
+/// The chain id becomes a path segment of the Sourcify request URL, so
+/// anything other than digits (`/`, `..`, `?`, `#`, ...) must not reach it.
+fn validate_chain_id(chain: &str) -> Result<String, Error> {
+    let is_decimal = !chain.is_empty() && chain.bytes().all(|b| b.is_ascii_digit());
+    chain
+        .parse::<u64>()
+        .ok()
+        .filter(|_| is_decimal)
+        .map(|chain_id| chain_id.to_string())
+        .ok_or_else(|| Error::Validation(format!("invalid chain id '{chain}'")))
 }
 
 /// Splits the uploaded files into the Solidity metadata document and the
@@ -170,6 +186,128 @@ mod error_handler {
                 tracing::error!(target: "sourcify", "custom endpoint error: {err}");
                 E::handle(err)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_chain_id_accepts_decimal_ids() {
+        for (input, expected) in [
+            ("1", "1"),
+            ("11155111", "11155111"),
+            ("007", "7"),
+            ("18446744073709551615", "18446744073709551615"),
+        ] {
+            assert_eq!(expected, validate_chain_id(input).unwrap(), "input={input}");
+        }
+    }
+
+    #[test]
+    fn validate_chain_id_rejects_non_decimal_ids() {
+        for input in [
+            "",
+            "+1",
+            "-1",
+            " 1",
+            "1 ",
+            "0x1",
+            "1/../../files",
+            "..",
+            "1?a=b",
+            "1#frag",
+            "1%2F",
+            "//evil.example",
+            "18446744073709551616",
+        ] {
+            assert!(
+                matches!(validate_chain_id(input), Err(Error::Validation(_))),
+                "input={input:?}"
+            );
+        }
+    }
+
+    mod sourcify_requests {
+        use super::*;
+        use std::num::NonZeroU32;
+        use wiremock::{
+            matchers::{any, method, path_regex},
+            Mock, MockServer, ResponseTemplate,
+        };
+
+        fn client(server: &MockServer) -> Arc<SourcifyApiClient> {
+            let client = SourcifyApiClient::new(
+                server.uri().parse().unwrap(),
+                5,
+                NonZeroU32::new(1).unwrap(),
+                std::time::Duration::from_millis(10),
+                NonZeroU32::new(1).unwrap(),
+            )
+            .unwrap();
+            Arc::new(client)
+        }
+
+        fn etherscan_request(chain: &str) -> VerifyFromEtherscanRequest {
+            VerifyFromEtherscanRequest {
+                address: bytes::Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+                chain: chain.to_string(),
+            }
+        }
+
+        async fn requests_received(server: &MockServer) -> usize {
+            server.received_requests().await.unwrap().len()
+        }
+
+        #[tokio::test]
+        async fn redirect_to_another_host_is_not_followed() {
+            let sourcify = MockServer::start().await;
+            let foreign = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200))
+                .mount(&foreign)
+                .await;
+            Mock::given(method("POST"))
+                .and(path_regex("^/v2/verify/etherscan/1/"))
+                .respond_with(
+                    ResponseTemplate::new(302)
+                        .insert_header("Location", format!("{}/steal", foreign.uri()).as_str()),
+                )
+                .mount(&sourcify)
+                .await;
+
+            let result = verify_from_etherscan(client(&sourcify), etherscan_request("1")).await;
+
+            assert!(matches!(result, Err(Error::Internal(_))), "{result:?}");
+            assert_eq!(1, requests_received(&sourcify).await);
+            assert_eq!(0, requests_received(&foreign).await);
+        }
+
+        #[tokio::test]
+        async fn invalid_chain_id_is_not_sent_to_sourcify() {
+            let sourcify = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(500))
+                .mount(&sourcify)
+                .await;
+
+            let result =
+                verify_from_etherscan(client(&sourcify), etherscan_request("1/../../files/any"))
+                    .await;
+            assert!(matches!(result, Err(Error::Validation(_))), "{result:?}");
+
+            let metadata_request = VerificationRequest {
+                address: "0xdeadbeef".to_string(),
+                chain: "1?x=".to_string(),
+                files: BTreeMap::new(),
+                chosen_contract: None,
+            };
+            let result = verify(client(&sourcify), metadata_request).await;
+            assert!(matches!(result, Err(Error::Validation(_))), "{result:?}");
+
+            assert_eq!(0, requests_received(&sourcify).await);
         }
     }
 }

@@ -35,7 +35,7 @@ pub async fn init_server(db_url: String) -> Url {
 #[allow(dead_code)]
 pub async fn upsert_api_keys(db: &DatabaseConnection, api_keys: Vec<ApiKey>) -> Result<(), DbErr> {
     let api_keys = api_keys.into_iter().map(|k| entity::api_keys::ActiveModel {
-        key: Set(k.key),
+        key_hash: Set(k.hash()),
         chain_id: Set(k.chain_id),
         ..Default::default()
     });

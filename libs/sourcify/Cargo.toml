@@ -25,7 +25,7 @@ governor = "0.5.1"
 once_cell = "1.18.0"
 pretty_assertions = "1.3.0"
 reqwest-rate-limiter = { git = "https://github.com/blockscout/blockscout-rs", rev = "13ef4e8" }
-tokio = { version = "1.28.2", features = ["macros"]}
+tokio = { version = "1.28.2", features = ["macros", "net", "io-util", "rt-multi-thread"] }
 
 [features]
 default = ["tracing"]

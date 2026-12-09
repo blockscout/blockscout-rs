@@ -63,9 +63,12 @@ pub struct Sol2Uml {
 #[allow(unused)]
 impl Sol2Uml {
     pub fn new() -> Self {
-        Self {
-            command: Command::new("sol2uml"),
-        }
+        let mut command = Command::new("sol2uml");
+        // A cancelled request (client disconnect, server-side timeout) drops
+        // the `call` future; without this the child would keep running and
+        // burning CPU and memory with nobody waiting for its output.
+        command.kill_on_drop(true);
+        Self { command }
     }
 
     pub fn arg<S: AsRef<OsStr>>(&mut self, arg: S) -> &mut Self {

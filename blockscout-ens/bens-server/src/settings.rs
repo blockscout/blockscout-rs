@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-Blockscout
 
-use bens_logic::protocols::{AddressResolveTechnique, ProtocolMeta, ProtocolSpecific, Tld};
+use bens_logic::{
+    protocols::{AddressResolveTechnique, ProtocolMeta, ProtocolSpecific, Tld},
+    subgraph::DomainHistoryLimits,
+};
 use blockscout_service_launcher::{
     database::{
         DatabaseConnectOptionsSettings, DatabaseConnectSettings, DatabaseSettings,
@@ -49,10 +52,18 @@ pub struct SubgraphsReaderSettings {
     pub refresh_cache_schedule: String,
     #[serde(default)]
     pub refresh_cache_disabled: bool,
-    /// Maximum number of protocols a user may specify in a single protocol-scoped
-    /// request (chain id omitted). `None` disables the limit.
+    /// Maximum number of protocols a single request may cover when the caller picks them:
+    /// an explicit protocol list with the chain id omitted, or `all_protocols`.
+    /// `null` disables the limit.
     #[serde(default = "default_max_protocols_from_user_input")]
     pub max_protocols_from_user_input: Option<usize>,
+    /// Deadline in seconds for one domain history request, including the
+    /// Blockscout calls for the transactions on the page.
+    #[serde(default = "default_history_request_timeout")]
+    pub history_request_timeout: u64,
+    /// Domain history requests served at the same time; the rest get HTTP 429.
+    #[serde(default = "default_max_concurrent_history_requests")]
+    pub max_concurrent_history_requests: usize,
 }
 
 fn default_refresh_cache_schedule() -> String {
@@ -60,7 +71,15 @@ fn default_refresh_cache_schedule() -> String {
 }
 
 fn default_max_protocols_from_user_input() -> Option<usize> {
-    None
+    Some(32)
+}
+
+fn default_history_request_timeout() -> u64 {
+    DomainHistoryLimits::default().request_timeout.as_secs()
+}
+
+fn default_max_concurrent_history_requests() -> usize {
+    DomainHistoryLimits::default().max_concurrent_requests
 }
 
 impl Default for SubgraphsReaderSettings {
@@ -71,6 +90,8 @@ impl Default for SubgraphsReaderSettings {
             refresh_cache_schedule: default_refresh_cache_schedule(),
             refresh_cache_disabled: false,
             max_protocols_from_user_input: default_max_protocols_from_user_input(),
+            history_request_timeout: default_history_request_timeout(),
+            max_concurrent_history_requests: default_max_concurrent_history_requests(),
         }
     }
 }
@@ -111,6 +132,7 @@ pub struct NetworkSettings {
 #[serde(deny_unknown_fields, default)]
 pub struct BlockscoutSettings {
     pub url: Url,
+    /// Requests in flight to this Blockscout instance, shared by all BENS requests.
     #[serde(default = "default_max_concurrent_requests")]
     pub max_concurrent_requests: usize,
     #[serde(default = "default_blockscout_timeout")]

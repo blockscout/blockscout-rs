@@ -9,7 +9,8 @@ use crate::{
     protocols::{CleanName, DomainNameOnProtocol, ProtocolError, Protocoler},
     subgraph::{
         domain_tokens::extract_tokens_from_domain, reader::types::*,
-        resolve_addresses::resolve_addresses, sql, PaginatedList, Paginator, SubgraphReader,
+        resolve_addresses::resolve_addresses, sql, DomainEventCursor, PaginatedList, Paginator,
+        SubgraphReader,
     },
 };
 use alloy::primitives::{Address, TxHash};
@@ -17,7 +18,9 @@ use anyhow::{anyhow, Context};
 use nonempty::{nonempty, NonEmpty};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    future::Future,
     sync::Arc,
+    time::Duration,
 };
 use tracing::instrument;
 
@@ -31,6 +34,19 @@ lazy_static::lazy_static! {
 }
 
 const MAX_RESOLVE_ADDRESSES: usize = 100;
+
+/// Upper bound on the work one multi-protocol read may do: the SQL query with a branch per
+/// protocol, plus offchain resolution of names found by lookup (bounded on its own by the
+/// patcher's queue and resolution timeouts).
+const MULTI_PROTOCOL_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn with_read_timeout<T>(
+    fut: impl Future<Output = Result<T, SubgraphReadError>>,
+) -> Result<T, SubgraphReadError> {
+    tokio::time::timeout(MULTI_PROTOCOL_READ_TIMEOUT, fut)
+        .await
+        .map_err(|_| SubgraphReadError::Timeout(MULTI_PROTOCOL_READ_TIMEOUT))?
+}
 
 impl SubgraphReader {
     pub async fn get_domain(
@@ -85,32 +101,62 @@ impl SubgraphReader {
         }
     }
 
+    /// Returns one page of the domain history. Each transaction on the page costs
+    /// a Blockscout request (unless cached), so the page size bounds the upstream
+    /// requests of a single call, `history_limits` bounds its duration and the
+    /// number of such calls served at once.
     pub async fn get_domain_history(
         &self,
-        input: GetDomainHistoryInput,
-    ) -> Result<Vec<DomainEvent>, SubgraphReadError> {
+        mut input: GetDomainHistoryInput,
+    ) -> Result<PaginatedList<DomainEvent>, SubgraphReadError> {
         let protocol = self
             .protocoler
             .deployed_protocol_from_user_input(input.network_id, input.protocol_id.clone())?;
         let name = DomainNameOnProtocol::from_str(&input.name, protocol)?;
-        let domain_txns: Vec<DomainEventTransaction> = sql::find_transaction_events(
-            self.pg_pool(),
-            name.deployed_protocol.protocol,
-            &name.inner,
-            &input,
-        )
-        .await?;
-        let domain_events = self
-            .events_from_transactions(
-                name.deployed_protocol.deployment_network.network_id,
-                name.deployed_protocol
-                    .deployment_network
-                    .blockscout_client
-                    .clone(),
-                domain_txns,
+        input.pagination.page_size = input.pagination.page_size.max(1);
+
+        let _permit = self
+            .history_permits
+            .try_acquire()
+            .map_err(|_| SubgraphReadError::TooManyRequests)?;
+        let timeout = self.history_limits.request_timeout;
+        tokio::time::timeout(timeout, async {
+            let mut domain_txns: Vec<DomainEventTransaction> = sql::find_transaction_events(
+                self.pg_pool(),
+                name.deployed_protocol.protocol,
+                &name.inner,
+                &input,
+                timeout,
             )
             .await?;
-        Ok(domain_events)
+            let page_size = input.pagination.page_size as usize;
+            let next_page_token = if domain_txns.len() > page_size {
+                domain_txns.truncate(page_size);
+                domain_txns
+                    .last()
+                    .map(DomainEventCursor::from_transaction)
+                    .transpose()?
+                    .map(|cursor| cursor.to_string())
+            } else {
+                None
+            };
+            let items = self
+                .events_from_transactions(
+                    name.deployed_protocol.deployment_network.network_id,
+                    name.deployed_protocol
+                        .deployment_network
+                        .blockscout_client
+                        .clone(),
+                    domain_txns,
+                )
+                .await?;
+            Ok(PaginatedList {
+                items,
+                next_page_token,
+            })
+        })
+        .await
+        .map_err(|_| SubgraphReadError::Timeout(timeout))?
     }
 
     pub async fn lookup_domain_name(
@@ -137,19 +183,23 @@ impl SubgraphReader {
             sql::FindDomainsInput::Protocols(protocols.iter().map(|p| p.protocol).collect())
         };
 
-        if let sql::FindDomainsInput::Names(names) = &find_domains_input {
-            for name in names {
-                self.patcher
-                    .handle_user_domain_names(self.pg_pool_write(), name)
-                    .await?;
+        let domains = with_read_timeout(async {
+            if let sql::FindDomainsInput::Names(names) = &find_domains_input {
+                for name in names {
+                    self.patcher
+                        .handle_user_domain_names(self.pg_pool_write(), name)
+                        .await?;
+                }
             }
-        }
-        let domains = sql::find_domains(
-            self.pg_pool(),
-            find_domains_input.clone(),
-            input.only_active,
-            Some(&input.pagination),
-        )
+            let domains = sql::find_domains(
+                self.pg_pool(),
+                find_domains_input.clone(),
+                input.only_active,
+                Some(&input.pagination),
+            )
+            .await?;
+            Ok(domains)
+        })
         .await?
         .into_iter()
         .map(|domain| {
@@ -188,7 +238,10 @@ impl SubgraphReader {
             input.protocols.clone(),
             input.all_protocols,
         )?;
-        let domains = sql::find_resolved_addresses(self.pg_pool(), protocols, &input).await?;
+        let domains = with_read_timeout(async {
+            Ok(sql::find_resolved_addresses(self.pg_pool(), protocols, &input).await?)
+        })
+        .await?;
         let output = lookup_output_from_domains(domains, &self.protocoler)?;
         let paginated = input
             .pagination
@@ -209,10 +262,12 @@ impl SubgraphReader {
             input.protocols.clone(),
             input.all_protocols,
         )?;
-        let maybe_domain_name = resolve_addresses(self.pg_pool(), protocols, vec![input.address])
-            .await?
-            .into_iter()
-            .next();
+        let maybe_domain_name = with_read_timeout(async {
+            Ok(resolve_addresses(self.pg_pool(), protocols, vec![input.address]).await?)
+        })
+        .await?
+        .into_iter()
+        .next();
         if let Some(domain) = maybe_domain_name {
             let result = self
                 .get_domain(GetDomainInput {
@@ -252,14 +307,17 @@ impl SubgraphReader {
             self.protocoler
                 .protocols_from_user_input(network_id, protocols, all_protocols)?;
         let only_active = true;
-        let count = sql::count_domains_by_address(
-            self.pg_pool(),
-            protocols,
-            address,
-            only_active,
-            resolved_to,
-            owned_by,
-        )
+        let count = with_read_timeout(async {
+            Ok(sql::count_domains_by_address(
+                self.pg_pool(),
+                protocols,
+                address,
+                only_active,
+                resolved_to,
+                owned_by,
+            )
+            .await?)
+        })
         .await?;
         Ok(count)
     }
@@ -286,7 +344,10 @@ impl SubgraphReader {
         // remove duplicates
         let addresses = remove_addresses_from_batch(input.addresses);
         let addresses_len = addresses.len();
-        let result = resolve_addresses(self.pg_pool(), protocols, addresses).await?;
+        let result = with_read_timeout(async {
+            Ok(resolve_addresses(self.pg_pool(), protocols, addresses).await?)
+        })
+        .await?;
 
         let address_to_name: BTreeMap<Address, String> =
             iter_to_map(result.into_iter().filter_map(|d| {
@@ -419,7 +480,7 @@ mod tests {
     use super::*;
     use crate::{
         protocols::DomainNameOnProtocol,
-        subgraph::{sql, DomainPaginationInput},
+        subgraph::{sql, DomainEventPaginationInput, DomainPaginationInput, Order},
         test_utils::mocked_reader,
     };
     use alloy::primitives::Address;
@@ -827,9 +888,12 @@ mod tests {
                 sort: Default::default(),
                 order: Default::default(),
                 protocol_id: None,
+                pagination: Default::default(),
             })
             .await
             .expect("failed to get history");
+        assert_eq!(history.next_page_token, None);
+        let history = history.items;
 
         let expected_history = vec![
             DomainEvent {
@@ -900,6 +964,64 @@ mod tests {
             },
         ];
         assert_eq!(expected_history, history);
+    }
+
+    #[sqlx::test(migrations = "tests/migrations")]
+    async fn get_domain_history_paginates(pool: PgPool) {
+        let reader = mocked_reader(pool).await;
+        let history_input = |order, page_size, cursor| GetDomainHistoryInput {
+            network_id: Some(DEFAULT_CHAIN_ID),
+            name: "vitalik.eth".to_string(),
+            sort: Default::default(),
+            order,
+            protocol_id: None,
+            pagination: DomainEventPaginationInput { page_size, cursor },
+        };
+
+        for order in [Order::Asc, Order::Desc] {
+            let full = reader
+                .get_domain_history(history_input(order, 100, None))
+                .await
+                .expect("failed to get history");
+            assert_eq!(full.next_page_token, None);
+            assert!(full.items.len() > 2, "fixture must span several pages");
+
+            let mut paged = vec![];
+            let mut cursor = None;
+            let mut pages = 0;
+            loop {
+                let page = reader
+                    .get_domain_history(history_input(order, 2, cursor))
+                    .await
+                    .expect("failed to get history page");
+                assert!(page.items.len() <= 2);
+                pages += 1;
+                paged.extend(page.items);
+                match page.next_page_token {
+                    Some(token) => cursor = Some(token.parse().expect("valid token")),
+                    None => break,
+                }
+                assert!(pages <= full.items.len(), "pagination does not terminate");
+            }
+            assert_eq!(paged, full.items, "order {order}");
+        }
+    }
+
+    #[sqlx::test(migrations = "tests/migrations")]
+    async fn get_domain_history_rejects_over_concurrency_limit(pool: PgPool) {
+        let reader = mocked_reader(pool).await;
+        let _held = reader.history_permits.try_acquire_many(32).unwrap();
+        let result = reader
+            .get_domain_history(GetDomainHistoryInput {
+                network_id: Some(DEFAULT_CHAIN_ID),
+                name: "vitalik.eth".to_string(),
+                sort: Default::default(),
+                order: Default::default(),
+                protocol_id: None,
+                pagination: Default::default(),
+            })
+            .await;
+        assert!(matches!(result, Err(SubgraphReadError::TooManyRequests)));
     }
 
     #[sqlx::test(migrations = "tests/migrations")]

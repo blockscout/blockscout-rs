@@ -4,7 +4,10 @@ mod client;
 mod types;
 mod v2;
 
-pub use client::{Client, ClientBuilder, DEFAULT_MAX_POLL_ATTEMPTS, DEFAULT_POLL_INTERVAL};
+pub use client::{
+    Client, ClientBuilder, DEFAULT_MAX_POLL_ATTEMPTS, DEFAULT_MAX_REDIRECTS,
+    DEFAULT_MAX_RESPONSE_SIZE, DEFAULT_POLL_INTERVAL,
+};
 pub use types::{EmptyCustomError, MatchType, VerifyFromEtherscanError};
 pub use v2::{JobContract, JobError, VerificationJob, VerifiedContract};
 

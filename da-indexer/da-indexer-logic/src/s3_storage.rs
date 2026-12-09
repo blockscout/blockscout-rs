@@ -4,6 +4,7 @@ use crate::metrics;
 use anyhow::Context;
 use aws_credential_types::Credentials;
 use aws_sdk_s3::{self as s3, config::Region};
+use aws_smithy_http_client::tls;
 use base64::{prelude::BASE64_STANDARD, Engine};
 use futures::{stream::TryStreamExt, StreamExt};
 use serde::Deserialize;
@@ -36,6 +37,16 @@ pub struct S3Object {
     pub content: Vec<u8>,
 }
 
+/// HTTPS client on rustls with the `ring` provider. The SDK's default client
+/// would build `aws-lc-sys`, which dominates the build time.
+pub(crate) fn https_client() -> s3::config::SharedHttpClient {
+    aws_smithy_http_client::Builder::new()
+        .tls_provider(tls::Provider::Rustls(
+            tls::rustls_provider::CryptoMode::Ring,
+        ))
+        .build_https()
+}
+
 impl S3Storage {
     pub async fn new(settings: S3StorageSettings) -> anyhow::Result<Self> {
         let credentials =
@@ -45,6 +56,7 @@ impl S3Storage {
             .credentials_provider(credentials)
             .region(Region::new(""))
             .force_path_style(true) // required to use minio as underlying s3 storage provider
+            .http_client(https_client())
             .build();
         let client = s3::Client::from_conf(config);
 

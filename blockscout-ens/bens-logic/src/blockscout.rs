@@ -6,6 +6,7 @@ use futures::StreamExt;
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
 use reqwest_retry::{policies::ExponentialBackoff, RetryTransientMiddleware};
 use std::{collections::HashMap, fmt::Debug, sync::Arc};
+use tokio::sync::Semaphore;
 use tracing::instrument;
 
 #[derive(Debug, Clone)]
@@ -13,10 +14,14 @@ pub struct BlockscoutClient {
     url: url::Url,
     inner: ClientWithMiddleware,
     max_concurrent_requests: usize,
+    /// Caps upstream requests in flight to this Blockscout instance across all
+    /// callers, so concurrent BENS requests cannot multiply the load on it.
+    in_flight: Arc<Semaphore>,
 }
 
 impl BlockscoutClient {
     pub fn new(url: url::Url, max_concurrent_requests: usize, timeout_seconds: u64) -> Self {
+        let max_concurrent_requests = max_concurrent_requests.max(1);
         let retry_policy = ExponentialBackoff::builder().build_with_max_retries(3);
         let client = ClientBuilder::new(
             reqwest::Client::builder()
@@ -30,6 +35,7 @@ impl BlockscoutClient {
             url,
             inner: client,
             max_concurrent_requests,
+            in_flight: Arc::new(Semaphore::new(max_concurrent_requests)),
         }
     }
 
@@ -91,12 +97,20 @@ where
     result = true,
     time = 86_400, // 24 * 60 * 60 seconds
     size = 50_000,
-    sync_writes = true,
 )]
-pub async fn cached_transaction(
+/// Only successful lookups are cached (`Err` is not), so a failed concurrent
+/// fetch of the same transaction cannot overwrite a cached success.
+async fn cached_transaction(
     client: &BlockscoutClient,
     transaction_hash: &alloy::primitives::TxHash,
-) -> reqwest_middleware::Result<Response<Transaction>> {
+) -> Result<Transaction, UncachedResponse> {
+    // No `sync_writes` above: it would hold the cache-wide lock for the whole
+    // upstream request and serialize every cache miss of the service behind it.
+    let _permit = client
+        .in_flight
+        .acquire()
+        .await
+        .expect("semaphore is never closed");
     let response = client
         .inner
         .get(
@@ -107,7 +121,30 @@ pub async fn cached_transaction(
         )
         .send()
         .await?;
-    Response::try_from_reqwest_response(response).await
+    match Response::try_from_reqwest_response(response).await? {
+        Response::Ok(transaction) => Ok(transaction),
+        Response::NotFound(message) => Err(UncachedResponse::NotFound(message)),
+        Response::Error(message) => Err(UncachedResponse::Error(message)),
+    }
+}
+
+#[derive(Debug)]
+enum UncachedResponse {
+    Request(reqwest_middleware::Error),
+    NotFound(String),
+    Error(String),
+}
+
+impl From<reqwest_middleware::Error> for UncachedResponse {
+    fn from(e: reqwest_middleware::Error) -> Self {
+        Self::Request(e)
+    }
+}
+
+impl From<reqwest::Error> for UncachedResponse {
+    fn from(e: reqwest::Error) -> Self {
+        reqwest_middleware::Error::from(e).into()
+    }
 }
 
 impl BlockscoutClient {
@@ -116,7 +153,12 @@ impl BlockscoutClient {
         &self,
         transaction_hash: &alloy::primitives::TxHash,
     ) -> reqwest_middleware::Result<Response<Transaction>> {
-        cached_transaction(self, transaction_hash).await
+        match cached_transaction(self, transaction_hash).await {
+            Ok(transaction) => Ok(Response::Ok(transaction)),
+            Err(UncachedResponse::NotFound(message)) => Ok(Response::NotFound(message)),
+            Err(UncachedResponse::Error(message)) => Ok(Response::Error(message)),
+            Err(UncachedResponse::Request(e)) => Err(e),
+        }
     }
 
     pub async fn transactions_batch(
