@@ -1,6 +1,6 @@
 # ENVs — `config/op-interop`
 
-OP Stack native interop only, in three independent two-chain sets, each its own dependency set and bridge. The indexer reads `L2ToL2CrossDomainMessenger` messages between the two chains of a set, up to the `safe` block tag (fixed in code).
+OP Stack native interop only, in three independent two-chain sets, each its own dependency set and bridge. The indexer reads `L2ToL2CrossDomainMessenger` messages between the two chains of a set, up to the `safe` block tag (fixed in code). Every RPC must return `blockTimestamp` on the logs of `eth_getLogs`: the indexer reads no block headers, and a block whose logs lack it fails and stays unindexed until the RPC returns the field.
 
 - [Devnet set](#devnet-set): OP Labs `sepolia-devnet-4` (chain `420130019`) and `sepolia-devnet-5` (chain `420130020`), `bridge_id` `2004`. Lagoon is active; a test message was sent there, but it could not be executed on the destination. Superseded by the staging set: on 2026-12-01 neither RPC accepted connections.
 - [Demo set](#demo-set): OP Labs `interop-demo-0` (chain `420120232`) and `interop-demo-1` (chain `420120233`), `bridge_id` `2005`. Carries real traffic in both directions.

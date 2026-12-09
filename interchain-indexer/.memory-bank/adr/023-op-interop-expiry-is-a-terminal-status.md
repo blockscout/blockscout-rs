@@ -74,6 +74,15 @@ the channel that attaches late evidence to an already-stored message.
    write and is retried until it succeeds. Avalanche, AMB and xDai do not
    pass it and keep the window, where a lost entry leaves a message
    `initiated`.
+
+   *Amended 2026-12-09:* the hook first runs one maintenance cycle
+   (`MessageBuffer::run`), then `persist_hot`. Startup never loads
+   `pending_messages` on its own, so without the cycle a message that the last
+   catch-up batch made ready (its relay read earlier, its source last) waited
+   there for a later event of the same key, and a stop right after the
+   completion write left it unpublished for good. The completion write is
+   itself retried until it succeeds (`persist_catchup_complete`); before, one
+   failed write kept this gate closed for the destination until a restart.
 4. **The job writes through the buffer.** It puts a clock fact
    (`Message.clock_expiry`) into the existing entries with
    `alter_existing_durably` and runs one maintenance cycle. `lifecycle::status`
@@ -229,7 +238,16 @@ the channel that attaches late evidence to an already-stored message.
     the gotcha "A Checkpoint Certifies Scanning, Not Correctness". The
     stream's own completion mark (`persist_catchup_complete`) runs only after
     the last yielded batch is handled, so it does not race. The realtime
-    variant is closed by loading `F` before the failure totals;
+    variant is closed by loading `F` before the failure totals, but only
+    while the process runs. After a restart `F` starts at
+    `realtime_cursor − 1`. A stop between the maintenance commit that moved
+    the cursor past a failed destination block and that block's failure row
+    (or a `record` that exhausts its retries) leaves the relay in it neither
+    read nor recorded, and the job can later expire the delivered message
+    (*added 2026-12-09*). It is ADR-005's batch in flight; closing it needs a
+    frontier acknowledged after failure handling and a startup failure row for
+    the gap below the cursor. Repair: rescan both blocks of the message (gotcha
+    "A One-Sided Replay Of A Finalized OP Interop Message…");
   - a changed window applies to messages read afterwards;
   - on a database with old unrelayed messages, they all expire on the first
     tick after deployment;
@@ -287,7 +305,9 @@ the channel that attaches late evidence to an already-stored message.
 - `types.rs`: `test_message_clock_expiry_is_stored_only_when_it_proves_expiry`.
 - `indexer.rs`: `test_catchup_completion_keeps_a_hot_source_across_a_restart`,
   `test_catchup_completion_keeps_a_hot_relay_across_a_restart`,
+  `test_catchup_completion_publishes_a_message_its_last_batch_made_ready`,
   `test_a_refund_kept_by_the_version_check_reaches_an_expired_row`.
+- `log_stream.rs`: `test_persist_catchup_complete_retries_a_failed_write`.
 - `consolidation.rs`: `test_expired_and_relayed_branches`.
 - `lifecycle.rs`: `test_status_table_clock_expiry`,
   `test_status_table_onchain_expiry`.

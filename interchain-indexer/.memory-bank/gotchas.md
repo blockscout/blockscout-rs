@@ -3321,12 +3321,23 @@ only trace is the leftover `pending_messages` row. So a relay that was stored
 wrongly — typically unpaired, because the `cross_l2_inbox` version window was
 misconfigured and its `ExecutingMessage` resolved `WrongVersion` (a warning,
 not a failed block) — is **not** repaired by rescanning the destination range
-alone. To repair an OP interop message, rescan both of its blocks: the
-destination block and the source block
-(`protocol_metadata.op_interop.source.block_number` of the stored row). With
-both legs the entry consolidates, the one-level metadata merge adds the
-missing `executing_message` key, the ledger upsert adds the missing row, and
-the pending row is removed.
+alone. To repair an OP interop message:
+
+1. If a configured window caused it (a version boundary or `started_at_block`),
+   correct the configuration and restart the indexer first. The registry is
+   built from the configuration at startup and a rescan decodes with it, so a
+   rescan under the old configuration drops the same log again and still
+   reports success.
+2. Rescan both of its blocks: the destination block and the source block
+   (`protocol_metadata.op_interop.source.block_number` of the stored row).
+   With both legs the entry consolidates, the one-level metadata merge adds
+   the missing `executing_message` key, the ledger upsert adds the missing
+   row, and the pending row is removed.
+
+The same holds for a message that is already `expired` because its relay was
+missed: the terminal merge accepts `expired` → `completed`, but only an entry
+with both legs reaches it, so a destination-only rescan leaves the row
+`expired`.
 
 ## An OP Interop ETH Transfer Row Exists Only If The Source Block Was Ingested By A Build That Derives It
 
@@ -3451,9 +3462,15 @@ the last confirmed realtime range whose failures are recorded
 (`RangeProcessor::range_processed`). The RPC tag head would retract a leg whose
 confirming batch is not yet read or committed, and nodes of one pool can
 disagree about it. `confirmed_reach` is raised before a batch writes and the
-frontier after it, so `reach >= frontier`. Both start at `realtime_cursor - 1`,
-one block late after a restart (the safe side). Heights inside an open failed
-range are not swept until their retry succeeds. See ADR-022.
+frontier after it, so `reach >= frontier`. Both start at `realtime_cursor - 1`
+after a restart. That start is safe only if every block below the cursor was
+applied or recorded as failed. A stop between the maintenance commit that
+moved the cursor and the `record` of a failed block of the same batch (ADR-005's
+batch in flight) leaves an unrecorded failed block below it: the sweep can
+then retract a leg that block would have confirmed (a false `invalidated`),
+and the expiry gate can pass a relay that block held (a wrong `expired`).
+Neither is closed (ADR-022, ADR-023). Heights inside an open failed range are
+not swept until their retry succeeds. See ADR-022.
 
 ## The OP Overlay Never Writes At Or Below The Confirmed Reach
 
