@@ -19,6 +19,7 @@ use crate::{
         metrics::{LOG_STREAM_HEAD_BLOCK, LOG_STREAM_HEAD_UNAVAILABLE_TOTAL},
     },
     log_stream::log_stream_builder::{IsSet, IsUnset, SetEnableCatchup, SetEnableRealtime, State},
+    secret::sanitize_transport_error,
 };
 
 /// Which block the realtime stream treats as its head.
@@ -280,7 +281,7 @@ impl LogStream {
                     Err(e) => {
                         window = narrowed_width(window);
                         tracing::error!(
-                            err =? e,
+                            err = %sanitize_transport_error(&e),
                             bridge_id,
                             chain_id,
                             from_block,
@@ -321,6 +322,7 @@ impl LogStream {
                 chain_id,
                 genesis_block,
                 realtime_cursor_on_insert,
+                poll_interval,
             )
             .await;
 
@@ -388,7 +390,7 @@ impl LogStream {
                     }
                     Err(e) => {
                         tracing::error!(
-                            err =? e,
+                            err = %sanitize_transport_error(&e),
                             bridge_id,
                             chain_id,
                             head_tag = head_tag.as_str(),
@@ -443,7 +445,7 @@ impl LogStream {
                         // that the window is too dense: keep its width.
                         if is_get_logs_error_silent(&e) {
                             tracing::debug!(
-                                err =? e,
+                                err = %sanitize_transport_error(&e),
                                 bridge_id,
                                 chain_id,
                                 from_block,
@@ -453,7 +455,7 @@ impl LogStream {
                         } else {
                             window = narrowed_width(window);
                             tracing::error!(
-                                err =? e,
+                                err = %sanitize_transport_error(&e),
                                 bridge_id,
                                 chain_id,
                                 from_block,
@@ -536,12 +538,17 @@ pub(crate) fn is_get_logs_error_silent(err: &Error) -> bool {
 /// Persist that catchup has scanned down to `genesis_block`. Without this,
 /// `catchup_max_cursor` would remain at the last observed message and a
 /// restart would re-walk the empty range below it on every boot.
+///
+/// Retried every `poll_interval` until it succeeds: nothing else ever writes
+/// the completion while the process runs, and a consumer can wait on it (the
+/// OP expiry gate reads catch-up as incomplete until it lands).
 async fn persist_catchup_complete(
     db: Option<&InterchainDatabase>,
     bridge_id: Option<i32>,
     chain_id: Option<i64>,
     genesis_block: u64,
     realtime_cursor_on_insert: Option<u64>,
+    poll_interval: Duration,
 ) {
     let (Some(db), Some(bridge_id), Some(chain_id)) = (db, bridge_id, chain_id) else {
         tracing::warn!(
@@ -552,7 +559,7 @@ async fn persist_catchup_complete(
         return;
     };
 
-    if let Err(err) = db
+    while let Err(err) = db
         .mark_catchup_complete(
             bridge_id as u64,
             chain_id as u64,
@@ -567,8 +574,9 @@ async fn persist_catchup_complete(
             chain_id,
             genesis_block,
             realtime_cursor_on_insert,
-            "failed to persist catchup completion checkpoint"
+            "failed to persist catchup completion checkpoint, retrying"
         );
+        tokio::time::sleep(poll_interval).await;
     }
 }
 
@@ -1108,6 +1116,58 @@ mod tests {
             methods(&mock).iter().any(|method| method == "eth_getLogs"),
             "eth_getLogs was still called"
         );
+    }
+
+    /// A failed completion write is retried until it lands, not logged and
+    /// dropped: nothing else writes it while the process runs, and the OP
+    /// expiry gate waits on it.
+    #[tokio::test]
+    #[ignore = "needs database to run"]
+    async fn test_persist_catchup_complete_retries_a_failed_write() {
+        use sea_orm::ConnectionTrait;
+
+        let guard =
+            crate::test_utils::init_db("test_persist_catchup_complete_retries_a_failed_write")
+                .await;
+        crate::test_utils::mock_db::fill_mock_interchain_database(&guard.client()).await;
+        let db = InterchainDatabase::new(guard.client());
+        let rename = |from: &str, to: &str| format!("ALTER TABLE {from} RENAME TO {to}");
+
+        // Every write fails while the table is away.
+        guard
+            .client()
+            .execute_unprepared(&rename("indexer_checkpoints", "indexer_checkpoints_away"))
+            .await
+            .unwrap();
+        let write = tokio::spawn({
+            let db = db.clone();
+            async move {
+                persist_catchup_complete(
+                    Some(&db),
+                    Some(1),
+                    Some(1),
+                    11,
+                    Some(100),
+                    Duration::from_millis(10),
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!write.is_finished(), "the failed write is retried");
+
+        guard
+            .client()
+            .execute_unprepared(&rename("indexer_checkpoints_away", "indexer_checkpoints"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), write)
+            .await
+            .expect("the write lands once the table is back")
+            .unwrap();
+        let checkpoint = db.get_checkpoint(1, 1).await.unwrap().unwrap();
+        assert_eq!(checkpoint.catchup_max_cursor, 10);
+        assert_eq!(checkpoint.realtime_cursor, 100);
     }
 
     fn range_width((from, to): (u64, u64)) -> u64 {

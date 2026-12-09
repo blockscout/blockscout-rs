@@ -10,6 +10,7 @@ use alloy::rpc::types::Log;
 use crate::{
     indexer::metrics::LOG_STREAM_HEAD_BLOCK,
     log_stream::{HeadBlockTag, fetch_logs, is_get_logs_error_silent, resolve_head_block},
+    secret::sanitize_transport_error,
 };
 
 use super::{
@@ -102,7 +103,7 @@ pub(super) async fn tick(ctx: &RunContext, chain_id: i64, state: &mut OverlaySta
         }
         Err(err) => {
             tracing::warn!(
-                err = ?err,
+                err = %sanitize_transport_error(&err),
                 bridge_id,
                 chain_id,
                 "overlay could not resolve the latest block"
@@ -141,7 +142,7 @@ pub(super) async fn tick(ctx: &RunContext, chain_id: i64, state: &mut OverlaySta
                 }
                 Err(err) => {
                     tracing::warn!(
-                        err = ?err,
+                        err = %sanitize_transport_error(&err),
                         bridge_id,
                         chain_id,
                         confirmation_block_tag = tag.as_str(),
@@ -191,11 +192,11 @@ pub(super) async fn tick(ctx: &RunContext, chain_id: i64, state: &mut OverlaySta
         Err(err) => {
             if is_get_logs_error_silent(&err) {
                 tracing::debug!(
-                    err = ?err, bridge_id, chain_id, from, to,
+                    err = %sanitize_transport_error(&err), bridge_id, chain_id, from, to,
                     "overlay logs are not available at the reported latest block yet"
                 );
             } else {
-                tracing::warn!(err = ?err, bridge_id, chain_id, from, to, "overlay failed to fetch logs");
+                tracing::warn!(err = %sanitize_transport_error(&err), bridge_id, chain_id, from, to, "overlay failed to fetch logs");
             }
             count_error(ctx, chain_id, "fetch");
             return report;

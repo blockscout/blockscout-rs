@@ -128,24 +128,34 @@ impl ChainProgress {
     }
 }
 
-/// The catch-up completion hook of every OP stream: the buffer's hot entries
-/// go to `pending_messages` before the completion write, so a restart right
-/// after it loses no entry that only memory held. A lost source would leave
-/// its message `initiated` for good; a lost relay would let the clock job
-/// expire a delivered message.
+/// The catch-up completion hook of every OP stream. The completion write takes
+/// the catch-up cursor below every block of the scan, so a restart right after
+/// it re-reads none of them, and startup never loads `pending_messages` on its
+/// own. So the hook first runs one maintenance cycle, which publishes what the
+/// last batch made ready (a message whose relay was read earlier and whose
+/// source came last), then writes the remaining hot entries to
+/// `pending_messages`, where a later leg of the same key restores them. Without
+/// the cycle a ready message would wait there for an event that never comes;
+/// without the write a lost source would leave its message `initiated` for
+/// good, and a lost relay would let the clock job expire a delivered message.
 fn persist_hot_before_catchup_complete(
     buffer: &Arc<MessageBuffer<Message>>,
 ) -> CatchupCompleteHook {
     let buffer = buffer.clone();
     Arc::new(move || {
         let buffer = buffer.clone();
-        Box::pin(async move { buffer.persist_hot().await })
+        Box::pin(async move {
+            buffer.run().await?;
+            buffer.persist_hot().await
+        })
     })
 }
 
 /// The persisted `realtime_cursor − 1`, or 0 without a checkpoint. On a
-/// restart `realtime_cursor` is processed, so this is one block late, the
-/// safe side. On a first start the checkpoint was just seeded with
+/// restart `realtime_cursor` is processed, so this is one block late. It
+/// trusts every block below the cursor to be applied or recorded as failed,
+/// which a stop inside ADR-005's batch in flight breaks (ADR-023, not
+/// closed). On a first start the checkpoint was just seeded with
 /// `realtime_cursor` = the tag head, which realtime has not read yet, so
 /// the value is `head − 1`; the overlay's first tick starts above a freshly
 /// resolved tag head.
@@ -3505,13 +3515,16 @@ pub(super) mod tests {
 
     /// One chain's catch-up over `block` alone, with the OP completion hook,
     /// polled until the completion is written. Realtime has no safe head and
-    /// waits.
+    /// waits. `maintenance_before_hook` runs one maintenance cycle between the
+    /// batch and the hook, as the background task usually would; without it the
+    /// hook is the first to see the batch.
     async fn catch_up_one_block(
         db: &InterchainDatabase,
         ctx: &RunContext,
         chain_id: i64,
         block: u64,
         logs: Vec<Log>,
+        maintenance_before_hook: bool,
     ) {
         use futures::StreamExt;
 
@@ -3544,7 +3557,9 @@ pub(super) mod tests {
         let batch = stream.next().await.unwrap();
         assert_eq!(batch.direction, ScanDirection::Catchup);
         feed(ctx, chain_id, batch.logs).await;
-        ctx.buffer.run().await.unwrap();
+        if maintenance_before_hook {
+            ctx.buffer.run().await.unwrap();
+        }
         // Past the last catch-up yield: the hook and the completion write run.
         assert!(
             tokio::time::timeout(Duration::from_millis(300), stream.next())
@@ -3574,7 +3589,7 @@ pub(super) mod tests {
         let (_guard, db) = setup("op_catchup_completion_hot_source").await;
         let buffer = new_buffer(&db, Duration::from_secs(3600));
         let ctx = run_context(&db, buffer.clone());
-        catch_up_one_block(&db, &ctx, SOURCE, SOURCE_BLOCK, send_batch()).await;
+        catch_up_one_block(&db, &ctx, SOURCE, SOURCE_BLOCK, send_batch(), true).await;
         assert_eq!(
             message_0(&db).await.unwrap().status,
             MessageStatus::Initiated
@@ -3605,7 +3620,7 @@ pub(super) mod tests {
         let buffer = new_buffer(&db, Duration::from_secs(3600));
         let ctx = run_context(&db, buffer.clone());
         let relay_block = relay_logs()[0].block_number.unwrap();
-        catch_up_one_block(&db, &ctx, DESTINATION, relay_block, relay_logs()).await;
+        catch_up_one_block(&db, &ctx, DESTINATION, relay_block, relay_logs(), true).await;
         assert!(message_0(&db).await.is_none(), "no source, no row");
         assert_eq!(pending_count(&db).await, 1, "the hook persisted the relay");
         drop(ctx);
@@ -3615,6 +3630,29 @@ pub(super) mod tests {
         let ctx = run_context(&db, buffer.clone());
         feed(&ctx, SOURCE, send_batch()).await;
         buffer.run().await.unwrap();
+        assert_eq!(
+            message_0(&db).await.unwrap().status,
+            MessageStatus::Completed
+        );
+        assert_eq!(pending_count(&db).await, 0);
+    }
+
+    /// The source chain's last catch-up batch completes a message whose relay
+    /// was read earlier, and no maintenance runs before the completion hook.
+    /// The process then stops: no later event comes for the key and startup
+    /// does not load `pending_messages`, so the message must already be
+    /// published when the completion write lands.
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_catchup_completion_publishes_a_message_its_last_batch_made_ready() {
+        let (_guard, db) = setup("op_catchup_completion_ready_message").await;
+        let buffer = new_buffer(&db, Duration::from_secs(3600));
+        let ctx = run_context(&db, buffer.clone());
+        feed(&ctx, DESTINATION, relay_logs()).await;
+        catch_up_one_block(&db, &ctx, SOURCE, SOURCE_BLOCK, send_batch(), false).await;
+        drop(ctx);
+        drop(buffer);
+
         assert_eq!(
             message_0(&db).await.unwrap().status,
             MessageStatus::Completed
