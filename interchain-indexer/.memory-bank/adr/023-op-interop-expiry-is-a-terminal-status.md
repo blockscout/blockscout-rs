@@ -33,7 +33,10 @@ the channel that attaches late evidence to an already-stored message.
    `true` for it, so the upsert guard, the unsettled overwrite and eviction
    treat it as final with no further edit. It is not counted in stats:
    `finalized_message_stats_condition` admits only `completed` and, for AMB,
-   `failed`.
+   `failed`. *Amended 2026-12-09:* that gate covers the finalized-message
+   projection only. The `stats_chains` user counts have no status filter
+   except `invalidated`, so the users of an `expired` message count there
+   (ADR-022 decision 9).
 2. **The deadline is computed once, at ingestion.** `expiry_deadline` = the
    `SentMessage` block timestamp + `expiry_window_secs` (default 7 days, the
    protocol's `EXPIRY_WINDOW`). It is stored in the source leg of the buffer

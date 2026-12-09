@@ -33,8 +33,20 @@ bridge, but only a genuine `sendETH` message can ever be relayed.
 - `SendETH` and `RelayETH` are diagnostics only. They are paired by position
   inside the transaction, cross-checked against the payload, and surface as
   observations, `DestinationLeg.relay_eth` and the
-  `interchain_indexer_op_interop_eth_transfer_anomalies_total` counter. They
-  never create, suppress or change a transfer row.
+  `interchain_indexer_op_interop_eth_transfer_anomalies_total` counter. Their
+  pairing and cross-check never create, suppress or change a transfer row.
+  *Amended 2026-12-09:* their decoding is not diagnostic. A `SendETH` or
+  `RelayETH` log that matched a configured bridge contract and its topic but
+  does not decode fails the plan of its transaction, like any other OP interop
+  log that does not decode. That transaction applies none of its actions,
+  the message and its transfer row included
+  (`test_plan_transaction_truncated_send_eth_is_an_error_with_no_actions`).
+  Its blocks are a processing failure (ADR-018 decision 2): they land in
+  `indexer_failures` and are retried. The other transactions of the same
+  batch are applied as usual.
+  This is deliberate. A matched log of the pinned grammar that does not decode
+  points to a grammar or node fault, which a retry or an operator must see.
+  Skipping the event as a diagnostic would hide it.
 - The row is written from the first flush (`initiated`) and is identical after
   the relay. Stats count it exactly once, after the message is `completed`, by
   the unchanged projection (an OP message is countable only when completed).

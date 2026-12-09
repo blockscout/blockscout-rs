@@ -451,8 +451,9 @@ which rebuilds **both** tables from canonical messages and transfers in one
 transaction (ADR-009): a bridge-qualified, `MATERIALIZED` CTE per domain feeds
 both a global-distinct arm (unchanged `stats_chains` semantics) and a
 per-bridge-distinct arm (`stats_chains_by_bridge`). Neither table has a
-projection eligibility rule — all statuses count, there is no
-transfer-to-message finality join — and neither is affected by
+projection eligibility rule — every status counts except `invalidated`,
+whose messages and their transfers are excluded (ADR-022 decision 9), and
+there is no transfer-to-message finality join — and neither is affected by
 `IndexedChains::may_observe`; `IndexedChains` only supplies read-side
 candidate/visibility sets (`selected_configured_union`, `configured_union`),
 never a write-side filter here. See "Read-Time Filterability Constraints"

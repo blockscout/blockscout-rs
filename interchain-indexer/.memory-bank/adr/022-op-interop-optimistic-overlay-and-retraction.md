@@ -90,7 +90,19 @@ The runtime (overlay loop, frontier, setting) is described below.
    no-op, the entry is persisted again and flushed, then step 3).
 9. **Stats.** The gate is unchanged (only terminal values count, ADR-021);
    `stats_chains` user counts exclude `invalidated` messages and their
-   transfers (ADR-009).
+   transfers (ADR-009). *Amended 2026-12-09:* that is their only status
+   filter, the same on every protocol, where `initiated` and `failed`
+   messages count too. A provisional row (`pending_finality`, or `initiated`
+   with an unconfirmed source) counts until it resolves: the sender of a
+   retracted relay is real, and an unconfirmed source either confirms or
+   becomes `invalidated`. An `expired` message (ADR-023) counts for good:
+   - its sender on the source chain and its recipient on the destination
+     chain, where nothing arrived, in the message counts;
+   - the sender and recipient of its ETH transfer row, if it has one, in the
+     transfer counts.
+
+   The counts record the addresses that took part in a message, delivered or
+   not.
 
 ### Runtime
 
