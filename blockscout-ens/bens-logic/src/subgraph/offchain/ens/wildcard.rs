@@ -6,8 +6,8 @@ use crate::{
     protocols::{DomainNameOnProtocol, EnsLikeProtocol},
     subgraph::{
         self,
-        offchain::{offchain_resolution_to_resolve_result, ResolveResult},
-        sql, ResolverInSubgraph,
+        offchain::{offchain_resolution_to_resolve_result, OffchainResolution, ResolveResult},
+        ResolverInSubgraph,
     },
 };
 use alloy::primitives::Address;
@@ -23,14 +23,14 @@ pub async fn maybe_wildcard_resolution(
     db: &PgPool,
     from_user: &DomainNameOnProtocol<'_>,
     ens: &EnsLikeProtocol,
-) -> Option<ResolveResult> {
+) -> OffchainResolution {
     metrics::WILDCARD_RESOLVE_ATTEMPTS.inc();
     match try_wildcard_resolution(db, from_user, ens).await {
-        Ok(result) => {
-            if result.is_some() {
+        Ok(resolution) => {
+            if matches!(resolution, OffchainResolution::Resolved(_)) {
                 metrics::WILDCARD_RESOLVE_SUCCESS.inc();
             }
-            result
+            resolution
         }
         Err(err) => {
             tracing::error!(
@@ -38,102 +38,86 @@ pub async fn maybe_wildcard_resolution(
                 error = ?err,
                 "error while trying wildcard resolution"
             );
-            None
+            OffchainResolution::Unknown
         }
     }
 }
 
+/// With a custom registry, the registry alone picks the resolver: the index
+/// may lag behind it, and a resolver it no longer points to proves nothing,
+/// neither an answer nor a miss. Without one, the indexed resolver is used,
+/// and it cannot confirm a miss. Any error is returned as an error, never as
+/// a miss.
 #[instrument(level = "DEBUG", skip_all, fields(name = %from_user.inner.name()), ret)]
 async fn try_wildcard_resolution(
     db: &PgPool,
     from_user: &DomainNameOnProtocol<'_>,
     ens: &EnsLikeProtocol,
-) -> Result<Option<ResolveResult>, anyhow::Error> {
-    let Some(resolver_address) = any_resolver(db, from_user, ens).await? else {
-        return Ok(None);
-    };
-    let result = ccip_read::call_to_resolver(from_user, resolver_address)
-        .await
-        .context("resolve using ccip call")?;
-    if !result.addr.is_zero() {
-        let only_active = false;
-        let maybe_existing_domain_vid = sql::get_domain(db, from_user, only_active)
-            .await?
-            .map(|d| d.vid);
-        Ok(Some(offchain_resolution_to_resolve_result(
-            from_user,
-            result,
-            maybe_existing_domain_vid,
-        )))
-    } else {
-        Ok(None)
+) -> Result<OffchainResolution, anyhow::Error> {
+    if ens.registry_contract.is_some() {
+        let resolver = ccip_read::get_resolver(from_user, ens)
+            .await
+            .context("get resolver from registry")?;
+        if resolver.is_zero() {
+            return Ok(OffchainResolution::NotFound);
+        }
+        return Ok(match resolve_with(from_user, resolver).await? {
+            Some(result) => OffchainResolution::Resolved(Box::new(result)),
+            None => OffchainResolution::NotFound,
+        });
     }
-}
 
-#[instrument(level = "DEBUG", skip_all, fields(name = %from_user.inner.name()), ret)]
-async fn any_resolver(
-    db: &PgPool,
-    from_user: &DomainNameOnProtocol<'_>,
-    ens: &EnsLikeProtocol,
-) -> Result<Option<Address>, anyhow::Error> {
     let name_options = from_user
         .inner
         .iter_parents_with_self()
         .map(|name| DomainNameOnProtocol::new(name, from_user.deployed_protocol))
         .collect::<Vec<_>>();
-    // try to find resolver in db
-    let maybe_domain_with_resolver = any_resolver_in_db(db, name_options.clone()).await?;
-    if let Some(resolver) = maybe_domain_with_resolver {
-        return Ok(Some(resolver.resolver_address));
-    } else if ens.registry_contract.is_some() {
-        // try to find resolver on chain.
-        // if custom registry is set, we can try to find resolver in registry
-        if let Some(resolver_address) = any_resolver_rpc(name_options, ens).await {
-            return Ok(Some(resolver_address));
-        }
+    let Some(indexed) = any_resolver_in_db(db, &name_options).await? else {
+        return Ok(OffchainResolution::Unknown);
     };
-
-    Ok(None)
+    Ok(
+        match resolve_with(from_user, indexed.resolver_address).await? {
+            Some(result) => OffchainResolution::Resolved(Box::new(result)),
+            None => OffchainResolution::Unknown,
+        },
+    )
 }
 
-async fn any_resolver_rpc(
-    names: Vec<DomainNameOnProtocol<'_>>,
-    ens: &EnsLikeProtocol,
-) -> Option<Address> {
-    for name in names {
-        let resolver = ccip_read::get_resolver(&name, ens).await.ok()?;
-        if !resolver.is_zero() {
-            return Some(resolver);
-        }
-    }
-    None
+/// `None` when the resolver returns no address for the name.
+async fn resolve_with(
+    from_user: &DomainNameOnProtocol<'_>,
+    resolver: Address,
+) -> Result<Option<ResolveResult>, anyhow::Error> {
+    let result = ccip_read::call_to_resolver(from_user, resolver)
+        .await
+        .context("resolve using ccip call")?;
+    Ok((!result.addr.is_zero()).then(|| offchain_resolution_to_resolve_result(from_user, result)))
 }
 
+/// Looks only at resolvers graph-node indexed, see
+/// [`subgraph::sql::find_indexed_resolvers`].
 async fn any_resolver_in_db(
     db: &PgPool,
-    names: Vec<DomainNameOnProtocol<'_>>,
+    names: &[DomainNameOnProtocol<'_>],
 ) -> Result<Option<ResolverInSubgraph>, anyhow::Error> {
-    let found_parent_domains = {
-        let input = subgraph::sql::FindDomainsInput::Names(names.clone());
-        let only_active = false;
-        let pagination = None;
-        subgraph::sql::find_domains(db, input, only_active, pagination)
-            .await
-            .context("searching parents in db")?
+    let Some(first) = names.first() else {
+        return Ok(None);
     };
+    let ids = names
+        .iter()
+        .map(|name| name.inner.id().to_string())
+        .collect::<Vec<_>>();
+    let indexed = subgraph::sql::find_indexed_resolvers(db, first.deployed_protocol.protocol, &ids)
+        .await
+        .context("searching parents in db")?;
 
     for name in names {
-        let maybe_domain = found_parent_domains
+        let maybe_resolver = indexed
             .iter()
-            .find(|d| d.name.as_deref() == Some(name.inner.name()));
-        if let Some(domain) = maybe_domain {
-            let maybe_resolver = domain
-                .resolver
-                .as_ref()
-                .and_then(|r| ResolverInSubgraph::from_str(r).ok());
-            if let Some(resolver) = maybe_resolver {
-                return Ok(Some(resolver));
-            }
+            .filter(|(id, _)| id == name.inner.id())
+            .find_map(|(_, resolver)| ResolverInSubgraph::from_str(resolver).ok());
+        if let Some(resolver) = maybe_resolver {
+            return Ok(Some(resolver));
         }
     }
     Ok(None)

@@ -52,7 +52,6 @@ pub struct Domain {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CreationDomain {
-    pub vid: Option<i64>,
     pub id: String,
     pub name: Option<String>,
     pub resolved_address: Option<String>,
