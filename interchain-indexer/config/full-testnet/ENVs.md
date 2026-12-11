@@ -1,6 +1,6 @@
 # ENVs — `config/full-testnet`
 
-AMB/Omnibridge and the classic xDai bridge, both between Sepolia and Chiado. The AMB entry is identical to the testnet pair in `config/omnibridge` (`chains-testnet.json` / `bridges-testnet.json`); the xDai entry has no `config/omnibridge` counterpart.
+AMB/Omnibridge and the classic xDai bridge, both between Sepolia and Chiado, plus OP Stack native interop (Lagoon) between OP Sepolia and Unichain Sepolia. The AMB entry is identical to the testnet pair in `config/omnibridge` (`chains-testnet.json` / `bridges-testnet.json`); the xDai entry has no `config/omnibridge` counterpart. The OP interop chains and bridge are identical to the testnet set in `config/op-interop` (`chains-testnet.json` / `bridges-testnet.json`), whose [ENVs.md](../op-interop/ENVs.md#testnet-set) has the on-chain evidence behind them.
 
 Grammar, merge semantics, field reference and traps: [`config/ENVs.md`](../ENVs.md). Here — only this set's variables, with their actual values, in two interchangeable forms per entity: one JSON variable, or one variable per field.
 
@@ -10,16 +10,21 @@ Every block below stands alone. Copy a chain block to add that chain, a bridge b
 | --- | --- | --- |
 | `11155111` | Sepolia | `tenderly`, `ethpandaops` |
 | `10200` | Chiado | `gateway_archive`, `gnosis_official`, `ankr` |
+| `11155420` | OP Sepolia | `public` |
+| `1301` | Unichain Sepolia | `public` |
 
 | Bridge | Name | `type` / `indexer_type` | Contracts |
 | --- | --- | --- | --- |
 | `1001` | AMB/Omnibridge | `amb` / `amb` | 4 |
 | `1003` | xDai Bridge (testnet) | `xdai` / `xdai` | 3 |
+| `1004` | OP Interop (OP Sepolia/Unichain Sepolia) | `op_interop` / `op_interop` | 8 |
 
 | Cluster | `home_chain_id` | `bridge_ids` | Defined in |
 | --- | --- | --- | --- |
 | `sepolia` | `11155111` | all | `clusters.json` |
 | `chiado` | `10200` | `1001`, `1003` | `clusters.json` |
+| `op-sepolia` | `11155420` | `1004` | `clusters.json` |
+| `unichain-sepolia` | `1301` | `1004` | `clusters.json` |
 | `multichain` | — | all | `clusters.json` |
 
 ## Config files
@@ -30,9 +35,19 @@ INTERCHAIN_INDEXER__BRIDGES_CONFIG=config/full-testnet/bridges.json
 INTERCHAIN_INDEXER__CLUSTERS_CONFIG=config/full-testnet/clusters.json  # optional
 ```
 
-Without `INTERCHAIN_INDEXER__CLUSTERS_CONFIG` the `sepolia`, `chiado` and
-`multichain` clusters are not loaded; clusters then come only from the environment (see
-[Clusters](#clusters)).
+Without `INTERCHAIN_INDEXER__CLUSTERS_CONFIG` the `sepolia`, `chiado`,
+`op-sepolia`, `unichain-sepolia` and `multichain` clusters are not loaded;
+clusters then come only from the environment (see [Clusters](#clusters)).
+
+`INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__BATCH_SIZE` stays at its default
+`500`: Unichain Sepolia's RPC refuses an `eth_getLogs` range above 1000
+blocks, so do not raise it past `1000`.
+
+The public OP Sepolia and Unichain Sepolia RPCs enforce per-IP quotas per
+calendar minute (OP Sepolia: 300 calls; Unichain Sepolia: 1000 calls plus 100
+`eth_getLogs`). A deployment of this set and one of the `config/op-interop`
+testnet set behind the same egress IP share them. See the testnet set in
+`config/op-interop/ENVs.md` for the measured quotas and the indexer's load.
 
 ## Chains
 
@@ -76,6 +91,44 @@ INTERCHAIN_INDEXER_CHAINS__10200__RPCS__GATEWAY_ARCHIVE__URL=https://rpc.chiado.
 INTERCHAIN_INDEXER_CHAINS__10200__RPCS__GNOSIS_OFFICIAL__URL=https://rpc.chiadochain.net
 # rpc provider "ankr"
 INTERCHAIN_INDEXER_CHAINS__10200__RPCS__ANKR__URL=https://rpc.ankr.com/gnosis_testnet
+```
+
+### Chain `11155420` — OP Sepolia
+
+One variable:
+
+```bash
+INTERCHAIN_INDEXER_CHAINS__11155420='{"name":"OP Sepolia","icon":"https://blockscout-icons.s3.us-east-1.amazonaws.com/optimism.svg","explorer":{"url":"https://testnet-explorer.optimism.io"},"rpcs":[{"public":{"url":"https://sepolia.optimism.io","max_rps":5}}]}'
+```
+
+Field by field:
+
+```bash
+INTERCHAIN_INDEXER_CHAINS__11155420__NAME='OP Sepolia'
+INTERCHAIN_INDEXER_CHAINS__11155420__ICON=https://blockscout-icons.s3.us-east-1.amazonaws.com/optimism.svg
+INTERCHAIN_INDEXER_CHAINS__11155420__EXPLORER__URL=https://testnet-explorer.optimism.io
+# rpc provider "public"
+INTERCHAIN_INDEXER_CHAINS__11155420__RPCS__PUBLIC__URL=https://sepolia.optimism.io
+INTERCHAIN_INDEXER_CHAINS__11155420__RPCS__PUBLIC__MAX_RPS=5
+```
+
+### Chain `1301` — Unichain Sepolia
+
+One variable:
+
+```bash
+INTERCHAIN_INDEXER_CHAINS__1301='{"name":"Unichain Sepolia","icon":"https://blockscout-icons.s3.us-east-1.amazonaws.com/unichain.svg","explorer":{"url":"https://unichain-sepolia.blockscout.com"},"rpcs":[{"public":{"url":"https://sepolia.unichain.org","max_rps":5}}]}'
+```
+
+Field by field:
+
+```bash
+INTERCHAIN_INDEXER_CHAINS__1301__NAME='Unichain Sepolia'
+INTERCHAIN_INDEXER_CHAINS__1301__ICON=https://blockscout-icons.s3.us-east-1.amazonaws.com/unichain.svg
+INTERCHAIN_INDEXER_CHAINS__1301__EXPLORER__URL=https://unichain-sepolia.blockscout.com
+# rpc provider "public"
+INTERCHAIN_INDEXER_CHAINS__1301__RPCS__PUBLIC__URL=https://sepolia.unichain.org
+INTERCHAIN_INDEXER_CHAINS__1301__RPCS__PUBLIC__MAX_RPS=5
 ```
 
 ## Bridges
@@ -233,6 +286,80 @@ INTERCHAIN_INDEXER_BRIDGES__1003__CONTRACTS__10200__0xccA0Dc2A058884e62082312F09
 
 </details>
 
+### Bridge `1004` — OP Interop (OP Sepolia/Unichain Sepolia)
+
+OP Stack native interop between OP Sepolia and Unichain Sepolia, read from the
+`0x42…` predeploys; the events are pinned in code, so there is no `ABI`
+variable. `version` is this service's grammar revision, not an on-chain
+counter. `started_at_block` is each chain's Lagoon activation block. Kinds,
+addresses and the evidence for both blocks:
+[`config/op-interop/ENVs.md`](../op-interop/ENVs.md#testnet-set).
+
+`contracts` is replaced wholesale by the single-variable form, so a per-field
+override is the safer pinpoint change once the bridge already exists — use
+the field-by-field contract blocks below rather than re-supplying the whole
+bridge as JSON.
+
+```bash
+INTERCHAIN_INDEXER_BRIDGES__1004__NAME='OP Interop (OP Sepolia/Unichain Sepolia)'
+INTERCHAIN_INDEXER_BRIDGES__1004__TYPE=op_interop
+INTERCHAIN_INDEXER_BRIDGES__1004__INDEXER_TYPE=op_interop
+INTERCHAIN_INDEXER_BRIDGES__1004__ENABLED=true
+INTERCHAIN_INDEXER_BRIDGES__1004__API_URL=null
+INTERCHAIN_INDEXER_BRIDGES__1004__UI_URL=null
+INTERCHAIN_INDEXER_BRIDGES__1004__DOCS_URL='https://specs.optimism.io/interop/messaging.html'
+```
+
+#### Contracts of bridge `1004`
+
+```bash
+# chain 11155420 (OP Sepolia), CrossL2Inbox
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__11155420__0x4200000000000000000000000000000000000022__1__STARTED_AT_BLOCK=52557931
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__11155420__0x4200000000000000000000000000000000000022__1__KIND=cross_l2_inbox
+```
+
+```bash
+# chain 11155420 (OP Sepolia), L2ToL2CrossDomainMessenger
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__11155420__0x4200000000000000000000000000000000000023__1__STARTED_AT_BLOCK=52557931
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__11155420__0x4200000000000000000000000000000000000023__1__KIND=l2_to_l2_messenger
+```
+
+```bash
+# chain 11155420 (OP Sepolia), SuperchainETHBridge
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__11155420__0x4200000000000000000000000000000000000024__1__STARTED_AT_BLOCK=52557931
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__11155420__0x4200000000000000000000000000000000000024__1__KIND=superchain_eth_bridge
+```
+
+```bash
+# chain 11155420 (OP Sepolia), UndeliveredMessageExporter
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__11155420__0x4200000000000000000000000000000000000030__1__STARTED_AT_BLOCK=52557931
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__11155420__0x4200000000000000000000000000000000000030__1__KIND=undelivered_message_exporter
+```
+
+```bash
+# chain 1301 (Unichain Sepolia), CrossL2Inbox
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__1301__0x4200000000000000000000000000000000000022__1__STARTED_AT_BLOCK=70065973
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__1301__0x4200000000000000000000000000000000000022__1__KIND=cross_l2_inbox
+```
+
+```bash
+# chain 1301 (Unichain Sepolia), L2ToL2CrossDomainMessenger
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__1301__0x4200000000000000000000000000000000000023__1__STARTED_AT_BLOCK=70065973
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__1301__0x4200000000000000000000000000000000000023__1__KIND=l2_to_l2_messenger
+```
+
+```bash
+# chain 1301 (Unichain Sepolia), SuperchainETHBridge
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__1301__0x4200000000000000000000000000000000000024__1__STARTED_AT_BLOCK=70065973
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__1301__0x4200000000000000000000000000000000000024__1__KIND=superchain_eth_bridge
+```
+
+```bash
+# chain 1301 (Unichain Sepolia), UndeliveredMessageExporter
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__1301__0x4200000000000000000000000000000000000030__1__STARTED_AT_BLOCK=70065973
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__1301__0x4200000000000000000000000000000000000030__1__KIND=undelivered_message_exporter
+```
+
 ## Clusters
 
 Read API presets served under `/api/v1/clusters/<id>/…`. Field reference and
@@ -267,6 +394,32 @@ Field by field:
 INTERCHAIN_INDEXER_CLUSTERS__CHIADO__HOME_CHAIN_ID=10200
 INTERCHAIN_INDEXER_CLUSTERS__CHIADO__BRIDGE_IDS='[1001,1003]'
 ```
+
+### Clusters `op-sepolia` and `unichain-sepolia`
+
+One cluster per OP interop chain, each limited to bridge `1004`, the only
+bridge that indexes it. The ids contain `-`, which a shell cannot export in a
+variable name, so the entry and field forms (`…__OP-SEPOLIA`,
+`…__UNICHAIN-SEPOLIA__HOME_CHAIN_ID`) work only where the environment is set
+without a shell, such as Kubernetes. From a shell use the whole-array form,
+which patches both entries at once:
+
+```bash
+INTERCHAIN_INDEXER_CLUSTERS='[{"id":"op-sepolia","home_chain_id":11155420,"bridge_ids":[1004]},{"id":"unichain-sepolia","home_chain_id":1301,"bridge_ids":[1004]}]'
+```
+
+One variable per cluster (no shell):
+
+```bash
+INTERCHAIN_INDEXER_CLUSTERS__OP-SEPOLIA='{"home_chain_id":11155420,"bridge_ids":[1004]}'
+INTERCHAIN_INDEXER_CLUSTERS__UNICHAIN-SEPOLIA='{"home_chain_id":1301,"bridge_ids":[1004]}'
+```
+
+The `sepolia` cluster sets no `bridge_ids`, so its bridge and chain
+directories also list bridge `1004`, OP Sepolia and Unichain Sepolia, although
+no message of that bridge touches Sepolia (its message lists stay filtered by
+`home_chain_id`). The `ethereum` cluster of `config/full-mainnet` lists
+Avalanche ICTT the same way.
 
 ### Cluster `multichain`
 

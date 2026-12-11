@@ -1,10 +1,11 @@
 # ENVs — `config/op-interop`
 
-OP Stack native interop only, in three independent two-chain sets, each its own dependency set and bridge. The indexer reads `L2ToL2CrossDomainMessenger` messages between the two chains of a set, up to the `safe` block tag (fixed in code). Every RPC must return `blockTimestamp` on the logs of `eth_getLogs`: the indexer reads no block headers, and a block whose logs lack it fails and stays unindexed until the RPC returns the field.
+OP Stack native interop only, in four independent two-chain sets, each its own dependency set and bridge. The indexer reads `L2ToL2CrossDomainMessenger` messages between the two chains of a set, up to the `safe` block tag (fixed in code). Every RPC must return `blockTimestamp` on the logs of `eth_getLogs`: the indexer reads no block headers, and a block whose logs lack it fails and stays unindexed until the RPC returns the field.
 
 - [Devnet set](#devnet-set): OP Labs `sepolia-devnet-4` (chain `420130019`) and `sepolia-devnet-5` (chain `420130020`), `bridge_id` `2004`. Lagoon is active; a test message was sent there, but it could not be executed on the destination. Superseded by the staging set: on 2026-12-01 neither RPC accepted connections.
 - [Demo set](#demo-set): OP Labs `interop-demo-0` (chain `420120232`) and `interop-demo-1` (chain `420120233`), `bridge_id` `2005`. Carries real traffic in both directions.
 - [Staging set](#staging-set): OP Labs `op-int-0` (chain `420130023`) and `uni-int-0` (chain `420130024`), `bridge_id` `2006`. The OP and Unichain staging replicas that replace `sepolia-devnet-4/5`; heavy load-test traffic in both directions.
+- [Testnet set](#testnet-set): OP Sepolia (chain `11155420`) and Unichain Sepolia (chain `1301`), `bridge_id` `1004`. The first public Lagoon activation, on 2026-12-10. The same chains and bridge are also part of [`config/full-testnet`](../full-testnet/ENVs.md), with one cluster per chain.
 
 `sepolia-devnet-2`, `-3` and `-6` (chains `420130015`, `420130018`, `420130021`) have no set here on purpose. Lagoon activated on them on 2026-11-30, but they were not migrated into an interop set: each chain's dependency set is itself, and their `0x42…22`–`25` proxies have no implementation.
 
@@ -454,6 +455,183 @@ INTERCHAIN_INDEXER_BRIDGES__2006__CONTRACTS__420130024__0x4200000000000000000000
 # chain 420130024 (uni-int-0), UndeliveredMessageExporter
 INTERCHAIN_INDEXER_BRIDGES__2006__CONTRACTS__420130024__0x4200000000000000000000000000000000000030__1__STARTED_AT_BLOCK=1017085
 INTERCHAIN_INDEXER_BRIDGES__2006__CONTRACTS__420130024__0x4200000000000000000000000000000000000030__1__KIND=undelivered_message_exporter
+```
+
+## Testnet set
+
+| Chain | Name | RPC providers |
+| --- | --- | --- |
+| `11155420` | OP Sepolia | `public` |
+| `1301` | Unichain Sepolia | `public` |
+
+| Bridge | Name | `type` / `indexer_type` | Contracts |
+| --- | --- | --- | --- |
+| `1004` | OP Interop (OP Sepolia/Unichain Sepolia) | `op_interop` / `op_interop` | 8 |
+
+The superchain-registry (`superchain/configs/sepolia/op.toml`,
+`unichain.toml`) gives both chains `lagoon_time` `1796918401` (2026-12-10
+16:00:01 UTC) and lists exactly these two chains as the interop dependencies
+of each. Lagoon activated at block `52557931` on OP Sepolia (2 s blocks) and
+block `70065973` on Unichain Sepolia (1 s blocks), the first block where the
+interop proxies have an implementation. The predeploys report `CrossL2Inbox`
+1.1.0, `L2ToL2CrossDomainMessenger` 2.1.0, `SuperchainETHBridge` 2.0.0 and
+`UndeliveredMessageExporter` 1.0.0 (same implementations on both chains),
+which is exactly grammar `version` `1`.
+
+Both RPCs are op-reth and return `blockTimestamp` on `eth_getLogs`. The
+`eth_getLogs` range limit differs: 10000 blocks on OP Sepolia, 1000 on
+Unichain Sepolia. `BATCH_SIZE` applies to both chains, so it stays at the
+default `500`; do not raise it above `1000`. Lag at check time: `safe`
+~5 minutes, `finalized` ~25 minutes on both chains.
+
+Both endpoints sit behind `proxyd` and count calls per client IP in fixed
+one-minute windows that reset at the start of each calendar minute. Past the
+quota every call gets HTTP 429 with JSON-RPC `-32016` until the window
+resets; nothing trickles through. Measured 2026-12-11 from one IP:
+
+| Endpoint | Quota per minute |
+|---|---|
+| `https://sepolia.optimism.io` | 300 calls, all methods counted together |
+| `https://sepolia.unichain.org` | 1000 calls, plus a separate 100 `eth_getLogs` |
+
+The two endpoints do not share a budget. A caught-up chain at the default
+`PULL_INTERVAL_MS` `1000` makes, per minute, ~60 `eth_getBlockByNumber("safe")`,
+~60 overlay `eth_blockNumber`, ~60 pool health probes (`eth_blockNumber`,
+outside `max_rps`; see the gotcha "`max_rps` Does Not Cover The Pool's Health
+Probes"), one overlay `eth_getLogs` per new block (~30 on OP Sepolia, ~60 on
+Unichain Sepolia) and one realtime `eth_getLogs` per `safe` advance. That is
+~210 of OP Sepolia's 300 calls and ~60 of Unichain Sepolia's 100 `eth_getLogs`;
+a 12.75-hour stand run on these files drew no HTTP 429 on either chain. A
+catch-up adds up to 60 `eth_getLogs` a minute (one window per pull interval),
+so on Unichain Sepolia a catch-up longer than about 40 windows (~20000 blocks,
+~5.5 hours of chain) is expected to overrun the `eth_getLogs` quota; three
+429s in a row put the chain's only node into a 60 s cooldown, after which the
+window has reset. `max_rps` `5` is a per-second limiter and cannot express a
+per-minute or per-method quota: 5 a second is OP Sepolia's whole quota before
+the health probes. The quota is per egress IP, so two deployments that index
+these chains from one IP (for example this set and `config/full-testnet`)
+share it. OP Labs documents its public endpoints as rate limited and not meant
+for production: a production deployment should use a dedicated provider per
+chain, still one backend per chain.
+
+### Config files
+
+```bash
+INTERCHAIN_INDEXER__CHAINS_CONFIG=config/op-interop/chains-testnet.json
+INTERCHAIN_INDEXER__BRIDGES_CONFIG=config/op-interop/bridges-testnet.json
+```
+
+Start the service with exactly these two files; this set has no `just`
+recipe.
+
+### Chains
+
+#### Chain `11155420` — OP Sepolia
+
+One variable:
+
+```bash
+INTERCHAIN_INDEXER_CHAINS__11155420='{"name":"OP Sepolia","icon":"https://blockscout-icons.s3.us-east-1.amazonaws.com/optimism.svg","explorer":{"url":"https://testnet-explorer.optimism.io"},"rpcs":[{"public":{"url":"https://sepolia.optimism.io","max_rps":5}}]}'
+```
+
+Field by field:
+
+```bash
+INTERCHAIN_INDEXER_CHAINS__11155420__NAME='OP Sepolia'
+INTERCHAIN_INDEXER_CHAINS__11155420__ICON=https://blockscout-icons.s3.us-east-1.amazonaws.com/optimism.svg
+INTERCHAIN_INDEXER_CHAINS__11155420__EXPLORER__URL=https://testnet-explorer.optimism.io
+# rpc provider "public"
+INTERCHAIN_INDEXER_CHAINS__11155420__RPCS__PUBLIC__URL=https://sepolia.optimism.io
+INTERCHAIN_INDEXER_CHAINS__11155420__RPCS__PUBLIC__MAX_RPS=5
+```
+
+#### Chain `1301` — Unichain Sepolia
+
+One variable:
+
+```bash
+INTERCHAIN_INDEXER_CHAINS__1301='{"name":"Unichain Sepolia","icon":"https://blockscout-icons.s3.us-east-1.amazonaws.com/unichain.svg","explorer":{"url":"https://unichain-sepolia.blockscout.com"},"rpcs":[{"public":{"url":"https://sepolia.unichain.org","max_rps":5}}]}'
+```
+
+Field by field:
+
+```bash
+INTERCHAIN_INDEXER_CHAINS__1301__NAME='Unichain Sepolia'
+INTERCHAIN_INDEXER_CHAINS__1301__ICON=https://blockscout-icons.s3.us-east-1.amazonaws.com/unichain.svg
+INTERCHAIN_INDEXER_CHAINS__1301__EXPLORER__URL=https://unichain-sepolia.blockscout.com
+# rpc provider "public"
+INTERCHAIN_INDEXER_CHAINS__1301__RPCS__PUBLIC__URL=https://sepolia.unichain.org
+INTERCHAIN_INDEXER_CHAINS__1301__RPCS__PUBLIC__MAX_RPS=5
+```
+
+### Bridges
+
+#### Bridge `1004` — OP Interop (OP Sepolia/Unichain Sepolia)
+
+As for bridge `2004`, prefer the field-by-field contract blocks for a pinpoint
+change once the bridge exists.
+
+```bash
+INTERCHAIN_INDEXER_BRIDGES__1004__NAME='OP Interop (OP Sepolia/Unichain Sepolia)'
+INTERCHAIN_INDEXER_BRIDGES__1004__TYPE=op_interop
+INTERCHAIN_INDEXER_BRIDGES__1004__INDEXER_TYPE=op_interop
+INTERCHAIN_INDEXER_BRIDGES__1004__ENABLED=true
+INTERCHAIN_INDEXER_BRIDGES__1004__API_URL=null
+INTERCHAIN_INDEXER_BRIDGES__1004__UI_URL=null
+INTERCHAIN_INDEXER_BRIDGES__1004__DOCS_URL='https://specs.optimism.io/interop/messaging.html'
+```
+
+##### Contracts of bridge `1004`
+
+Same kinds, addresses and `version` as bridge `2004`; `started_at_block` is
+the activation block above.
+
+```bash
+# chain 11155420 (OP Sepolia), CrossL2Inbox
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__11155420__0x4200000000000000000000000000000000000022__1__STARTED_AT_BLOCK=52557931
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__11155420__0x4200000000000000000000000000000000000022__1__KIND=cross_l2_inbox
+```
+
+```bash
+# chain 11155420 (OP Sepolia), L2ToL2CrossDomainMessenger
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__11155420__0x4200000000000000000000000000000000000023__1__STARTED_AT_BLOCK=52557931
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__11155420__0x4200000000000000000000000000000000000023__1__KIND=l2_to_l2_messenger
+```
+
+```bash
+# chain 11155420 (OP Sepolia), SuperchainETHBridge
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__11155420__0x4200000000000000000000000000000000000024__1__STARTED_AT_BLOCK=52557931
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__11155420__0x4200000000000000000000000000000000000024__1__KIND=superchain_eth_bridge
+```
+
+```bash
+# chain 11155420 (OP Sepolia), UndeliveredMessageExporter
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__11155420__0x4200000000000000000000000000000000000030__1__STARTED_AT_BLOCK=52557931
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__11155420__0x4200000000000000000000000000000000000030__1__KIND=undelivered_message_exporter
+```
+
+```bash
+# chain 1301 (Unichain Sepolia), CrossL2Inbox
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__1301__0x4200000000000000000000000000000000000022__1__STARTED_AT_BLOCK=70065973
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__1301__0x4200000000000000000000000000000000000022__1__KIND=cross_l2_inbox
+```
+
+```bash
+# chain 1301 (Unichain Sepolia), L2ToL2CrossDomainMessenger
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__1301__0x4200000000000000000000000000000000000023__1__STARTED_AT_BLOCK=70065973
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__1301__0x4200000000000000000000000000000000000023__1__KIND=l2_to_l2_messenger
+```
+
+```bash
+# chain 1301 (Unichain Sepolia), SuperchainETHBridge
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__1301__0x4200000000000000000000000000000000000024__1__STARTED_AT_BLOCK=70065973
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__1301__0x4200000000000000000000000000000000000024__1__KIND=superchain_eth_bridge
+```
+
+```bash
+# chain 1301 (Unichain Sepolia), UndeliveredMessageExporter
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__1301__0x4200000000000000000000000000000000000030__1__STARTED_AT_BLOCK=70065973
+INTERCHAIN_INDEXER_BRIDGES__1004__CONTRACTS__1301__0x4200000000000000000000000000000000000030__1__KIND=undelivered_message_exporter
 ```
 
 ## Indexer settings

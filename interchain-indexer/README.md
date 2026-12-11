@@ -819,7 +819,7 @@ just new-migration <name>
     ```bash
     just generate-entities
     ```
-+ Run against the OP Labs interop staging pair (`op-int-0` / `uni-int-0`) with `just run-op-staging`. The devnet and demo sets in `config/op-interop/` have no recipe; their settings are in `config/op-interop/ENVs.md`.
++ Run against the OP Labs interop staging pair (`op-int-0` / `uni-int-0`) with `just run-op-staging`. The devnet, demo and testnet sets in `config/op-interop/` have no recipe; their settings are in `config/op-interop/ENVs.md`.
 + Now you ready to start API server! Just run it:
     ```
     just run

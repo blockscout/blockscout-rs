@@ -275,6 +275,63 @@ docs still describe them.
   still have no implementation (`version()` reverts `Proxy: implementation not
   initialized`) and no logs. superchain-ops `sep/127` says devnet-6 uses a
   custom gas token and so cannot join an interop set.
+- **[V] Update 2026-12-10, first public activation:** OP Sepolia (11155420,
+  2 s blocks) and Unichain Sepolia (1301, 1 s blocks) activated Lagoon at
+  `lagoon_time` 1796918401 (2026-12-10 16:00:01 UTC). superchain-registry
+  `superchain/configs/sepolia/op.toml` and `unichain.toml` list exactly these
+  two chains as `[interop.dependencies]` of each. Config set
+  `config/op-interop/*-testnet.json`, bridge `1004`. Checked 2026-12-10
+  ~17:40 UTC against every log at `0x42…22`–`0x42…30` from activation to head:
+  - Activation blocks 52557931 and 70065973: the first block with timestamp
+    ≥ `lagoon_time`, and the first where the EIP-1967 implementation slot of
+    `0x42…22`, `23`, `24`, `25` and `30` is non-zero. Implementations are the
+    same on both chains; `version()` is `CrossL2Inbox` 1.1.0,
+    `L2ToL2CrossDomainMessenger` 2.1.0, `SuperchainETHBridge` 2.0.0,
+    `ETHLiquidity` 2.0.0, `UndeliveredMessageExporter` 1.0.0 (grammar
+    `version` 1). The messenger's `expiryPeriod()` is 691200 s.
+  - Traffic in the first ~1.7 hours: OP Sepolia → Unichain Sepolia 49
+    `SentMessage`, 45 relayed; Unichain Sepolia → OP Sepolia 37 sent, 35
+    relayed; every `SentMessage` has a matching `SendETH`. Every
+    `ExecutingMessage` names the peer chain; 1 (OP Sepolia) and 2 (Unichain
+    Sepolia) have a non-messenger origin (pull reads, no relay in the
+    transaction). At most 5 interop logs per block. Every `topic0` matches the
+    pinned grammar.
+  - RPC (`https://sepolia.optimism.io`, `https://sepolia.unichain.org`):
+    both op-reth; `eth_getLogs` rows carry `blockHash`, `blockTimestamp` and
+    `removed`; `eth_getLogs` at most 10000 blocks on OP Sepolia (`-32614`) and
+    1000 on Unichain Sepolia (`-32602 block range greater than 1000 max`);
+    `optimism_*` not whitelisted. Lag at check time: `safe` 150 to 330 blocks
+    (~5 min), `finalized` ~25 min on both.
+  - **RPC quotas (measured 2026-12-11, open-loop probe from one IP):** both
+    endpoints are `proxyd` and count per client IP in fixed windows aligned
+    to the calendar minute; over quota every call is HTTP 429 / `-32016`
+    until `:00`, with no trickle. OP Sepolia: 300 calls a minute,
+    `eth_blockNumber`, `eth_getBlockByNumber` and `eth_getLogs` counted
+    together (150 + 150 mixed calls also stopped at 300). Unichain Sepolia:
+    1000 calls a minute, and `eth_getLogs` alone 100 a minute; 900
+    `eth_blockNumber` a minute next to the `eth_getLogs` quota drew no 429, so
+    `eth_getLogs` does not draw on the 1000. The two endpoints keep separate
+    budgets. The stand (below) then ran 12 h 45 min on the public RPCs with
+    no 429: 132 failed calls, all transport timeouts or connect errors from
+    the local network, plus 3 overlay `eth_getLogs` refused on Unichain
+    Sepolia with `-32602 block range extends beyond current head block` (the
+    load-balanced backend behind the one that answered `eth_blockNumber`; the
+    overlay keeps `next_from` and retried on the next tick).
+  - **Stand run (2026-12-10 18:16–18:30 UTC, empty DB, public RPCs, default
+    `BATCH_SIZE` 500):** catch-up from activation took 10 s (OP Sepolia) and
+    20 s (Unichain Sepolia), with no HTTP 429 and an empty `indexer_failures`.
+    Up to `safe` (52562289 / 70074691) the stand held exactly the on-chain
+    set: 96 `SentMessage` and 89 `RelayedMessage`, equal by (source chain,
+    nonce), direction and tx hash, and 96 ETH transfers whose amounts equal
+    `SendETH`. The 7 unrelayed sends (OP Sepolia nonces 0, 2, 3, 28, 49, 53;
+    Unichain Sepolia nonce 24) stay `initiated` until their 7-day deadline.
+    Live messages showed as `pending_finality` with both legs `provisional`
+    within seconds of the relay and turned `completed` once `safe` passed
+    both legs, 4.5 to 9.5 minutes later (`safe` moves in steps). The legacy
+    routes and the `op-sepolia`, `unichain-sepolia` and `multichain` clusters
+    returned the same messages. Four request timeouts hit both chains within
+    the same 18 s, so they are taken as a local network blip; none started a
+    cooldown.
 - **[V]** Explorers for the first pairs are Blockscout instances:
   `explorer.optimism.io`, `testnet-explorer.optimism.io`,
   `unichain.blockscout.com`, `unichain-sepolia.blockscout.com`.

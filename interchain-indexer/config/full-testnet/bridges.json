@@ -78,6 +78,74 @@
           "abi": "[{\"anonymous\":false,\"inputs\":[{\"indexed\":false,\"name\":\"recipient\",\"type\":\"address\"},{\"indexed\":false,\"name\":\"value\",\"type\":\"uint256\"},{\"indexed\":false,\"name\":\"nonce\",\"type\":\"bytes32\"},{\"indexed\":false,\"name\":\"token\",\"type\":\"address\"}],\"name\":\"UserRequestForSignature\",\"type\":\"event\"},{\"anonymous\":false,\"inputs\":[{\"indexed\":false,\"name\":\"recipient\",\"type\":\"address\"},{\"indexed\":false,\"name\":\"value\",\"type\":\"uint256\"},{\"indexed\":false,\"name\":\"nonce\",\"type\":\"bytes32\"}],\"name\":\"AffirmationCompleted\",\"type\":\"event\"},{\"anonymous\":false,\"inputs\":[{\"indexed\":true,\"name\":\"signer\",\"type\":\"address\"},{\"indexed\":false,\"name\":\"nonce\",\"type\":\"bytes32\"}],\"name\":\"SignedForAffirmation\",\"type\":\"event\"},{\"anonymous\":false,\"inputs\":[{\"indexed\":true,\"name\":\"signer\",\"type\":\"address\"},{\"indexed\":false,\"name\":\"messageHash\",\"type\":\"bytes32\"}],\"name\":\"SignedForUserRequest\",\"type\":\"event\"},{\"anonymous\":false,\"inputs\":[{\"indexed\":false,\"name\":\"authorityResponsibleForRelay\",\"type\":\"address\"},{\"indexed\":false,\"name\":\"messageHash\",\"type\":\"bytes32\"},{\"indexed\":false,\"name\":\"NumberOfCollectedSignatures\",\"type\":\"uint256\"}],\"name\":\"CollectedSignatures\",\"type\":\"event\"}]"
         }
       ]
+    },
+    {
+      "bridge_id": 1004,
+      "name": "OP Interop (OP Sepolia/Unichain Sepolia)",
+      "type": "op_interop",
+      "indexer_type": "op_interop",
+      "enabled": true,
+      "api_url": null,
+      "ui_url": null,
+      "docs_url": "https://specs.optimism.io/interop/messaging.html",
+      "contracts": [
+        {
+          "chain_id": 11155420,
+          "address": "0x4200000000000000000000000000000000000022",
+          "version": 1,
+          "started_at_block": 52557931,
+          "kind": "cross_l2_inbox"
+        },
+        {
+          "chain_id": 11155420,
+          "address": "0x4200000000000000000000000000000000000023",
+          "version": 1,
+          "started_at_block": 52557931,
+          "kind": "l2_to_l2_messenger"
+        },
+        {
+          "chain_id": 11155420,
+          "address": "0x4200000000000000000000000000000000000024",
+          "version": 1,
+          "started_at_block": 52557931,
+          "kind": "superchain_eth_bridge"
+        },
+        {
+          "chain_id": 11155420,
+          "address": "0x4200000000000000000000000000000000000030",
+          "version": 1,
+          "started_at_block": 52557931,
+          "kind": "undelivered_message_exporter"
+        },
+        {
+          "chain_id": 1301,
+          "address": "0x4200000000000000000000000000000000000022",
+          "version": 1,
+          "started_at_block": 70065973,
+          "kind": "cross_l2_inbox"
+        },
+        {
+          "chain_id": 1301,
+          "address": "0x4200000000000000000000000000000000000023",
+          "version": 1,
+          "started_at_block": 70065973,
+          "kind": "l2_to_l2_messenger"
+        },
+        {
+          "chain_id": 1301,
+          "address": "0x4200000000000000000000000000000000000024",
+          "version": 1,
+          "started_at_block": 70065973,
+          "kind": "superchain_eth_bridge"
+        },
+        {
+          "chain_id": 1301,
+          "address": "0x4200000000000000000000000000000000000030",
+          "version": 1,
+          "started_at_block": 70065973,
+          "kind": "undelivered_message_exporter"
+        }
+      ]
     }
 ]
   

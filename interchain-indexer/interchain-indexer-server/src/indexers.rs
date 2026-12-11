@@ -1178,7 +1178,8 @@ mod tests {
 
     /// A committed OP interop config set: both files load through the real
     /// loaders and plan one bridge to the given Lagoon activation floors
-    /// (`(chain_id, floor)`, in config order).
+    /// (`(chain_id, floor)`, in the chains file's order; the plans themselves
+    /// are compared regardless of order).
     fn assert_op_interop_config_plans_floors(set: &str, bridge_id: i32, floors: [(i64, u64); 2]) {
         let chains = crate::load_chains_from_file(repo_config_path(&format!(
             "config/op-interop/chains-{set}.json"
@@ -1201,16 +1202,16 @@ mod tests {
         assert_eq!(bridges[0].bridge_type, BridgeType::OpInterop);
         assert_eq!(bridges[0].indexer_type, IndexerType::OpInterop);
 
-        let plans = plan_bridge(&bridges[0]);
-        assert_eq!(
-            plans
-                .iter()
-                .map(|plan| (plan.chain_id, plan.start_block()))
-                .collect::<Vec<_>>(),
-            floors
-                .map(|(chain_id, floor)| (chain_id, Some(floor)))
-                .to_vec()
-        );
+        let mut planned = plan_bridge(&bridges[0])
+            .iter()
+            .map(|plan| (plan.chain_id, plan.start_block()))
+            .collect::<Vec<_>>();
+        planned.sort_unstable();
+        let mut expected_plans = floors
+            .map(|(chain_id, floor)| (chain_id, Some(floor)))
+            .to_vec();
+        expected_plans.sort_unstable();
+        assert_eq!(planned, expected_plans);
 
         let targets = enumerate_indexing_targets(&bridges);
         let mut pairs = targets
@@ -1218,12 +1219,11 @@ mod tests {
             .map(|target| (target.bridge_id, target.chain_id, target.start_block))
             .collect::<Vec<_>>();
         pairs.sort_unstable();
-        assert_eq!(
-            pairs,
-            floors
-                .map(|(chain_id, floor)| (bridge_id, chain_id, floor))
-                .to_vec()
-        );
+        let mut expected_pairs = floors
+            .map(|(chain_id, floor)| (bridge_id, chain_id, floor))
+            .to_vec();
+        expected_pairs.sort_unstable();
+        assert_eq!(pairs, expected_pairs);
     }
 
     #[test]
@@ -1242,6 +1242,52 @@ mod tests {
             2006,
             [(420130023, 509695), (420130024, 1017085)],
         );
+    }
+
+    #[test]
+    fn test_op_interop_testnet_config_loads_and_plans_floors() {
+        assert_op_interop_config_plans_floors(
+            "testnet",
+            1004,
+            [(11155420, 52557931), (1301, 70065973)],
+        );
+    }
+
+    /// `config/full-testnet` carries the OP interop testnet set verbatim:
+    /// the same bridge `1004` and the same two chain entries.
+    #[test]
+    fn test_full_testnet_carries_the_op_interop_testnet_set_unchanged() {
+        let load_bridges = |path: &str| {
+            crate::load_bridges_from_file(repo_config_path(path))
+                .unwrap_or_else(|e| panic!("{path} must load: {e:#}"))
+        };
+        let load_chains = |path: &str| {
+            crate::load_chains_from_file(repo_config_path(path))
+                .unwrap_or_else(|e| panic!("{path} must load: {e:#}"))
+        };
+
+        let op_bridges = load_bridges("config/op-interop/bridges-testnet.json");
+        let full_bridges = load_bridges("config/full-testnet/bridges.json");
+        assert_eq!(
+            full_bridges
+                .iter()
+                .filter(|bridge| bridge.bridge_id == 1004)
+                .collect::<Vec<_>>(),
+            op_bridges.iter().collect::<Vec<_>>()
+        );
+
+        let op_chains = load_chains("config/op-interop/chains-testnet.json");
+        let full_chains = load_chains("config/full-testnet/chains.json");
+        for chain in &op_chains {
+            assert_eq!(
+                full_chains
+                    .iter()
+                    .find(|full| full.chain_id == chain.chain_id),
+                Some(chain),
+                "chain {} must match config/op-interop/chains-testnet.json",
+                chain.chain_id
+            );
+        }
     }
 
     #[test]

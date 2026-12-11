@@ -37,5 +37,37 @@
                 }
             }
         ]
+    },
+    {
+        "chain_id": 11155420,
+        "name": "OP Sepolia",
+        "icon": "https://blockscout-icons.s3.us-east-1.amazonaws.com/optimism.svg",
+        "explorer": {
+            "url": "https://testnet-explorer.optimism.io"
+        },
+        "rpcs": [
+            {
+                "public": {
+                    "url": "https://sepolia.optimism.io",
+                    "max_rps": 5
+                }
+            }
+        ]
+    },
+    {
+        "chain_id": 1301,
+        "name": "Unichain Sepolia",
+        "icon": "https://blockscout-icons.s3.us-east-1.amazonaws.com/unichain.svg",
+        "explorer": {
+            "url": "https://unichain-sepolia.blockscout.com"
+        },
+        "rpcs": [
+            {
+                "public": {
+                    "url": "https://sepolia.unichain.org",
+                    "max_rps": 5
+                }
+            }
+        ]
     }
 ]

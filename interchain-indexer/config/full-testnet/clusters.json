@@ -9,6 +9,16 @@
     "bridge_ids": [1001, 1003]
   },
   {
+    "id": "op-sepolia",
+    "home_chain_id": 11155420,
+    "bridge_ids": [1004]
+  },
+  {
+    "id": "unichain-sepolia",
+    "home_chain_id": 1301,
+    "bridge_ids": [1004]
+  },
+  {
     "id": "multichain"
   }
 ]
