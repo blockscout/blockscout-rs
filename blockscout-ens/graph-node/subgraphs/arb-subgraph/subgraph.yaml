@@ -10,7 +10,7 @@ dataSources:
     source:
       abi: Registry
       address: "0x4a067EE58e73ac5E4a43722E008DFdf65B2bF348"
-      startBlock: 72086658
+      startBlock: 56550417
     mapping:
       kind: ethereum/events
       apiVersion: 0.0.6
@@ -37,7 +37,7 @@ dataSources:
     network: arb-mainnet
     source:
       abi: Resolver
-      startBlock: 72086658
+      startBlock: 56550417
     mapping:
       kind: ethereum/events
       apiVersion: 0.0.6
@@ -75,7 +75,7 @@ dataSources:
     source:
       abi: Base
       address: "0x5d482D501b369F5bA034DEC5c5fb7A50d2D6Ca20"
-      startBlock: 72086658
+      startBlock: 56550417
     mapping:
       kind: ethereum/events
       apiVersion: 0.0.6
@@ -103,6 +103,236 @@ dataSources:
       abi: RegistrarController
       address: "0xf2198DfDCEcfb67e6028Ac64D0890f2A99bB6975"
       startBlock: 72086658
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/RegistrarController.ts
+      entities:
+        - Registration
+      abis:
+        - name: RegistrarController
+          file: ./abis/RegistrarController.json
+      eventHandlers:
+        - event: NameRegistered(string,indexed bytes32,indexed
+            address,uint256,uint256,uint256)
+          handler: handleNameRegisteredByController
+        - event: NameRenewed(string,indexed bytes32,uint256,uint256)
+          handler: handleNameRenewedByController
+  - kind: ethereum/contract
+    name: LegacyRegistrarController1
+    network: arb-mainnet
+    source:
+      abi: RegistrarController
+      address: "0x9076563E92766160742c2a5490C6209E40858D3a"
+      startBlock: 56554142
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/RegistrarController.ts
+      entities:
+        - Registration
+      abis:
+        - name: RegistrarController
+          file: ./abis/RegistrarController.json
+      eventHandlers:
+        - event: NameRegistered(string,indexed bytes32,indexed
+            address,uint256,uint256,uint256)
+          handler: handleNameRegisteredByController
+        - event: NameRenewed(string,indexed bytes32,uint256,uint256)
+          handler: handleNameRenewedByController
+  - kind: ethereum/contract
+    name: LegacyRegistrarController2
+    network: arb-mainnet
+    source:
+      abi: RegistrarController
+      address: "0x37E2831E11Ad731882e181F5e9A9a2B58BDaDb2a"
+      startBlock: 62752868
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/RegistrarController.ts
+      entities:
+        - Registration
+      abis:
+        - name: RegistrarController
+          file: ./abis/RegistrarController.json
+      eventHandlers:
+        - event: NameRegistered(string,indexed bytes32,indexed
+            address,uint256,uint256,uint256)
+          handler: handleNameRegisteredByController
+        - event: NameRenewed(string,indexed bytes32,uint256,uint256)
+          handler: handleNameRenewedByController
+  - kind: ethereum/contract
+    name: LegacyRegistrarController3
+    network: arb-mainnet
+    source:
+      abi: RegistrarController
+      address: "0x2eD07e2D88AC4a35c8F04E469566a3314d889eF2"
+      startBlock: 65027486
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/RegistrarController.ts
+      entities:
+        - Registration
+      abis:
+        - name: RegistrarController
+          file: ./abis/RegistrarController.json
+      eventHandlers:
+        - event: NameRegistered(string,indexed bytes32,indexed
+            address,uint256,uint256,uint256)
+          handler: handleNameRegisteredByController
+        - event: NameRenewed(string,indexed bytes32,uint256,uint256)
+          handler: handleNameRenewedByController
+  - kind: ethereum/contract
+    name: LegacyRegistrarController4
+    network: arb-mainnet
+    source:
+      abi: RegistrarController
+      address: "0xa51FE2CaC39b1AAee8c0C261dDd05cc996d2ea1B"
+      startBlock: 67293598
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/RegistrarController.ts
+      entities:
+        - Registration
+      abis:
+        - name: RegistrarController
+          file: ./abis/RegistrarController.json
+      eventHandlers:
+        - event: NameRegistered(string,indexed bytes32,indexed
+            address,uint256,uint256,uint256)
+          handler: handleNameRegisteredByController
+        - event: NameRenewed(string,indexed bytes32,uint256,uint256)
+          handler: handleNameRenewedByController
+  - kind: ethereum/contract
+    name: LegacyRegistrarController5
+    network: arb-mainnet
+    source:
+      abi: RegistrarController
+      address: "0xB7dA95Ec908Cba7587b2243CA45D5A2Fa92cE618"
+      startBlock: 71095078
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/RegistrarController.ts
+      entities:
+        - Registration
+      abis:
+        - name: RegistrarController
+          file: ./abis/RegistrarController.json
+      eventHandlers:
+        - event: NameRegistered(string,indexed bytes32,indexed
+            address,uint256,uint256,uint256)
+          handler: handleNameRegisteredByController
+        - event: NameRenewed(string,indexed bytes32,uint256,uint256)
+          handler: handleNameRenewedByController
+  - kind: ethereum/contract
+    name: LegacyRegistrarController6
+    network: arb-mainnet
+    source:
+      abi: RegistrarController
+      address: "0x3f20e8A2b6990C1712717f5Dea8C532952bE6c90"
+      startBlock: 74528416
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/RegistrarController.ts
+      entities:
+        - Registration
+      abis:
+        - name: RegistrarController
+          file: ./abis/RegistrarController.json
+      eventHandlers:
+        - event: NameRegistered(string,indexed bytes32,indexed
+            address,uint256,uint256,uint256)
+          handler: handleNameRegisteredByController
+        - event: NameRenewed(string,indexed bytes32,uint256,uint256)
+          handler: handleNameRenewedByController
+  - kind: ethereum/contract
+    name: LegacyRegistrarController7
+    network: arb-mainnet
+    source:
+      abi: RegistrarController
+      address: "0x816592127416b55F8D1E98F1c569f60c59bf907f"
+      startBlock: 96283465
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/RegistrarController.ts
+      entities:
+        - Registration
+      abis:
+        - name: RegistrarController
+          file: ./abis/RegistrarController.json
+      eventHandlers:
+        - event: NameRegistered(string,indexed bytes32,indexed
+            address,uint256,uint256,uint256)
+          handler: handleNameRegisteredByController
+        - event: NameRenewed(string,indexed bytes32,uint256,uint256)
+          handler: handleNameRenewedByController
+  - kind: ethereum/contract
+    name: LegacyRegistrarController8
+    network: arb-mainnet
+    source:
+      abi: RegistrarController
+      address: "0x7dc5101111a607c49C5D2bA6C36D5b331B5D1C7D"
+      startBlock: 124420182
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/RegistrarController.ts
+      entities:
+        - Registration
+      abis:
+        - name: RegistrarController
+          file: ./abis/RegistrarController.json
+      eventHandlers:
+        - event: NameRegistered(string,indexed bytes32,indexed
+            address,uint256,uint256,uint256)
+          handler: handleNameRegisteredByController
+        - event: NameRenewed(string,indexed bytes32,uint256,uint256)
+          handler: handleNameRenewedByController
+  - kind: ethereum/contract
+    name: LegacyRegistrarController9
+    network: arb-mainnet
+    source:
+      abi: RegistrarController
+      address: "0x36bDa80739B6cF725a324454fB060Fe963348d2B"
+      startBlock: 146605358
+    mapping:
+      kind: ethereum/events
+      apiVersion: 0.0.6
+      language: wasm/assemblyscript
+      file: ./src/RegistrarController.ts
+      entities:
+        - Registration
+      abis:
+        - name: RegistrarController
+          file: ./abis/RegistrarController.json
+      eventHandlers:
+        - event: NameRegistered(string,indexed bytes32,indexed
+            address,uint256,uint256,uint256)
+          handler: handleNameRegisteredByController
+        - event: NameRenewed(string,indexed bytes32,uint256,uint256)
+          handler: handleNameRenewedByController
+  - kind: ethereum/contract
+    name: LegacyRegistrarController10
+    network: arb-mainnet
+    source:
+      abi: RegistrarController
+      address: "0x6f4b79a1618498F0F273dDE939be1DD16Ea7b4f5"
+      startBlock: 178290936
     mapping:
       kind: ethereum/events
       apiVersion: 0.0.6

@@ -105,8 +105,9 @@ def deploy_subgraph(protocol, args):
     try:
         original_contents = process_files(subgraph_path, network)
         exec_on_shell(f'yarn --cwd {subgraph_path} build')
-        exec_on_shell(f'yarn --cwd {subgraph_path} graph create --node {graph_node_url} {subgraph_name}')
 
+        # Confirm before `graph create`: it registers the subgraph name right away, so
+        # aborting after it would leave a name with no deployment on the graph node.
         if args.prod:
             if args.yes:
                 inpt = 'y'
@@ -115,6 +116,7 @@ def deploy_subgraph(protocol, args):
             if inpt.lower() != 'y':
                 return error('Aborted deployment')
 
+        exec_on_shell(f'yarn --cwd {subgraph_path} graph create --node {graph_node_url} {subgraph_name}')
         exec_on_shell(
             f'yarn --cwd {subgraph_path} graph deploy --node {graph_node_url} --ipfs {ipfs_url} {subgraph_name} --network {network} --version-label {version}'
         )
