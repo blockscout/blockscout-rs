@@ -20,7 +20,7 @@ use alloy::{
         http::{
             Http,
             reqwest::{
-                Client, Url,
+                Client, ClientBuilder, Url,
                 header::{HeaderMap, HeaderName, HeaderValue},
             },
         },
@@ -113,14 +113,25 @@ impl Default for NodeDefaultSettings {
     }
 }
 
+/// Builder of every RPC HTTP client. alloy's `reqwest` 0.13 comes with default
+/// features off, so it has TLS only through alloy's `reqwest-native-tls` feature.
+/// Without TLS an `https` RPC fails at runtime: behind an HTTP proxy the request
+/// goes out in plain text and loops on the node's redirect to `https`.
+/// `tls_backend_native` exists only with that feature, so dropping it breaks the
+/// build here instead.
+fn rpc_client_builder() -> ClientBuilder {
+    Client::builder()
+        .timeout(RPC_HTTP_TIMEOUT)
+        .tls_backend_native()
+}
+
 /// Build a provider backed by real HTTP transports and the layered failover stack.
 pub fn build_layered_http_provider(
     node_cfgs: Vec<NodeConfig>,
     cfg: PoolConfig,
 ) -> Result<DynProvider<Ethereum>> {
     let mut transports = Vec::with_capacity(node_cfgs.len());
-    let shared_client = Client::builder()
-        .timeout(RPC_HTTP_TIMEOUT)
+    let shared_client = rpc_client_builder()
         .build()
         .context("failed to build RPC HTTP client")?;
 
@@ -135,8 +146,7 @@ pub fn build_layered_http_provider(
         // connection pooling anyway — a per-node client costs almost nothing.
         let client = match &node.credential_header {
             None => shared_client.clone(),
-            Some(credential) => Client::builder()
-                .timeout(RPC_HTTP_TIMEOUT)
+            Some(credential) => rpc_client_builder()
                 .default_headers(credential_header_map(credential)?)
                 .build()
                 .context("failed to build RPC HTTP client with credential header")?,

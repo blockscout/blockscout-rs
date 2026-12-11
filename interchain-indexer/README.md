@@ -151,6 +151,25 @@ For `type: "xdai"`, `version` is the value `EternalStorageProxy.version()` retur
 
 For the same bridge type, `started_at_block` is also an **identity epoch floor**, and the service refuses to start a window beneath its deployment's floor. Below the floor the same `topic0`s carry a source transaction hash in the `bytes32` field rather than a nonce, with no on-chain signal, so identities would be silently wrong. The floors are per deployment and live in `version.rs` beside the grammar; `.memory-bank/research/xdai-bridge-protocol-and-indexing-fit.md` and `…-testnet-deployment-fit.md` carry the on-chain evidence for each. Raising a window above its floor is legal and simply indexes less history; lowering it below is rejected.
 
+#### OP interop: one bridge per dependency set, and `kind` replaces the ABI
+
+For `type: "op_interop"` (OP Stack native interop, the Lagoon hardfork) one bridge covers one dependency set. Each chain has four contract entries: `kind: "cross_l2_inbox"` at `0x4200000000000000000000000000000000000022`, `kind: "l2_to_l2_messenger"` at `0x4200000000000000000000000000000000000023`, `kind: "superchain_eth_bridge"` at `0x4200000000000000000000000000000000000024` and `kind: "undelivered_message_exporter"` at `0x4200000000000000000000000000000000000030`. The address must be exactly that predeploy. `version` is this service's grammar revision, not an on-chain counter: `1` is `CrossL2Inbox` 1.1.0 / `L2ToL2CrossDomainMessenger` 2.1.0 / `SuperchainETHBridge` 2.0.0 / `UndeliveredMessageExporter`, and the older 1.0.2 / 1.3.1 / 1.0.1 deployed on the `interop-demo` devnets emit the same events. `started_at_block` is the chain's Lagoon activation block (all predeploys start there). Native ETH transfers sent through `SuperchainETHBridge` are derived from the message payload; the bridge's `SendETH` / `RelayETH` events are only cross-checks and never create or change a transfer. `abi` is not used: the events are pinned in code. A wrong `kind`, address or `version` is a startup error. Messages to or from a chain that is not configured for the bridge are skipped. Use one RPC backend (or a consistently wired pool) per chain, because nodes can disagree about the confirmed head. The RPC must return `blockTimestamp` on every log of `eth_getLogs`: the indexer reads no block headers, so a log without it fails its block, which goes to the failure ledger and is retried, and nothing of that chain is indexed until the RPC is changed.
+
+The indexer confirms a block at the `safe` tag, fixed in code: it reads only up to `safe`, so indexed data lags the chain by minutes. `safe` is cross-chain validated only when the RPC's op-node runs as a Light CL following op-supernode, which Lagoon requires of every op-node; on any other RPC neither `safe` nor `finalized` can be trusted. See [`config/op-interop/ENVs.md`](config/op-interop/ENVs.md) for ready-made configurations. Above `safe`, an optimistic overlay, always on, reads up to `latest` and shows those messages at once as provisional: a relayed message is `MESSAGE_STATUS_PENDING_FINALITY` until both legs are confirmed, a message whose source block was replaced is `MESSAGE_STATUS_INVALIDATED`, and `extra.op_interop` gives each leg's `safety` (`provisional`, `confirmed`, `retracted`). A provisional message is never counted in stats. A message with no relay once the destination's confirmed block time passes its relay deadline (`extra.op_interop.expiry_deadline`: the send time plus `expiry_window_secs`, 7 days by default), or once the source emits `MessageExpired`, is `MESSAGE_STATUS_EXPIRED`: terminal and never counted. The frontend must handle all three statuses.
+
+**Rolling back to a release without OP interop.** The down migration of `m20261115_011222_add_op_interop_indexer` drops only `op_interop_events`. PostgreSQL cannot remove enum values, so `op_interop` bridges and their messages stay, and an older binary cannot decode them: loading the bridges fails, so `GetBridges` fails for every bridge, and OP messages carry statuses it does not know. After the down migration and before starting the older binary, delete the OP rows:
+
+```sql
+DELETE FROM pending_messages    WHERE bridge_id IN (SELECT id FROM bridges WHERE type = 'op_interop');
+DELETE FROM indexer_failures    WHERE bridge_id IN (SELECT id FROM bridges WHERE type = 'op_interop');
+DELETE FROM indexer_checkpoints WHERE bridge_id IN (SELECT id FROM bridges WHERE type = 'op_interop');
+DELETE FROM bridge_contracts    WHERE bridge_id IN (SELECT id FROM bridges WHERE type = 'op_interop');
+DELETE FROM crosschain_messages WHERE bridge_id IN (SELECT id FROM bridges WHERE type = 'op_interop'); -- cascades to crosschain_transfers
+DELETE FROM bridges             WHERE type = 'op_interop'; -- cascades to the per-bridge stats rows
+```
+
+Rolling forward again re-indexes OP from its configured start, because the checkpoints are gone with the rows.
+
 #### Changing `started_at_block` on a live deployment
 
 Both directions are supported; neither deletes anything already indexed.
@@ -625,6 +644,27 @@ rejected with 400 first.
 
 [anchor]: <> (anchors.envs.end.xdai)
 
+### OP Interop Indexer Settings
+
+[anchor]: <> (anchors.envs.start.op_interop)
+
+| Variable                                                                              | Req&#x200B;uir&#x200B;ed | Description                                                                                                                                                                                                            | Default value |
+| ------------------------------------------------------------------------------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
+| `INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__BATCH_SIZE`                                  |                          | Number of blocks scanned per log request.                                                                                                                                                                              | `500`         |
+| `INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__FAILURE_RETRY__BACKOFF_BASE`                 |                          | Base delay used for initial due calculation and between complete retry sweeps. An active sweep continues across ticks without this delay. Unit: `seconds`                                                              | `30`          |
+| `INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__FAILURE_RETRY__BACKOFF_CAP`                  |                          | Ceiling of the capped exponential backoff between wholly unsuccessful sweeps. This makes singleton retry forever affordable. Unit: `seconds`                                                                           | `3600`        |
+| `INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__FAILURE_RETRY__ENABLED`                      |                          | Kill switch for the failed-range replay pass. Recording failed ranges still happens when `false`; only replay of already-recorded ranges is paused.                                                                    | `true`        |
+| `INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__FAILURE_RETRY__MAX_CHUNKS_PER_PASS`          |                          | Maximum number of adaptively sized chunks emitted per retry tick, across all ready intervals and chains. Each chunk is at most `batch_size` blocks; the bridge-wide budget bounds replay RPC load.                     | `8`           |
+| `INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__FAILURE_RETRY__RECORD_RETRY_ATTEMPTS`        |                          | Number of attempts to persist a failed range to `indexer_failures` before the indexer gives up and stops (enters a failed state).                                                                                      | `3`           |
+| `INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__FAILURE_RETRY__RECORD_RETRY_INITIAL_BACKOFF` |                          | Initial delay before retrying a failed `indexer_failures` write; doubles on each subsequent retry. Unit: `milliseconds`                                                                                                | `200`         |
+| `INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__FAILURE_RETRY__SCAN_INTERVAL`                |                          | How often the retry tick reads the full open-ledger snapshot. Unit: `seconds`                                                                                                                                          | `60`          |
+| `INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__FAILURE_RETRY__SPLIT_AFTER_ATTEMPTS`         |                          | Initial ledger record plus wholly unsuccessful replay sweeps required before request width starts halving. Width changes only after a complete sweep, never between its chunks.                                        | `3`           |
+| `INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__PULL_INTERVAL_MS`                            |                          | Duration between log requests, for both realtime polling and historical catch-up. Unit: `milliseconds`                                                                                                                 | `1000`        |
+| `INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__EXPIRY_CHECK_INTERVAL_SECS`                  |                          | How often the expiry job looks for messages past their relay deadline. Unit: `seconds`                                                                                                                                 | `60`          |
+| `INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__EXPIRY_WINDOW_SECS`                          |                          | The protocol's relay window after a send. A message with no valid relay by its send block time plus this window becomes `expired`; read at ingestion, so a change applies to messages read afterwards. Unit: `seconds` | `604800`      |
+
+[anchor]: <> (anchors.envs.end.op_interop)
+
 ### Metrics Settings (Prometheus-compatible)
 
 [anchor]: <> (anchors.envs.start.metrics)
@@ -779,6 +819,7 @@ just new-migration <name>
     ```bash
     just generate-entities
     ```
++ Run against the OP Labs interop staging pair (`op-int-0` / `uni-int-0`) with `just run-op-staging`. The devnet, demo and testnet sets in `config/op-interop/` have no recipe; their settings are in `config/op-interop/ENVs.md`.
 + Now you ready to start API server! Just run it:
     ```
     just run

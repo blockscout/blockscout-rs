@@ -5,17 +5,18 @@ use std::collections::HashMap;
 use alloy::primitives::ChainId;
 use interchain_indexer_entity::{
     amb_message_anomalies, amb_messages_confirmations, crosschain_messages, crosschain_transfers,
-    indexer_checkpoints, pending_messages,
+    indexer_checkpoints, op_interop_events, pending_messages, sea_orm_active_enums::MessageStatus,
 };
 use itertools::Itertools;
 use sea_orm::{
-    ActiveValue, ColumnTrait, DatabaseTransaction, DbErr, EntityTrait, QueryFilter, QuerySelect,
+    ActiveEnum, ActiveValue, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, DbErr,
+    EntityTrait, FromQueryResult, Iterable, QueryFilter, QuerySelect, Statement,
     sea_query::{Expr, OnConflict},
 };
 use std::collections::HashSet;
 
 use super::{
-    BufferItem, Consolidate, ConsolidatedMessage, DestinationExecution, DetachedConfirmations, Key,
+    BufferItem, Consolidate, ConsolidatedMessage, DestinationExecution, DetachedEvidence, Key,
 };
 use crate::{
     bulk::{self, batched_upsert, run_in_chunks},
@@ -36,6 +37,52 @@ fn pending_messages_on_conflict() -> OnConflict {
     .to_owned()
 }
 
+/// The terminal `message_status` labels as an SQL list, derived from
+/// `MessageStatus::is_terminal` (ADR-021, ADR-023).
+fn terminal_statuses_sql() -> String {
+    MessageStatus::iter()
+        .filter(MessageStatus::is_terminal)
+        .map(|status| format!("'{}'", status.to_value()))
+        .join(", ")
+}
+
+/// The upsert's terminal guard. The stored status and destination columns win
+/// when:
+/// - the stored status is terminal and the incoming one is not (ADR-021); or
+/// - a stored `completed` meets an incoming `expired` (ADR-023, decision 10):
+///   a delivered message never becomes expired, whatever entry the expiry
+///   proof lands in (a source-only leftover of a rescan, for one).
+///
+/// Every other terminal -> terminal move takes the incoming status
+/// (Avalanche `failed -> completed`).
+fn keep_terminal_sql() -> String {
+    let terminal = terminal_statuses_sql();
+    format!(
+        "((crosschain_messages.status::text IN ({terminal}) \
+         AND EXCLUDED.status::text NOT IN ({terminal})) \
+         OR (crosschain_messages.status::text = '{completed}' \
+         AND EXCLUDED.status::text = '{expired}'))",
+        completed = MessageStatus::Completed.to_value(),
+        expired = MessageStatus::Expired.to_value(),
+    )
+}
+
+/// The `protocol_metadata` merge rule as a SQL expression over two `jsonb`
+/// operands: a plain, shallow `||` for every namespace but `op_interop`, which
+/// merges **one level deep** (see `crosschain_messages_on_conflict`). Shared by
+/// the flush upsert and `attach_detached_evidence`, so both merge identically.
+fn merged_metadata_sql(stored: &str, incoming: &str) -> String {
+    format!(
+        "(CASE WHEN jsonb_exists({stored}, 'op_interop') \
+                AND jsonb_exists({incoming}, 'op_interop') \
+               THEN jsonb_set({stored} || {incoming}, '{{op_interop}}', \
+                              ({stored} -> 'op_interop') \
+                              || ({incoming} -> 'op_interop')) \
+               ELSE {stored} || {incoming} \
+          END)"
+    )
+}
+
 /// Conflict policy for `crosschain_messages`: a **non-regressing merge**.
 ///
 /// The two halves of a message (source and destination) are produced by
@@ -47,8 +94,10 @@ fn pending_messages_on_conflict() -> OnConflict {
 /// would regress the terminal status and drop the destination tx hash.
 ///
 /// Instead we merge, so the outcome is order-independent:
-/// - **status** never regresses out of a terminal state — if the stored row is
-///   `completed`/`failed` and the incoming one is not, the stored status wins;
+/// - **status** never regresses out of a terminal state
+///   (`MessageStatus::is_terminal`, ADR-021) — if the stored row is terminal
+///   and the incoming one is not, the stored status wins; a stored
+///   `completed` also wins over an incoming `expired` (ADR-023);
 /// - **destination identity** (`dst_*`, recipient) is preserved while keeping a
 ///   terminal status, and otherwise prefers the incoming value without nulling;
 /// - **source/other columns** are filled from whichever side carries them
@@ -57,14 +106,13 @@ fn pending_messages_on_conflict() -> OnConflict {
 ///
 /// `EXCLUDED` is the incoming row; `crosschain_messages` is the stored row.
 fn crosschain_messages_on_conflict() -> OnConflict {
-    const KEEP_TERMINAL: &str = "crosschain_messages.status::text IN ('completed', 'failed') \
-         AND EXCLUDED.status::text NOT IN ('completed', 'failed')";
+    let keep_terminal = keep_terminal_sql();
 
     // Destination-owned column: keep the stored value when we are keeping a
     // terminal status, otherwise prefer the incoming value but never null it out.
     let keep_existing_if_terminal = |col: &str| {
         Expr::cust(format!(
-            "CASE WHEN {KEEP_TERMINAL} \
+            "CASE WHEN {keep_terminal} \
              THEN crosschain_messages.{col} \
              ELSE COALESCE(EXCLUDED.{col}, crosschain_messages.{col}) END"
         ))
@@ -82,7 +130,7 @@ fn crosschain_messages_on_conflict() -> OnConflict {
     // below branches on — duplicating this SQL would risk the two rules
     // silently disagreeing on whether the destination is known.
     let dst_result_sql = format!(
-        "CASE WHEN {KEEP_TERMINAL} \
+        "CASE WHEN {keep_terminal} \
          THEN crosschain_messages.dst_chain_id \
          ELSE COALESCE(EXCLUDED.dst_chain_id, crosschain_messages.dst_chain_id) END"
     );
@@ -91,19 +139,32 @@ fn crosschain_messages_on_conflict() -> OnConflict {
     // destination is unknown: as soon as the merged `dst_chain_id` is known,
     // drop that namespace (merging can otherwise resurrect a stale snapshot
     // from a late `Unresolved` observation, or leave a cleared row's
-    // diagnostics untouched). Any other namespace merges via plain `||` and
-    // is never removed — this rule is specific to `unresolved_destination`
-    // because that concept, by definition, loses meaning once identity is
-    // known. `NULLIF(..., '{{}}'::jsonb)` turns an empty merge result back
-    // into SQL NULL: an empty JSON object must never reach the column.
+    // diagnostics untouched). No other namespace is ever removed — this rule
+    // is specific to `unresolved_destination` because that concept, by
+    // definition, loses meaning once identity is known.
+    // `NULLIF(..., '{{}}'::jsonb)` turns an empty merge result back into SQL
+    // NULL: an empty JSON object must never reach the column.
+    //
+    // The merge itself (`merged_metadata_sql`) is a plain, shallow `||` for
+    // every namespace but one: `op_interop` merges **one level deep**. That
+    // namespace is a single object with a sub-object per leg (`source`,
+    // `destination`, `executing_message`), and a source-only flush can follow
+    // a complete one — a retry or rescan re-reads the source block after the
+    // message was finalized and evicted. A shallow `||` would let that flush
+    // replace the stored object whole and erase the destination part; the
+    // one-level rule unions the per-leg keys instead, so the upsert stays
+    // order-independent. When either side lacks `op_interop` the `CASE` takes
+    // its `ELSE` branch, which is the plain `||` every other bridge has
+    // always had. `jsonb_exists(..)` is the function behind the `?` operator,
+    // spelled out because `?` is a bind placeholder inside `Expr::cust`.
+    const STORED_METADATA: &str = "COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb)";
+    const INCOMING_METADATA: &str = "COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb)";
+    let merged_metadata_sql = merged_metadata_sql(STORED_METADATA, INCOMING_METADATA);
     let protocol_metadata_sql = format!(
         "NULLIF(\
          CASE WHEN ({dst_result_sql}) IS NOT NULL \
-              THEN (COALESCE(crosschain_messages.protocol_metadata, '{{}}'::jsonb) \
-                    || COALESCE(EXCLUDED.protocol_metadata, '{{}}'::jsonb)) \
-                   - 'unresolved_destination' \
-              ELSE (COALESCE(crosschain_messages.protocol_metadata, '{{}}'::jsonb) \
-                    || COALESCE(EXCLUDED.protocol_metadata, '{{}}'::jsonb)) \
+              THEN {merged_metadata_sql} - 'unresolved_destination' \
+              ELSE {merged_metadata_sql} \
          END, \
          '{{}}'::jsonb)"
     );
@@ -115,7 +176,7 @@ fn crosschain_messages_on_conflict() -> OnConflict {
     .value(
         crosschain_messages::Column::Status,
         Expr::cust(format!(
-            "CASE WHEN {KEEP_TERMINAL} \
+            "CASE WHEN {keep_terminal} \
              THEN crosschain_messages.status ELSE EXCLUDED.status END"
         )),
     )
@@ -249,6 +310,188 @@ fn amb_message_anomalies_on_conflict() -> OnConflict {
     OnConflict::new().do_nothing().to_owned()
 }
 
+/// Conflict policy for an unsettled entry (ADR-022, ADR-021 decision 9):
+/// overwrite every mutable column with the entry's value, but only while the
+/// stored row is neither terminal (`MessageStatus::is_terminal`) nor counted
+/// (`stats_processed = 0`). A refused row is left exactly as it is: no merge
+/// either, so a stale or leftover entry never touches a settled row. With no
+/// stored row it is a plain insert.
+///
+/// This is what clears `dst_tx_hash` and `last_update_timestamp` after a
+/// relay retraction, moves `init_timestamp` to a revived source (the merge
+/// keeps `LEAST`), and replaces `protocol_metadata` whole (the merge never
+/// removes a key). It is not `replace_existing`: it deletes nothing.
+fn crosschain_messages_overwrite_unsettled() -> OnConflict {
+    use crosschain_messages::Column;
+    OnConflict::columns([Column::Id, Column::BridgeId])
+        .update_columns([
+            Column::Status,
+            Column::InitTimestamp,
+            Column::LastUpdateTimestamp,
+            Column::SrcChainId,
+            Column::DstChainId,
+            Column::SrcTxHash,
+            Column::DstTxHash,
+            Column::SenderAddress,
+            Column::RecipientAddress,
+            Column::Payload,
+            Column::ProtocolMetadata,
+        ])
+        .action_and_where(Expr::cust(format!(
+            "crosschain_messages.status::text NOT IN ({}) \
+             AND crosschain_messages.stats_processed = 0",
+            terminal_statuses_sql()
+        )))
+        .to_owned()
+}
+
+/// Conflict policy for `op_interop_events`, shared by both writers: the
+/// maintenance flush and OP interop ingestion. Ingestion writes every leg
+/// (linked) and every execution (unlinked); the flush writes the legs again
+/// and links the delivering execution. The primary key is the log itself, so a
+/// replay rewrites the row with identical values and a replay after a decoder
+/// fix repairs it. The link is the exception: it merges with `COALESCE` and is
+/// never cleared, whichever writer comes second (ADR-020).
+///
+/// A stored `confirmed` or `retracted` row never changes state again;
+/// `provisional` takes the incoming state; each `*_seen_at` is stamped once by
+/// the write that leaves `provisional`. A row inserted directly as `confirmed`
+/// keeps `confirmed_seen_at` NULL: confirmed when first seen.
+fn op_interop_events_on_conflict() -> OnConflict {
+    use crate::protocol_metadata::OpInteropEventState;
+
+    let provisional = OpInteropEventState::Provisional.as_str();
+    // Stamped once: only by the write that moves the stored row out of
+    // `provisional` into `target`. `timezone('utc', now())`, not
+    // `CURRENT_TIMESTAMP`: the column is TIMESTAMP and holds UTC whatever the
+    // session time zone is.
+    let stamp_once = |target: OpInteropEventState, column: &str| {
+        Expr::cust(format!(
+            "CASE WHEN op_interop_events.state = '{provisional}' \
+                  AND EXCLUDED.state = '{}' \
+             THEN timezone('utc', now()) \
+             ELSE op_interop_events.{column} END",
+            target.as_str()
+        ))
+    };
+    OnConflict::columns([
+        op_interop_events::Column::BridgeId,
+        op_interop_events::Column::ChainId,
+        op_interop_events::Column::BlockHash,
+        op_interop_events::Column::LogIndex,
+    ])
+    .update_columns([
+        op_interop_events::Column::BlockNumber,
+        op_interop_events::Column::BlockTimestamp,
+        op_interop_events::Column::TxHash,
+        op_interop_events::Column::EventKind,
+        op_interop_events::Column::EventData,
+        op_interop_events::Column::SrcChainId,
+        op_interop_events::Column::SrcBlockNumber,
+        op_interop_events::Column::SrcLogIndex,
+    ])
+    .value(
+        op_interop_events::Column::MessageId,
+        Expr::cust("COALESCE(EXCLUDED.message_id, op_interop_events.message_id)"),
+    )
+    .value(
+        op_interop_events::Column::MessageHash,
+        Expr::cust("COALESCE(EXCLUDED.message_hash, op_interop_events.message_hash)"),
+    )
+    .value(
+        op_interop_events::Column::State,
+        Expr::cust(format!(
+            "CASE WHEN op_interop_events.state = '{provisional}' \
+             THEN EXCLUDED.state ELSE op_interop_events.state END"
+        )),
+    )
+    .value(
+        op_interop_events::Column::ConfirmedSeenAt,
+        stamp_once(OpInteropEventState::Confirmed, "confirmed_seen_at"),
+    )
+    .value(
+        op_interop_events::Column::RetractedSeenAt,
+        stamp_once(OpInteropEventState::Retracted, "retracted_seen_at"),
+    )
+    .value(
+        op_interop_events::Column::UpdatedAt,
+        Expr::current_timestamp(),
+    )
+    .to_owned()
+}
+
+/// The only write of `op_interop_events`. Deduplicates by primary key first: two
+/// rows with one key in one statement are a statement error.
+pub(super) async fn upsert_op_interop_events(
+    db: &impl ConnectionTrait,
+    legs: Vec<op_interop_events::ActiveModel>,
+) -> Result<(), DbErr> {
+    let legs = dedup_op_interop_events(legs);
+    batched_upsert(db, &legs, op_interop_events_on_conflict()).await
+}
+
+/// Keeps the last row per primary key, in first-appearance order.
+///
+/// Two rows with one key in a single `INSERT … ON CONFLICT DO UPDATE` is a
+/// statement error ("command cannot affect row a second time"), and a
+/// statement error here rolls back the maintenance transaction for the whole
+/// bridge on every cycle, and at ingestion it would fail the block on every
+/// replay. A log belongs to one message by construction, so
+/// this is a guard, not a code path.
+///
+/// A model whose four key columns are not all `Set` is a programming error in
+/// the indexer that built it. It is dropped with a warning, never turned into
+/// an `Err` — for the same reason.
+fn dedup_op_interop_events(
+    legs: Vec<op_interop_events::ActiveModel>,
+) -> Vec<op_interop_events::ActiveModel> {
+    let mut index_by_key: HashMap<(i32, i64, Vec<u8>, i64), usize> = HashMap::new();
+    let mut deduplicated: Vec<op_interop_events::ActiveModel> = Vec::with_capacity(legs.len());
+
+    for leg in legs {
+        let key = match (
+            &leg.bridge_id,
+            &leg.chain_id,
+            &leg.block_hash,
+            &leg.log_index,
+        ) {
+            (
+                ActiveValue::Set(bridge_id),
+                ActiveValue::Set(chain_id),
+                ActiveValue::Set(block_hash),
+                ActiveValue::Set(log_index),
+            ) => (*bridge_id, *chain_id, block_hash.clone(), *log_index),
+            _ => {
+                debug_assert!(
+                    false,
+                    "op_interop_events key columns must all be Set; found bridge_id={:?} \
+                     chain_id={:?} log_index={:?}",
+                    leg.bridge_id, leg.chain_id, leg.log_index
+                );
+                tracing::warn!(
+                    bridge_id = ?leg.bridge_id,
+                    chain_id = ?leg.chain_id,
+                    log_index = ?leg.log_index,
+                    message_id = ?leg.message_id,
+                    "op_interop_events row reached the op_interop_events write without its \
+                     key columns set; dropping the row"
+                );
+                continue;
+            }
+        };
+
+        match index_by_key.get(&key) {
+            Some(index) => deduplicated[*index] = leg,
+            None => {
+                index_by_key.insert(key, deduplicated.len());
+                deduplicated.push(leg);
+            }
+        }
+    }
+
+    deduplicated
+}
+
 fn consolidated_message_pk(
     message: &crosschain_messages::ActiveModel,
 ) -> Result<(i64, i32), DbErr> {
@@ -289,8 +532,11 @@ async fn delete_replaced_messages(
     .await
 }
 
-pub(super) async fn offload_stale_to_pending<T: Consolidate>(
-    tx: &DatabaseTransaction,
+/// Upserts buffer entries into `pending_messages`. Serves the stale offload,
+/// the write-through of unsettled partial entries and
+/// `MessageBuffer::alter_existing_durably` (ADR-022).
+pub(super) async fn upsert_pending_entries<T: Consolidate>(
+    db: &impl ConnectionTrait,
     stale_entries: &[(Key, BufferItem<T>)],
 ) -> Result<(), DbErr> {
     let models: Vec<pending_messages::ActiveModel> = stale_entries
@@ -308,7 +554,108 @@ pub(super) async fn offload_stale_to_pending<T: Consolidate>(
         })
         .collect::<Result<_, DbErr>>()?;
 
-    batched_upsert(tx, &models, pending_messages_on_conflict()).await
+    batched_upsert(db, &models, pending_messages_on_conflict()).await
+}
+
+/// One provisional ledger row the sweep found.
+#[derive(Clone, Debug, PartialEq, Eq, FromQueryResult)]
+pub(crate) struct ProvisionalEvent {
+    pub block_hash: Vec<u8>,
+    pub log_index: i64,
+    pub block_number: i64,
+    pub event_kind: String,
+    pub message_id: Option<i64>,
+    pub message_hash: Option<Vec<u8>>,
+}
+
+/// Provisional rows of `(bridge_id, chain_id)` at or below `frontier`, outside
+/// every open `indexer_failures` range of the pair, lowest block first, at most
+/// `limit` (ADR-022). Served by `idx_op_interop_events_provisional`.
+pub(super) async fn provisional_op_interop_events(
+    db: &impl ConnectionTrait,
+    bridge_id: i32,
+    chain_id: i64,
+    frontier: i64,
+    limit: i64,
+) -> Result<Vec<ProvisionalEvent>, DbErr> {
+    use crate::protocol_metadata::OpInteropEventState;
+
+    ProvisionalEvent::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r"SELECT e.block_hash, e.log_index, e.block_number, e.event_kind,
+       e.message_id, e.message_hash
+FROM op_interop_events e
+WHERE e.bridge_id = $1
+  AND e.chain_id = $2
+  AND e.state = $3
+  AND e.block_number <= $4
+  AND NOT EXISTS (
+    SELECT 1 FROM indexer_failures f
+    WHERE f.bridge_id = e.bridge_id
+      AND f.chain_id = e.chain_id
+      AND e.block_number BETWEEN f.from_block AND f.to_block)
+ORDER BY e.block_number, e.log_index
+LIMIT $5",
+        [
+            bridge_id.into(),
+            chain_id.into(),
+            OpInteropEventState::Provisional.as_str().into(),
+            frontier.into(),
+            limit.into(),
+        ],
+    ))
+    .all(db)
+    .await
+}
+
+/// Marks the given provisional rows `retracted` and stamps
+/// `retracted_seen_at` once (UTC). A row that is no longer provisional is
+/// left alone. Never a delete. Returns the rows changed.
+pub(super) async fn retract_op_interop_events(
+    db: &impl ConnectionTrait,
+    bridge_id: i32,
+    chain_id: i64,
+    keys: &[(Vec<u8>, i64)], // (block_hash, log_index)
+) -> Result<u64, DbErr> {
+    use crate::protocol_metadata::OpInteropEventState;
+
+    let changed = std::sync::atomic::AtomicU64::new(0);
+    run_in_chunks(keys, bulk::ROW_IN_KEY_CHUNK, |chunk| {
+        let changed = &changed;
+        async move {
+            let result = op_interop_events::Entity::update_many()
+                .col_expr(
+                    op_interop_events::Column::State,
+                    Expr::value(OpInteropEventState::Retracted.as_str()),
+                )
+                .col_expr(
+                    op_interop_events::Column::RetractedSeenAt,
+                    Expr::cust("timezone('utc', now())"),
+                )
+                .col_expr(
+                    op_interop_events::Column::UpdatedAt,
+                    Expr::current_timestamp().into(),
+                )
+                .filter(op_interop_events::Column::BridgeId.eq(bridge_id))
+                .filter(op_interop_events::Column::ChainId.eq(chain_id))
+                .filter(
+                    op_interop_events::Column::State.eq(OpInteropEventState::Provisional.as_str()),
+                )
+                .filter(
+                    Expr::tuple([
+                        Expr::col(op_interop_events::Column::BlockHash).into(),
+                        Expr::col(op_interop_events::Column::LogIndex).into(),
+                    ])
+                    .in_tuples(chunk.iter().cloned()),
+                )
+                .exec(db)
+                .await?;
+            changed.fetch_add(result.rows_affected, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+    })
+    .await?;
+    Ok(changed.into_inner())
 }
 
 /// The single production write chokepoint for `crosschain_transfers` is this
@@ -348,6 +695,11 @@ fn reject_unset_asset_linkage(transfers: &[crosschain_transfers::ActiveModel]) {
     }
 }
 
+/// Writes the consolidated entries. Messages are partitioned by `unsettled`:
+/// settled ones go through the non-regressing merge, unsettled ones through the
+/// guarded overwrite (ADR-022), and unsettled ones with a terminal status
+/// through the merge as well, for a row the overwrite refused; a flush holds
+/// one entry per key, so the two sets are disjoint.
 pub(super) async fn flush_to_final_storage(
     tx: &DatabaseTransaction,
     consolidated_entries: Vec<ConsolidatedMessage>,
@@ -358,19 +710,58 @@ pub(super) async fn flush_to_final_storage(
         .map(|entry| consolidated_message_pk(&entry.message))
         .collect::<Result<Vec<_>, _>>()?;
 
-    let (messages, transfers, amb_confirmations, amb_anomalies): (Vec<_>, Vec<_>, Vec<_>, Vec<_>) =
-        consolidated_entries
-            .into_iter()
-            .map(|c| (c.message, c.transfers, c.amb_confirmations, c.amb_anomalies))
-            .multiunzip();
+    let (messages, transfers, amb_confirmations, amb_anomalies, op_interop_events): (
+        Vec<_>,
+        Vec<_>,
+        Vec<_>,
+        Vec<_>,
+        Vec<_>,
+    ) = consolidated_entries
+        .into_iter()
+        .map(|c| {
+            (
+                (c.unsettled, c.message),
+                c.transfers,
+                c.amb_confirmations,
+                c.amb_anomalies,
+                c.op_interop_events,
+            )
+        })
+        .multiunzip();
     let transfers = transfers.into_iter().flatten().collect::<Vec<_>>();
     let amb_confirmations = amb_confirmations.into_iter().flatten().collect::<Vec<_>>();
     let amb_anomalies = amb_anomalies.into_iter().flatten().collect::<Vec<_>>();
+    let op_interop_events = op_interop_events.into_iter().flatten().collect::<Vec<_>>();
 
     reject_unset_asset_linkage(&transfers);
 
     delete_replaced_messages(tx, &replacement_pks).await?;
-    batched_upsert(tx, &messages, crosschain_messages_on_conflict()).await?;
+    let (unsettled, settled): (Vec<_>, Vec<_>) =
+        messages.into_iter().partition(|(unsettled, _)| *unsettled);
+    let settled: Vec<_> = settled.into_iter().map(|(_, message)| message).collect();
+    let unsettled: Vec<_> = unsettled.into_iter().map(|(_, message)| message).collect();
+    batched_upsert(tx, &settled, crosschain_messages_on_conflict()).await?;
+    // Through `batched_upsert`, never `Insert::exec`: a chunk whose every row
+    // the guard refuses must be `Ok`, not `DbErr::RecordNotInserted`.
+    batched_upsert(tx, &unsettled, crosschain_messages_overwrite_unsettled()).await?;
+    // The overwrite refuses a terminal row whole, `protocol_metadata`
+    // included. An unsettled entry that is final again after its row turned
+    // terminal (a late `RefundETH` that entered it while an earlier terminal
+    // flush committed, so the version check kept it) is evicted after this
+    // flush, so its new facts must land now. The merge writes them: the guard
+    // keeps the stored status, the metadata merges one level deep, and a row
+    // the overwrite did rewrite is left as it is.
+    let unsettled_terminal: Vec<_> = unsettled
+        .iter()
+        .filter(
+            |message| matches!(&message.status, ActiveValue::Set(status) if status.is_terminal()),
+        )
+        .cloned()
+        .collect();
+    batched_upsert(tx, &unsettled_terminal, crosschain_messages_on_conflict()).await?;
+    // Empty for every indexer but OP interop: `batched_upsert` issues no
+    // statement for an empty slice.
+    upsert_op_interop_events(tx, op_interop_events).await?;
     batched_upsert(tx, &transfers, crosschain_transfers_on_conflict()).await?;
     batched_upsert(
         tx,
@@ -815,9 +1206,10 @@ pub(super) fn token_keys_from_flushed_for_enrichment(
     out.into_iter().collect()
 }
 
-/// Attaches confirmations of entries that cannot consolidate on their own to
-/// already-stored `crosschain_messages` rows with the same key, and returns the
-/// keys whose entries held nothing else (`confirmation_only`): safe to clear
+/// Attaches the evidence of entries that cannot consolidate on their own
+/// (confirmations and/or a `protocol_metadata` patch) to already-stored
+/// `crosschain_messages` rows with the same key, and returns the keys whose
+/// entries held nothing else (`evidence_only`): safe to clear
 /// from `pending_messages` and evict from hot once this transaction commits.
 ///
 /// Existence is checked with a `SELECT` in this same transaction -- never by
@@ -829,9 +1221,13 @@ pub(super) fn token_keys_from_flushed_for_enrichment(
 ///
 /// Returns immediately, with zero statements, when `detached` is empty --
 /// Hard Constraint 3 (AMB/Avalanche's path must stay bit-for-bit unchanged).
-pub(super) async fn attach_detached_confirmations(
+///
+/// A metadata patch is merged into the stored row with the flush's rule
+/// (`merged_metadata_sql`); it never writes `status`, never inserts and never
+/// touches stats.
+pub(super) async fn attach_detached_evidence(
     tx: &DatabaseTransaction,
-    detached: &[(Key, DetachedConfirmations)],
+    detached: &[(Key, DetachedEvidence)],
 ) -> Result<Vec<Key>, DbErr> {
     if detached.is_empty() {
         return Ok(Vec::new());
@@ -882,23 +1278,51 @@ pub(super) async fn attach_detached_confirmations(
             "detached confirmations must carry the key of the entry that reported them"
         );
         rows.extend(entry.confirmations.iter().cloned());
-        if entry.confirmation_only {
+        if entry.evidence_only {
             resolved.push(*key);
         }
     }
 
     batched_upsert(tx, &rows, amb_messages_confirmations_on_conflict()).await?;
 
+    let merge = merged_metadata_sql("COALESCE(protocol_metadata, '{}'::jsonb)", "$1::jsonb");
+    let patch_sql = format!(
+        "UPDATE crosschain_messages SET protocol_metadata = NULLIF({merge}, '{{}}'::jsonb) \
+         WHERE id = $2 AND bridge_id = $3"
+    );
+    let mut patched = 0usize;
+    for (key, entry) in detached {
+        let Some(patch) = entry
+            .protocol_metadata
+            .as_ref()
+            .filter(|_| stored.contains(&(key.message_id, key.bridge_id as i32)))
+        else {
+            continue;
+        };
+        tx.execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            patch_sql.as_str(),
+            [
+                patch.clone().into(),
+                key.message_id.into(),
+                (key.bridge_id as i32).into(),
+            ],
+        ))
+        .await?;
+        patched += 1;
+    }
+
     // Only when something was attached: during catch-up most cycles carry
     // candidates whose message is not stored yet, which is not news.
-    if !rows.is_empty() {
+    if !rows.is_empty() || patched > 0 {
         tracing::debug!(
             bridge_id = detached[0].0.bridge_id,
             candidate_keys = detached.len(),
             stored_keys = stored.len(),
             attached_confirmations = rows.len(),
+            patched_metadata = patched,
             resolved_keys = resolved.len(),
-            "attached detached confirmations to stored messages"
+            "attached detached evidence to stored messages"
         );
     }
 
@@ -1037,30 +1461,221 @@ mod tests {
     use chrono::{DateTime, NaiveDateTime};
     use interchain_indexer_entity::{
         amb_message_anomalies, amb_messages_confirmations, bridges, chains, crosschain_messages,
-        crosschain_transfers, indexer_checkpoints, pending_messages,
+        crosschain_transfers, indexer_checkpoints, op_interop_events, pending_messages,
         sea_orm_active_enums::{MessageStatus, TransferAssetLinkage},
         stats_assets,
     };
     use sea_orm::{
-        ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-        QueryOrder, TransactionTrait, prelude::BigDecimal,
+        ActiveEnum, ActiveModelTrait, ActiveValue, ColumnTrait, ConnectionTrait, DbBackend,
+        EntityTrait, Iterable, QueryFilter, QueryOrder, QueryTrait, TransactionTrait,
+        prelude::BigDecimal,
     };
 
     use super::{
-        BridgeId, ConsolidatedMessage, DestinationExecution, DetachedConfirmations, Key,
-        apply_destination_execution_reconciliation, attach_detached_confirmations,
-        delete_replaced_messages, flush_to_final_storage, reconcile_destination_executions,
-        remove_finalized_from_pending,
+        BridgeId, ConsolidatedMessage, DestinationExecution, DetachedEvidence, Key,
+        apply_destination_execution_reconciliation, attach_detached_evidence,
+        crosschain_messages_on_conflict, delete_replaced_messages, flush_to_final_storage,
+        keep_terminal_sql, reconcile_destination_executions, remove_finalized_from_pending,
+        terminal_statuses_sql,
     };
-    use crate::{InterchainDatabase, test_utils::init_db};
+    use crate::{InterchainDatabase, protocol_metadata::OpInteropEventState, test_utils::init_db};
 
     const BRIDGE_ID: i32 = 7;
     const MESSAGE_ID: i64 = 4242;
     const SRC_CHAIN: i64 = 100;
     const DST_CHAIN: i64 = 200;
+    const OTHER_DST_CHAIN: i64 = 300;
 
     fn ts(secs: i64) -> NaiveDateTime {
         DateTime::from_timestamp(secs, 0).unwrap().naive_utc()
+    }
+
+    /// The full `INSERT … ON CONFLICT` statement the flush sends for
+    /// `crosschain_messages`, with placeholders, as PostgreSQL receives it.
+    fn rendered_crosschain_messages_upsert_sql() -> String {
+        crosschain_messages::Entity::insert(crosschain_messages::ActiveModel {
+            id: ActiveValue::Set(MESSAGE_ID),
+            bridge_id: ActiveValue::Set(BRIDGE_ID),
+            status: ActiveValue::Set(MessageStatus::Initiated),
+            src_chain_id: ActiveValue::Set(SRC_CHAIN),
+            ..Default::default()
+        })
+        .on_conflict(crosschain_messages_on_conflict())
+        .build(DbBackend::Postgres)
+        .sql
+    }
+
+    #[test]
+    fn test_keep_terminal_sql_renders_the_pinned_literal() {
+        assert_eq!(terminal_statuses_sql(), "'completed', 'failed', 'expired'");
+        assert_eq!(
+            keep_terminal_sql(),
+            "((crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired')) OR (crosschain_messages.status::text = 'completed' AND EXCLUDED.status::text = 'expired'))"
+        );
+        for status in MessageStatus::iter() {
+            let label = status.to_value();
+            assert!(
+                !label.is_empty() && label.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "status label {label:?} would need escaping in the rendered guard"
+            );
+        }
+    }
+
+    #[test]
+    fn test_crosschain_messages_on_conflict_renders_the_guard_at_every_site() {
+        let sql = rendered_crosschain_messages_upsert_sql();
+        let guard = keep_terminal_sql();
+        assert_eq!(
+            sql.matches(guard.as_str()).count(),
+            5,
+            "the terminal guard must render at status, dst_tx_hash, recipient_address, \
+             dst_chain_id and the unresolved_destination condition: {sql}"
+        );
+        let rest = sql.replace(guard.as_str(), "");
+        for status in MessageStatus::iter() {
+            let literal = format!("'{}'", status.to_value());
+            assert!(
+                !rest.contains(&literal),
+                "status literal {literal} outside the derived guard: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_crosschain_messages_on_conflict_rendered_sql_is_pinned() {
+        // Pinned byte for byte: a change to the guard or to the metadata merge
+        // shows here.
+        assert_eq!(
+            rendered_crosschain_messages_upsert_sql(),
+            "INSERT INTO \"crosschain_messages\" (\"id\", \"bridge_id\", \"status\", \"src_chain_id\") VALUES ($1, $2, CAST($3 AS \"message_status\"), $4) ON CONFLICT (\"id\", \"bridge_id\") DO UPDATE SET \"status\" = CASE WHEN ((crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired')) OR (crosschain_messages.status::text = 'completed' AND EXCLUDED.status::text = 'expired')) THEN crosschain_messages.status ELSE EXCLUDED.status END, \"init_timestamp\" = LEAST(crosschain_messages.init_timestamp, EXCLUDED.init_timestamp), \"last_update_timestamp\" = GREATEST(crosschain_messages.last_update_timestamp, EXCLUDED.last_update_timestamp), \"src_chain_id\" = COALESCE(EXCLUDED.src_chain_id, crosschain_messages.src_chain_id), \"dst_chain_id\" = CASE WHEN ((crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired')) OR (crosschain_messages.status::text = 'completed' AND EXCLUDED.status::text = 'expired')) THEN crosschain_messages.dst_chain_id ELSE COALESCE(EXCLUDED.dst_chain_id, crosschain_messages.dst_chain_id) END, \"src_tx_hash\" = COALESCE(EXCLUDED.src_tx_hash, crosschain_messages.src_tx_hash), \"dst_tx_hash\" = CASE WHEN ((crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired')) OR (crosschain_messages.status::text = 'completed' AND EXCLUDED.status::text = 'expired')) THEN crosschain_messages.dst_tx_hash ELSE COALESCE(EXCLUDED.dst_tx_hash, crosschain_messages.dst_tx_hash) END, \"sender_address\" = COALESCE(EXCLUDED.sender_address, crosschain_messages.sender_address), \"recipient_address\" = CASE WHEN ((crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired')) OR (crosschain_messages.status::text = 'completed' AND EXCLUDED.status::text = 'expired')) THEN crosschain_messages.recipient_address ELSE COALESCE(EXCLUDED.recipient_address, crosschain_messages.recipient_address) END, \"payload\" = COALESCE(EXCLUDED.payload, crosschain_messages.payload), \"protocol_metadata\" = NULLIF(CASE WHEN (CASE WHEN ((crosschain_messages.status::text IN ('completed', 'failed', 'expired') AND EXCLUDED.status::text NOT IN ('completed', 'failed', 'expired')) OR (crosschain_messages.status::text = 'completed' AND EXCLUDED.status::text = 'expired')) THEN crosschain_messages.dst_chain_id ELSE COALESCE(EXCLUDED.dst_chain_id, crosschain_messages.dst_chain_id) END) IS NOT NULL THEN (CASE WHEN jsonb_exists(COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb), 'op_interop') AND jsonb_exists(COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb), 'op_interop') THEN jsonb_set(COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) || COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb), '{op_interop}', (COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) -> 'op_interop') || (COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb) -> 'op_interop')) ELSE COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) || COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb) END) - 'unresolved_destination' ELSE (CASE WHEN jsonb_exists(COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb), 'op_interop') AND jsonb_exists(COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb), 'op_interop') THEN jsonb_set(COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) || COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb), '{op_interop}', (COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) -> 'op_interop') || (COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb) -> 'op_interop')) ELSE COALESCE(crosschain_messages.protocol_metadata, '{}'::jsonb) || COALESCE(EXCLUDED.protocol_metadata, '{}'::jsonb) END) END, '{}'::jsonb)"
+        );
+    }
+
+    /// One row of the status-merge matrix: `source_only_ready_to_claim` with
+    /// the given id and status, and either a destination
+    /// `(dst_chain_id, dst_tx_hash byte, recipient byte)` or none.
+    fn merge_matrix_row(
+        id: i64,
+        status: MessageStatus,
+        destination: Option<(i64, u8, u8)>,
+    ) -> ConsolidatedMessage {
+        let mut entry = source_only_ready_to_claim();
+        entry.message.id = ActiveValue::Set(id);
+        entry.message.status = ActiveValue::Set(status);
+        entry.message.dst_chain_id = ActiveValue::Set(destination.map(|(chain, _, _)| chain));
+        entry.message.dst_tx_hash = ActiveValue::Set(destination.map(|(_, tx, _)| vec![tx]));
+        entry.message.recipient_address =
+            ActiveValue::Set(destination.map(|(_, _, recipient)| vec![recipient]));
+        entry
+    }
+
+    async fn flush_all(db: &InterchainDatabase, entries: Vec<ConsolidatedMessage>) {
+        let conn = db.db.as_ref();
+        let tx = conn.begin().await.unwrap();
+        flush_to_final_storage(&tx, entries).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    /// ADR-021, the upsert guard over every `(stored, incoming)` status pair.
+    /// The stored status wins when it is terminal and the incoming one is
+    /// not, and for a stored `completed` against an incoming `expired`
+    /// (ADR-023, decision 10); every other pair takes the incoming status.
+    /// This pins:
+    /// - a stored `failed` against every non-terminal incoming status;
+    /// - non-terminal -> non-terminal moves, allowed both ways;
+    /// - `failed -> completed`, the protocol retry of clause 2;
+    /// - `completed -> failed`, passing: the accepted stale-flush gap
+    ///   (ADR-021, decision 2);
+    /// - `completed -> expired`, refused; `expired -> completed`, passing.
+    /// Shape A carries a different non-null destination, the only shape that
+    /// tells the guard from `COALESCE`. Shape B carries none: an upsert never
+    /// clears a destination column, which is why a retraction cannot be an
+    /// upsert.
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_status_merge_keeps_terminal_against_non_terminal_and_never_clears_destination() {
+        let test_db = init_db("flush_status_merge_matrix").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+        db.upsert_chains(vec![chains::ActiveModel {
+            id: ActiveValue::Set(OTHER_DST_CHAIN),
+            name: ActiveValue::Set("other_dst_chain".to_string()),
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+
+        const STORED_DESTINATION: (i64, u8, u8) = (DST_CHAIN, 0xDD, 0xCC);
+        const INCOMING_DESTINATION: (i64, u8, u8) = (OTHER_DST_CHAIN, 0xEE, 0xEF);
+
+        let mut cases = Vec::new();
+        let mut stored_rows = Vec::new();
+        let mut incoming_rows = Vec::new();
+        for (stored_index, stored) in MessageStatus::iter().enumerate() {
+            for (incoming_index, incoming) in MessageStatus::iter().enumerate() {
+                for (shape_index, incoming_destination) in
+                    [Some(INCOMING_DESTINATION), None].into_iter().enumerate()
+                {
+                    let id = 10_000
+                        + 100 * stored_index as i64
+                        + 10 * incoming_index as i64
+                        + shape_index as i64;
+                    stored_rows.push(merge_matrix_row(
+                        id,
+                        stored.clone(),
+                        Some(STORED_DESTINATION),
+                    ));
+                    incoming_rows.push(merge_matrix_row(
+                        id,
+                        incoming.clone(),
+                        incoming_destination,
+                    ));
+                    cases.push((id, stored.clone(), incoming.clone(), incoming_destination));
+                }
+            }
+        }
+        flush_all(&db, stored_rows).await;
+        flush_all(&db, incoming_rows).await;
+
+        for (id, stored, incoming, incoming_destination) in cases {
+            let keep = (stored.is_terminal() && !incoming.is_terminal())
+                || (stored == MessageStatus::Completed && incoming == MessageStatus::Expired);
+            let (expected_status, expected_destination) = match (keep, incoming_destination) {
+                (true, _) | (false, None) => (
+                    if keep {
+                        stored.clone()
+                    } else {
+                        incoming.clone()
+                    },
+                    STORED_DESTINATION,
+                ),
+                (false, Some(destination)) => (incoming.clone(), destination),
+            };
+            let row = crosschain_messages::Entity::find_by_id((id, BRIDGE_ID))
+                .one(db.db.as_ref())
+                .await
+                .unwrap()
+                .expect("crosschain_messages row must exist");
+            let case = format!(
+                "stored {stored:?}, incoming {incoming:?}, incoming destination {incoming_destination:?}"
+            );
+            assert_eq!(row.status, expected_status, "status: {case}");
+            assert_eq!(
+                row.dst_chain_id,
+                Some(expected_destination.0),
+                "dst_chain_id: {case}"
+            );
+            assert_eq!(
+                row.dst_tx_hash,
+                Some(vec![expected_destination.1]),
+                "dst_tx_hash: {case}"
+            );
+            assert_eq!(
+                row.recipient_address,
+                Some(vec![expected_destination.2]),
+                "recipient_address: {case}"
+            );
+        }
     }
 
     /// Destination-only finalized row: executed body, no source side. Mirrors
@@ -1091,6 +1706,8 @@ mod tests {
             transfers: vec![],
             amb_confirmations: vec![],
             amb_anomalies: vec![],
+            op_interop_events: vec![],
+            unsettled: false,
         }
     }
 
@@ -1123,6 +1740,8 @@ mod tests {
             transfers: vec![],
             amb_confirmations: vec![],
             amb_anomalies: vec![],
+            op_interop_events: vec![],
+            unsettled: false,
         }
     }
 
@@ -1516,6 +2135,8 @@ mod tests {
             transfers: vec![],
             amb_confirmations: vec![],
             amb_anomalies: vec![],
+            op_interop_events: vec![],
+            unsettled: false,
         }
     }
 
@@ -1771,6 +2392,8 @@ mod tests {
             transfers: vec![],
             amb_confirmations: vec![],
             amb_anomalies: vec![],
+            op_interop_events: vec![],
+            unsettled: false,
         }
     }
 
@@ -1909,6 +2532,496 @@ mod tests {
         let row = load(&db).await;
         assert_eq!(row.dst_chain_id, None);
         assert_eq!(row.protocol_metadata, None);
+    }
+
+    // --- `op_interop` namespace: one-level deep merge at upsert ---
+
+    fn op_interop_source_json() -> serde_json::Value {
+        serde_json::json!({"block_number": 498922, "block_hash": "0x85", "log_index": 1})
+    }
+
+    fn op_interop_destination_json() -> serde_json::Value {
+        serde_json::json!({"block_number": 895701, "block_hash": "0x7e", "log_index": 3})
+    }
+
+    fn op_interop_executing_message_json() -> serde_json::Value {
+        serde_json::json!({
+            "msg_hash": "0xbb",
+            "log_index": 0,
+            "identifier": {
+                "origin": "0x4200000000000000000000000000000000000023",
+                "chain_id": "420130019",
+                "block_number": "498922",
+                "log_index": "1",
+                "timestamp": "1794670098",
+            }
+        })
+    }
+
+    /// What a source-only (`initiated`) flush carries.
+    fn op_interop_source_only_meta_json() -> serde_json::Value {
+        serde_json::json!({
+            "op_interop": {"nonce": "0", "source": op_interop_source_json()}
+        })
+    }
+
+    /// What a flush of a completed, paired message carries.
+    fn op_interop_complete_meta_json() -> serde_json::Value {
+        serde_json::json!({
+            "op_interop": {
+                "nonce": "0",
+                "source": op_interop_source_json(),
+                "destination": op_interop_destination_json(),
+                "executing_message": op_interop_executing_message_json(),
+            }
+        })
+    }
+
+    /// The case the one-level rule exists for: a source-only flush after a
+    /// complete one (a retry or rescan re-read the source block after the
+    /// message was finalized and evicted). A shallow `||` would replace the
+    /// stored `op_interop` object whole and erase the destination part.
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_protocol_metadata_merge_op_interop_unions_leg_keys() {
+        let test_db = init_db("protocol_metadata_merge_op_interop_unions_leg_keys").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+
+        flush(
+            &db,
+            merge_test_row(Some(DST_CHAIN), Some(op_interop_complete_meta_json())),
+        )
+        .await;
+        flush(
+            &db,
+            merge_test_row(Some(DST_CHAIN), Some(op_interop_source_only_meta_json())),
+        )
+        .await;
+
+        let row = load(&db).await;
+        assert_eq!(
+            row.protocol_metadata,
+            Some(op_interop_complete_meta_json()),
+            "a source-only re-flush must keep destination and executing_message"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_protocol_metadata_merge_op_interop_incoming_adds_destination() {
+        let test_db = init_db("protocol_metadata_merge_op_interop_incoming_adds_destination").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+
+        flush(
+            &db,
+            merge_test_row(Some(DST_CHAIN), Some(op_interop_source_only_meta_json())),
+        )
+        .await;
+        flush(
+            &db,
+            merge_test_row(Some(DST_CHAIN), Some(op_interop_complete_meta_json())),
+        )
+        .await;
+
+        let row = load(&db).await;
+        assert_eq!(row.protocol_metadata, Some(op_interop_complete_meta_json()));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_protocol_metadata_merge_op_interop_only_stored_is_kept() {
+        let test_db = init_db("protocol_metadata_merge_op_interop_only_stored_is_kept").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+
+        flush(
+            &db,
+            merge_test_row(Some(DST_CHAIN), Some(op_interop_complete_meta_json())),
+        )
+        .await;
+        flush(&db, merge_test_row(Some(DST_CHAIN), None)).await;
+
+        let row = load(&db).await;
+        assert_eq!(row.protocol_metadata, Some(op_interop_complete_meta_json()));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_protocol_metadata_merge_op_interop_only_incoming_is_written() {
+        let test_db = init_db("protocol_metadata_merge_op_interop_only_incoming_is_written").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+
+        flush(&db, merge_test_row(Some(DST_CHAIN), None)).await;
+        flush(
+            &db,
+            merge_test_row(Some(DST_CHAIN), Some(op_interop_source_only_meta_json())),
+        )
+        .await;
+
+        let row = load(&db).await;
+        assert_eq!(
+            row.protocol_metadata,
+            Some(op_interop_source_only_meta_json())
+        );
+    }
+
+    // --- `op_interop_events` ledger rows ---
+
+    fn op_interop_event(
+        log_index: i64,
+        event_kind: &str,
+        event_data: serde_json::Value,
+    ) -> op_interop_events::ActiveModel {
+        op_interop_events::ActiveModel {
+            bridge_id: ActiveValue::Set(BRIDGE_ID),
+            chain_id: ActiveValue::Set(SRC_CHAIN),
+            block_hash: ActiveValue::Set(vec![0xB1; 32]),
+            log_index: ActiveValue::Set(log_index),
+            block_number: ActiveValue::Set(498_922),
+            block_timestamp: ActiveValue::Set(ts(1_000)),
+            tx_hash: ActiveValue::Set(vec![0x7A; 32]),
+            event_kind: ActiveValue::Set(event_kind.to_string()),
+            message_id: ActiveValue::Set(Some(MESSAGE_ID)),
+            message_hash: ActiveValue::Set(Some(vec![0x27; 32])),
+            src_chain_id: ActiveValue::Set(None),
+            src_block_number: ActiveValue::Set(None),
+            src_log_index: ActiveValue::Set(None),
+            event_data: ActiveValue::Set(event_data),
+            state: ActiveValue::Set(OpInteropEventState::Confirmed.as_str().to_string()),
+            confirmed_seen_at: ActiveValue::NotSet,
+            retracted_seen_at: ActiveValue::NotSet,
+            created_at: ActiveValue::NotSet,
+            updated_at: ActiveValue::NotSet,
+        }
+    }
+
+    fn with_state(
+        mut leg: op_interop_events::ActiveModel,
+        state: OpInteropEventState,
+    ) -> op_interop_events::ActiveModel {
+        leg.state = ActiveValue::Set(state.as_str().to_string());
+        leg
+    }
+
+    fn merge_test_row_with_legs(legs: Vec<op_interop_events::ActiveModel>) -> ConsolidatedMessage {
+        let mut entry = merge_test_row(Some(DST_CHAIN), None);
+        entry.op_interop_events = legs;
+        entry
+    }
+
+    async fn load_op_interop_events(db: &InterchainDatabase) -> Vec<op_interop_events::Model> {
+        op_interop_events::Entity::find()
+            .order_by_asc(op_interop_events::Column::LogIndex)
+            .all(db.db.as_ref())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_flush_op_interop_events_twice_keeps_one_row_and_updates_data() {
+        let test_db = init_db("flush_op_interop_events_twice_keeps_one_row").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+
+        flush(
+            &db,
+            merge_test_row_with_legs(vec![op_interop_event(
+                1,
+                "sent_message",
+                serde_json::json!({"nonce": "0"}),
+            )]),
+        )
+        .await;
+        let first = load_op_interop_events(&db).await;
+        assert_eq!(first.len(), 1);
+
+        // The same log again, decoded differently (a replay after a decoder
+        // fix): the row is repaired in place, not duplicated.
+        flush(
+            &db,
+            merge_test_row_with_legs(vec![op_interop_event(
+                1,
+                "sent_message",
+                serde_json::json!({"nonce": "0", "sender": "0xaa"}),
+            )]),
+        )
+        .await;
+
+        let legs = load_op_interop_events(&db).await;
+        assert_eq!(legs.len(), 1, "a replayed log must not add a row: {legs:?}");
+        let leg = &legs[0];
+        assert_eq!(leg.bridge_id, BRIDGE_ID);
+        assert_eq!(leg.chain_id, SRC_CHAIN);
+        assert_eq!(leg.block_hash, vec![0xB1; 32]);
+        assert_eq!(leg.log_index, 1);
+        assert_eq!(leg.event_kind, "sent_message");
+        assert_eq!(leg.message_id, Some(MESSAGE_ID));
+        assert_eq!(
+            leg.event_data,
+            serde_json::json!({"nonce": "0", "sender": "0xaa"})
+        );
+        assert_eq!(leg.created_at, first[0].created_at);
+    }
+
+    fn unlinked(mut leg: op_interop_events::ActiveModel) -> op_interop_events::ActiveModel {
+        leg.message_id = ActiveValue::Set(None);
+        leg.message_hash = ActiveValue::Set(None);
+        leg
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_upsert_op_interop_events_never_clears_a_link() {
+        let test_db = init_db("upsert_op_interop_events_never_clears_a_link").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+
+        // (a) Linked by the flush first, then rewritten unlinked by ingestion.
+        flush(
+            &db,
+            merge_test_row_with_legs(vec![op_interop_event(
+                0,
+                "executing_message",
+                serde_json::json!({"msg_hash": "0x01"}),
+            )]),
+        )
+        .await;
+        let first = load_op_interop_events(&db).await;
+        let mut row = unlinked(op_interop_event(
+            0,
+            "executing_message",
+            serde_json::json!({"msg_hash": "0x02"}),
+        ));
+        row.src_chain_id = ActiveValue::Set(Some(SRC_CHAIN));
+        super::upsert_op_interop_events(db.db.as_ref(), vec![row])
+            .await
+            .unwrap();
+        let legs = load_op_interop_events(&db).await;
+        assert_eq!(legs.len(), 1);
+        assert_eq!(legs[0].message_id, Some(MESSAGE_ID));
+        assert_eq!(legs[0].message_hash, Some(vec![0x27; 32]));
+        assert_eq!(legs[0].event_data, serde_json::json!({"msg_hash": "0x02"}));
+        assert_eq!(legs[0].src_chain_id, Some(SRC_CHAIN));
+        assert_eq!(legs[0].created_at, first[0].created_at);
+
+        // (b) Ingestion first, then the flush links the row.
+        super::upsert_op_interop_events(
+            db.db.as_ref(),
+            vec![unlinked(op_interop_event(
+                1,
+                "executing_message",
+                serde_json::json!({}),
+            ))],
+        )
+        .await
+        .unwrap();
+        flush(
+            &db,
+            merge_test_row_with_legs(vec![op_interop_event(
+                1,
+                "executing_message",
+                serde_json::json!({}),
+            )]),
+        )
+        .await;
+        let legs = load_op_interop_events(&db).await;
+        assert_eq!(legs[1].log_index, 1);
+        assert_eq!(legs[1].message_id, Some(MESSAGE_ID));
+
+        // (c) Two unlinked rows with one key in one call are deduplicated.
+        super::upsert_op_interop_events(
+            db.db.as_ref(),
+            vec![
+                unlinked(op_interop_event(
+                    2,
+                    "executing_message",
+                    serde_json::json!({}),
+                )),
+                unlinked(op_interop_event(
+                    2,
+                    "executing_message",
+                    serde_json::json!({}),
+                )),
+            ],
+        )
+        .await
+        .unwrap();
+        let legs = load_op_interop_events(&db).await;
+        assert_eq!(legs.iter().filter(|leg| leg.log_index == 2).count(), 1);
+    }
+
+    fn state_leg(log_index: i64, state: OpInteropEventState) -> op_interop_events::ActiveModel {
+        with_state(
+            op_interop_event(log_index, "sent_message", serde_json::json!({})),
+            state,
+        )
+    }
+
+    async fn upsert_ledger(db: &InterchainDatabase, legs: Vec<op_interop_events::ActiveModel>) {
+        super::upsert_op_interop_events(db.db.as_ref(), legs)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_op_interop_events_state_provisional_then_confirmed_stamps_once() {
+        let test_db = init_db("op_interop_events_state_provisional_then_confirmed").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+
+        upsert_ledger(&db, vec![state_leg(1, OpInteropEventState::Provisional)]).await;
+        let first = load_op_interop_events(&db).await;
+        assert_eq!(first[0].state, "provisional");
+        assert_eq!(first[0].confirmed_seen_at, None);
+
+        upsert_ledger(&db, vec![state_leg(1, OpInteropEventState::Confirmed)]).await;
+        let second = load_op_interop_events(&db).await;
+        assert_eq!(second[0].state, "confirmed");
+        assert!(second[0].confirmed_seen_at.is_some());
+        assert_eq!(second[0].retracted_seen_at, None);
+        assert_eq!(second[0].created_at, first[0].created_at);
+
+        upsert_ledger(&db, vec![state_leg(1, OpInteropEventState::Confirmed)]).await;
+        let third = load_op_interop_events(&db).await;
+        assert_eq!(third[0].state, "confirmed");
+        assert_eq!(third[0].confirmed_seen_at, second[0].confirmed_seen_at);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_op_interop_events_state_never_leaves_confirmed_or_retracted() {
+        let test_db = init_db("op_interop_events_state_never_leaves_terminal").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+
+        // Key A (log 1): confirmed, then a provisional read must not move it back.
+        upsert_ledger(&db, vec![state_leg(1, OpInteropEventState::Confirmed)]).await;
+        upsert_ledger(&db, vec![state_leg(1, OpInteropEventState::Provisional)]).await;
+        let rows = load_op_interop_events(&db).await;
+        assert_eq!(rows[0].state, "confirmed");
+        assert_eq!(rows[0].confirmed_seen_at, None);
+
+        // Key B (log 2): provisional, then retracted.
+        upsert_ledger(&db, vec![state_leg(2, OpInteropEventState::Provisional)]).await;
+        upsert_ledger(&db, vec![state_leg(2, OpInteropEventState::Retracted)]).await;
+        let retracted = load_op_interop_events(&db).await;
+        assert_eq!(retracted[1].state, "retracted");
+        assert!(retracted[1].retracted_seen_at.is_some());
+        assert_eq!(retracted[1].confirmed_seen_at, None);
+
+        // A retracted row stays retracted against provisional and confirmed.
+        upsert_ledger(&db, vec![state_leg(2, OpInteropEventState::Provisional)]).await;
+        upsert_ledger(&db, vec![state_leg(2, OpInteropEventState::Confirmed)]).await;
+        let after = load_op_interop_events(&db).await;
+        assert_eq!(after[1].state, "retracted");
+        assert_eq!(after[1].retracted_seen_at, retracted[1].retracted_seen_at);
+        assert_eq!(after[1].confirmed_seen_at, None);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_op_interop_events_state_stamp_is_utc() {
+        let test_db = init_db("op_interop_events_state_stamp_is_utc").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+
+        let tx = db.db.begin().await.unwrap();
+        tx.execute_unprepared("SET LOCAL TIME ZONE 'Asia/Tokyo'")
+            .await
+            .unwrap();
+        super::upsert_op_interop_events(&tx, vec![state_leg(1, OpInteropEventState::Provisional)])
+            .await
+            .unwrap();
+        super::upsert_op_interop_events(&tx, vec![state_leg(1, OpInteropEventState::Confirmed)])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let rows = load_op_interop_events(&db).await;
+        let stamp = rows[0].confirmed_seen_at.expect("stamped");
+        let skew = (stamp - chrono::Utc::now().naive_utc()).num_seconds().abs();
+        assert!(skew < 60, "stamp {stamp} is {skew}s from UTC now");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_op_interop_events_link_rule_holds_with_state() {
+        let test_db = init_db("op_interop_events_link_rule_holds_with_state").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+
+        // Provisional unlinked, then confirmed linked: confirmed and linked.
+        upsert_ledger(
+            &db,
+            vec![unlinked(state_leg(1, OpInteropEventState::Provisional))],
+        )
+        .await;
+        upsert_ledger(&db, vec![state_leg(1, OpInteropEventState::Confirmed)]).await;
+        // Confirmed linked, then provisional unlinked: still confirmed, linked.
+        upsert_ledger(&db, vec![state_leg(2, OpInteropEventState::Confirmed)]).await;
+        upsert_ledger(
+            &db,
+            vec![unlinked(state_leg(2, OpInteropEventState::Provisional))],
+        )
+        .await;
+
+        let rows = load_op_interop_events(&db).await;
+        for row in &rows {
+            assert_eq!(row.state, "confirmed", "log {}", row.log_index);
+            assert_eq!(row.message_id, Some(MESSAGE_ID), "log {}", row.log_index);
+            assert_eq!(row.message_hash, Some(vec![0x27; 32]));
+        }
+    }
+
+    /// Two rows with one primary key in a single statement would fail the
+    /// statement, and with it the whole maintenance transaction.
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_flush_op_interop_events_duplicate_key_in_one_flush_does_not_fail() {
+        let test_db = init_db("flush_op_interop_events_duplicate_key_in_one_flush").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+
+        flush(
+            &db,
+            merge_test_row_with_legs(vec![
+                op_interop_event(3, "relayed_message", serde_json::json!({"nonce": "first"})),
+                op_interop_event(0, "executing_message", serde_json::json!({})),
+                op_interop_event(3, "relayed_message", serde_json::json!({"nonce": "last"})),
+            ]),
+        )
+        .await;
+
+        let legs = load_op_interop_events(&db).await;
+        assert_eq!(
+            legs.iter().map(|leg| leg.log_index).collect::<Vec<_>>(),
+            vec![0, 3]
+        );
+        assert_eq!(
+            legs[1].event_data,
+            serde_json::json!({"nonce": "last"}),
+            "the last row for a key wins"
+        );
+        // The message row of the same flush was written too.
+        assert_eq!(load(&db).await.id, MESSAGE_ID);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_flush_without_op_interop_events_writes_no_leg_rows() {
+        let test_db = init_db("flush_without_op_interop_events_writes_no_leg_rows").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+
+        flush(&db, merge_test_row(Some(DST_CHAIN), None)).await;
+
+        assert_eq!(load(&db).await.id, MESSAGE_ID);
+        assert!(load_op_interop_events(&db).await.is_empty());
     }
 
     /// Cohort size that exceeds PostgreSQL's planner stack for a row-valued
@@ -2664,7 +3777,7 @@ mod tests {
         );
     }
 
-    // --- `attach_detached_confirmations` (xdai-lost-confirmations) ---
+    // --- `attach_detached_evidence` (xdai-lost-confirmations) ---
 
     /// A confirmation row for `(message_id, BRIDGE_ID)` by validator
     /// `[validator; 20]`, naming transaction `[tx_byte; 32]`.
@@ -2688,16 +3801,17 @@ mod tests {
     fn detached_for(
         message_id: i64,
         validators: &[u8],
-        confirmation_only: bool,
-    ) -> (Key, DetachedConfirmations) {
+        evidence_only: bool,
+    ) -> (Key, DetachedEvidence) {
         (
             Key::new(message_id, BRIDGE_ID as BridgeId),
-            DetachedConfirmations {
+            DetachedEvidence {
+                protocol_metadata: None,
                 confirmations: validators
                     .iter()
                     .map(|validator| confirmation_model(message_id, *validator, 0xC0))
                     .collect(),
-                confirmation_only,
+                evidence_only,
             },
         )
     }
@@ -2726,7 +3840,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_attach_detached_confirmations_writes_rows_and_resolves_confirmation_only_key() {
+    async fn test_attach_detached_evidence_writes_rows_and_resolves_evidence_only_key() {
         let test_db = init_db("attach_writes_and_resolves").await;
         let db = InterchainDatabase::new(test_db.client());
         seed_fk_prerequisites(&db).await;
@@ -2735,7 +3849,7 @@ mod tests {
         let detached = vec![detached_for(MESSAGE_ID, &[1, 2], true)];
         let conn = db.db.as_ref();
         let tx = conn.begin().await.unwrap();
-        let resolved = attach_detached_confirmations(&tx, &detached).await.unwrap();
+        let resolved = attach_detached_evidence(&tx, &detached).await.unwrap();
         tx.commit().await.unwrap();
 
         assert_eq!(resolved, vec![Key::new(MESSAGE_ID, BRIDGE_ID as BridgeId)]);
@@ -2750,8 +3864,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_attach_detached_confirmations_with_other_evidence_writes_rows_but_does_not_resolve()
-     {
+    async fn test_attach_detached_evidence_with_other_evidence_writes_rows_but_does_not_resolve() {
         let test_db = init_db("attach_other_evidence_not_resolved").await;
         let db = InterchainDatabase::new(test_db.client());
         seed_fk_prerequisites(&db).await;
@@ -2760,7 +3873,7 @@ mod tests {
         let detached = vec![detached_for(MESSAGE_ID, &[1, 2], false)];
         let conn = db.db.as_ref();
         let tx = conn.begin().await.unwrap();
-        let resolved = attach_detached_confirmations(&tx, &detached).await.unwrap();
+        let resolved = attach_detached_evidence(&tx, &detached).await.unwrap();
         tx.commit().await.unwrap();
 
         assert!(
@@ -2775,8 +3888,7 @@ mod tests {
     /// failed statement would poison the whole maintenance transaction.
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_attach_detached_confirmations_for_unstored_key_writes_nothing_and_keeps_tx_usable()
-     {
+    async fn test_attach_detached_evidence_for_unstored_key_writes_nothing_and_keeps_tx_usable() {
         let test_db = init_db("attach_unstored_key_keeps_tx_usable").await;
         let db = InterchainDatabase::new(test_db.client());
         seed_fk_prerequisites(&db).await;
@@ -2784,7 +3896,7 @@ mod tests {
         let detached = vec![detached_for(MESSAGE_ID, &[1, 2], true)];
         let conn = db.db.as_ref();
         let tx = conn.begin().await.unwrap();
-        let resolved = attach_detached_confirmations(&tx, &detached).await.unwrap();
+        let resolved = attach_detached_evidence(&tx, &detached).await.unwrap();
         assert_eq!(resolved, Vec::<Key>::new());
 
         // A poisoned transaction (SQLSTATE 25P02) would fail this.
@@ -2797,7 +3909,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_attach_detached_confirmations_keeps_first_stored_row_for_same_validator() {
+    async fn test_attach_detached_evidence_keeps_first_stored_row_for_same_validator() {
         let test_db = init_db("attach_keeps_first_stored_row").await;
         let db = InterchainDatabase::new(test_db.client());
         seed_fk_prerequisites(&db).await;
@@ -2812,14 +3924,15 @@ mod tests {
         // The same validator arrives again naming transaction B (0xB0).
         let detached = vec![(
             Key::new(MESSAGE_ID, BRIDGE_ID as BridgeId),
-            DetachedConfirmations {
+            DetachedEvidence {
+                protocol_metadata: None,
                 confirmations: vec![confirmation_model(MESSAGE_ID, 1, 0xB0)],
-                confirmation_only: true,
+                evidence_only: true,
             },
         )];
         let conn = db.db.as_ref();
         let tx = conn.begin().await.unwrap();
-        attach_detached_confirmations(&tx, &detached).await.unwrap();
+        attach_detached_evidence(&tx, &detached).await.unwrap();
         tx.commit().await.unwrap();
 
         let rows = load_confirmations(&db, MESSAGE_ID).await;
@@ -2852,7 +3965,7 @@ mod tests {
         let detached = vec![detached_for(MESSAGE_ID, &[1, 2], true)];
         let conn = db.db.as_ref();
         let tx = conn.begin().await.unwrap();
-        let resolved = attach_detached_confirmations(&tx, &detached).await.unwrap();
+        let resolved = attach_detached_evidence(&tx, &detached).await.unwrap();
         assert_eq!(resolved.len(), 1);
         remove_finalized_from_pending(&tx, &resolved).await.unwrap();
         tx.rollback().await.unwrap();
@@ -2872,7 +3985,7 @@ mod tests {
     /// result accumulated across chunks.
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_attach_detached_confirmations_cohort_over_stack_depth() {
+    async fn test_attach_detached_evidence_cohort_over_stack_depth() {
         let test_db = init_db("attach_cohort_over_stack_depth").await;
         let db = InterchainDatabase::new(test_db.client());
         seed_fk_prerequisites(&db).await;
@@ -2890,11 +4003,11 @@ mod tests {
         flush_to_final_storage(&seed_tx, seeded).await.unwrap();
         seed_tx.commit().await.unwrap();
 
-        let detached: Vec<(Key, DetachedConfirmations)> = (1..=OVER_STACK_DEPTH_COHORT)
+        let detached: Vec<(Key, DetachedEvidence)> = (1..=OVER_STACK_DEPTH_COHORT)
             .map(|id| detached_for(id, &[1], true))
             .collect();
         let tx = conn.begin().await.unwrap();
-        let mut resolved = attach_detached_confirmations(&tx, &detached).await.unwrap();
+        let mut resolved = attach_detached_evidence(&tx, &detached).await.unwrap();
         tx.commit().await.unwrap();
 
         resolved.sort_by_key(|key| key.message_id);
@@ -2916,7 +4029,7 @@ mod tests {
     /// an aborted transaction, in which any further statement fails.
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_attach_detached_confirmations_empty_input_issues_no_statement() {
+    async fn test_attach_detached_evidence_empty_input_issues_no_statement() {
         let test_db = init_db("attach_empty_input_no_statement").await;
         let db = InterchainDatabase::new(test_db.client());
 
@@ -2928,7 +4041,7 @@ mod tests {
         );
 
         assert_eq!(
-            attach_detached_confirmations(&tx, &[]).await.unwrap(),
+            attach_detached_evidence(&tx, &[]).await.unwrap(),
             Vec::<Key>::new(),
             "empty input must return before its first statement"
         );
@@ -2936,7 +4049,273 @@ mod tests {
         // Probe sanity check: non-empty input does issue a statement, and so
         // fails in the aborted transaction.
         let one = vec![detached_for(MESSAGE_ID, &[1], true)];
-        assert!(attach_detached_confirmations(&tx, &one).await.is_err());
+        assert!(attach_detached_evidence(&tx, &one).await.is_err());
         tx.rollback().await.unwrap();
+    }
+
+    // --- Guarded overwrite of unsettled entries ---
+
+    fn overwrite_row(
+        status: MessageStatus,
+        dst_tx_hash: Option<Vec<u8>>,
+        init_secs: i64,
+        metadata: serde_json::Value,
+    ) -> ConsolidatedMessage {
+        let mut entry = merge_test_row(Some(DST_CHAIN), Some(metadata));
+        entry.message.status = ActiveValue::Set(status);
+        entry.message.init_timestamp = ActiveValue::Set(ts(init_secs));
+        entry.message.last_update_timestamp =
+            ActiveValue::Set(dst_tx_hash.as_ref().map(|_| ts(init_secs)));
+        entry.message.dst_tx_hash = ActiveValue::Set(dst_tx_hash);
+        entry
+    }
+
+    fn unsettled(mut entry: ConsolidatedMessage) -> ConsolidatedMessage {
+        entry.unsettled = true;
+        entry
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_overwrite_unsettled_rewrites_a_non_terminal_uncounted_row() {
+        let test_db = init_db("overwrite_unsettled_rewrites").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+
+        flush(
+            &db,
+            overwrite_row(
+                MessageStatus::PendingFinality,
+                Some(vec![0xD5; 32]),
+                1_000,
+                serde_json::json!({"op_interop": {"nonce": "0", "executing_message": {"log_index": 0}}}),
+            ),
+        )
+        .await;
+        flush(
+            &db,
+            unsettled(overwrite_row(
+                MessageStatus::Initiated,
+                None,
+                2_000,
+                serde_json::json!({"op_interop": {"nonce": "0"}}),
+            )),
+        )
+        .await;
+
+        let row = load(&db).await;
+        assert_eq!(row.status, MessageStatus::Initiated);
+        assert_eq!(row.dst_tx_hash, None);
+        assert_eq!(row.last_update_timestamp, None);
+        assert_eq!(row.init_timestamp, ts(2_000), "a revived source moves it");
+        assert_eq!(
+            row.protocol_metadata,
+            Some(serde_json::json!({"op_interop": {"nonce": "0"}})),
+            "the metadata is replaced whole"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_overwrite_unsettled_refuses_terminal_and_counted_rows() {
+        let test_db = init_db("overwrite_unsettled_refuses").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+        let stored_meta = serde_json::json!({"op_interop": {"nonce": "0", "executing_message": {"log_index": 0}}});
+
+        // A stored `completed` row.
+        flush(
+            &db,
+            overwrite_row(
+                MessageStatus::Completed,
+                Some(vec![0xD5; 32]),
+                1_000,
+                stored_meta.clone(),
+            ),
+        )
+        .await;
+        let before = load(&db).await;
+        flush(
+            &db,
+            unsettled(overwrite_row(
+                MessageStatus::Initiated,
+                None,
+                2_000,
+                serde_json::json!({"op_interop": {"nonce": "0"}}),
+            )),
+        )
+        .await;
+        let after = load(&db).await;
+        assert_eq!(after.status, MessageStatus::Completed);
+        assert_eq!(after.dst_tx_hash, before.dst_tx_hash);
+        assert_eq!(after.init_timestamp, before.init_timestamp);
+        assert_eq!(after.protocol_metadata, Some(stored_meta.clone()));
+
+        // A stored non-terminal row that is already counted.
+        db.db
+            .execute_unprepared(&format!(
+                "UPDATE crosschain_messages SET status = 'initiated', stats_processed = 1 \
+                 WHERE id = {MESSAGE_ID} AND bridge_id = {BRIDGE_ID}"
+            ))
+            .await
+            .unwrap();
+        let before = load(&db).await;
+        flush(
+            &db,
+            unsettled(overwrite_row(
+                MessageStatus::PendingFinality,
+                None,
+                3_000,
+                serde_json::json!({"op_interop": {"nonce": "9"}}),
+            )),
+        )
+        .await;
+        let after = load(&db).await;
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.init_timestamp, before.init_timestamp);
+        assert_eq!(after.protocol_metadata, before.protocol_metadata);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_overwrite_unsettled_all_refused_batch_is_ok() {
+        let test_db = init_db("overwrite_unsettled_all_refused").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+        flush(
+            &db,
+            overwrite_row(
+                MessageStatus::Completed,
+                Some(vec![0xD5; 32]),
+                1_000,
+                serde_json::json!({}),
+            ),
+        )
+        .await;
+
+        // `flush` unwraps: it panics if the refused batch were an error.
+        flush(
+            &db,
+            unsettled(overwrite_row(
+                MessageStatus::Initiated,
+                None,
+                2_000,
+                serde_json::json!({}),
+            )),
+        )
+        .await;
+        assert_eq!(load(&db).await.status, MessageStatus::Completed);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_overwrite_unsettled_inserts_a_new_row() {
+        let test_db = init_db("overwrite_unsettled_inserts").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+
+        flush(
+            &db,
+            unsettled(overwrite_row(
+                MessageStatus::Invalidated,
+                None,
+                1_000,
+                serde_json::json!({"op_interop": {"nonce": "0"}}),
+            )),
+        )
+        .await;
+
+        let row = load(&db).await;
+        assert_eq!(row.status, MessageStatus::Invalidated);
+        assert_eq!(row.init_timestamp, ts(1_000));
+    }
+
+    #[test]
+    fn test_overwrite_sql_has_the_guard() {
+        let sql = crosschain_messages::Entity::insert(crosschain_messages::ActiveModel {
+            id: ActiveValue::Set(MESSAGE_ID),
+            bridge_id: ActiveValue::Set(BRIDGE_ID),
+            status: ActiveValue::Set(MessageStatus::Initiated),
+            src_chain_id: ActiveValue::Set(SRC_CHAIN),
+            ..Default::default()
+        })
+        .on_conflict(super::crosschain_messages_overwrite_unsettled())
+        .build(DbBackend::Postgres)
+        .sql;
+
+        let (_, after_update) = sql
+            .split_once("DO UPDATE SET")
+            .expect("the policy updates on conflict");
+        assert!(
+            after_update.contains(
+                "WHERE crosschain_messages.status::text NOT IN ('completed', 'failed', 'expired') \
+                 AND crosschain_messages.stats_processed = 0"
+            ),
+            "{sql}"
+        );
+    }
+
+    // --- Sweep statements ---
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_provisional_events_select_and_retract() {
+        use crate::indexer::failure_ledger::BlockRange;
+
+        let test_db = init_db("provisional_events_select_and_retract").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+
+        let row_at = |log_index: i64, block: i64, state: OpInteropEventState| {
+            let mut leg = state_leg(log_index, state);
+            leg.block_number = ActiveValue::Set(block);
+            leg
+        };
+        upsert_ledger(
+            &db,
+            vec![
+                row_at(1, 10, OpInteropEventState::Provisional),
+                row_at(2, 20, OpInteropEventState::Provisional),
+                row_at(3, 15, OpInteropEventState::Confirmed),
+                row_at(4, 30, OpInteropEventState::Provisional),
+            ],
+        )
+        .await;
+        db.record_indexer_failures(
+            BRIDGE_ID,
+            SRC_CHAIN,
+            &[(BlockRange { from: 18, to: 22 }, "test".to_string())],
+        )
+        .await
+        .unwrap();
+
+        let rows =
+            super::provisional_op_interop_events(db.db.as_ref(), BRIDGE_ID, SRC_CHAIN, 25, 100)
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0].block_number, rows[0].log_index), (10, 1));
+        assert_eq!(rows[0].event_kind, "sent_message");
+
+        let keys: Vec<(Vec<u8>, i64)> = rows
+            .iter()
+            .map(|row| (row.block_hash.clone(), row.log_index))
+            .collect();
+        let changed = super::retract_op_interop_events(db.db.as_ref(), BRIDGE_ID, SRC_CHAIN, &keys)
+            .await
+            .unwrap();
+        assert_eq!(changed, 1);
+        let stored = load_op_interop_events(&db).await;
+        let retracted = stored.iter().find(|row| row.log_index == 1).unwrap();
+        assert_eq!(retracted.state, "retracted");
+        assert!(retracted.retracted_seen_at.is_some());
+
+        let again = super::retract_op_interop_events(db.db.as_ref(), BRIDGE_ID, SRC_CHAIN, &keys)
+            .await
+            .unwrap();
+        assert_eq!(
+            again, 0,
+            "a row that is no longer provisional is left alone"
+        );
     }
 }

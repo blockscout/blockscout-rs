@@ -11,6 +11,7 @@ This file doubles as the shared reference for the whole `config/` tree: grammar,
 | `config/omnibridge` | AMB/Omnibridge only, mainnet + testnet | [ENVs.md](omnibridge/ENVs.md) |
 | `config/avalanche` | Avalanche ICM/ICTT only: C-Chain, NUMINE, Henesys | [ENVs.md](avalanche/ENVs.md) |
 | `config/xdai` | xDai bridge only, mainnet + testnet | [ENVs.md](xdai/ENVs.md) |
+| `config/op-interop` | OP Stack native interop only: OP Labs `sepolia-devnet-4` / `sepolia-devnet-5`, `interop-demo-0` / `interop-demo-1` and staging `op-int-0` / `uni-int-0` | [ENVs.md](op-interop/ENVs.md) |
 
 ## Prefixes and grammar
 
@@ -177,7 +178,7 @@ code (e.g. `alloy-transport-http`'s debug span) may render.
 | `bridge_id` | *(taken from the path)* | yes | — |
 | `name` | `__NAME` | yes | — |
 | `type` | `__TYPE` | yes | — (`amb`, `avalanche_native`, …) |
-| `indexer_type` | `__INDEXER_TYPE` | no | `unknown` (`icm_ictt` \| `amb`) |
+| `indexer_type` | `__INDEXER_TYPE` | no | `unknown` (`icm_ictt` \| `amb` \| `xdai` \| `op_interop`) |
 | `enabled` | `__ENABLED` | yes | — |
 | `api_url` | `__API_URL` | yes (may be `null`) | — |
 | `ui_url` | `__UI_URL` | yes (may be `null`) | — |

@@ -14,7 +14,11 @@ actix-prost = { version = "0.3.0" }
 actix-prost-build = { version = "0.3.0" }
 actix-prost-macros = { version = "0.3.0" }
 actix-web = { version = "4.2" }
-alloy = { version = "1.0", default-features = false, features = ["std", "reqwest", "essentials", "consensus", "eips", "k256", "network", "provider-anvil-api", "node-bindings"] }
+# `reqwest-native-tls` is the only TLS backend of the RPC transport: with default
+# features off, alloy's `reqwest` 0.13 has none, and every `https` RPC fails. Native
+# TLS reuses the OpenSSL stack our own `reqwest` 0.12 already links and builds no
+# aws-lc-sys. `provider_layers::rpc_client_builder` fails to compile without it.
+alloy = { version = "1.0", default-features = false, features = ["std", "reqwest", "reqwest-native-tls", "essentials", "consensus", "eips", "k256", "network", "provider-anvil-api", "node-bindings"] }
 alloy-json-rpc = { version = "1.0.41" }
 anyhow = { version = "1.0" }
 async-std = { version = "1.12.0" }
@@ -45,7 +49,7 @@ lazy_static = { version = "1.5" }
 moka = { version = "0.12", features = ["future"] }
 parking_lot = { version = "0.12" }
 pretty_assertions = { version = "1.3" }
-prometheus = { version = "0.13" }
+prometheus = { version = "0.14" }
 prost = { version = "0.14" }
 prost-build = { version = "0.14" }
 prost-types = { version = "0.14" }

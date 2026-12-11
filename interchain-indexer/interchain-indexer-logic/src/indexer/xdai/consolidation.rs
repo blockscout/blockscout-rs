@@ -10,7 +10,7 @@ use interchain_indexer_entity::{
 use sea_orm::{ActiveValue, prelude::BigDecimal};
 
 use crate::message_buffer::{
-    Consolidate, ConsolidatedMessage, DestinationExecution, DetachedConfirmations, Key,
+    Consolidate, ConsolidatedMessage, DestinationExecution, DetachedEvidence, Key,
 };
 
 use super::{
@@ -60,6 +60,8 @@ impl Consolidate for Message {
             // The nonce is contract-issued, so a duplicate key can only be an
             // indexing bug; there is no protocol-level collision to record.
             amb_anomalies: Vec::new(),
+            op_interop_events: Vec::new(),
+            unsettled: false,
         }))
     }
 
@@ -136,22 +138,23 @@ impl Consolidate for Message {
         observations
     }
 
-    /// See `Consolidate::detached_confirmations`. Reads no identity, direction
+    /// See `Consolidate::detached_evidence`. Reads no identity, direction
     /// or chain ids: a Gno->Eth confirmation drained through
     /// `apply_validator_confirmation` carries none of them.
-    fn detached_confirmations(&self, key: &Key) -> Option<DetachedConfirmations> {
+    fn detached_evidence(&self, key: &Key) -> Option<DetachedEvidence> {
         if self.validator_confirmations.is_empty() {
             return None;
         }
-        Some(DetachedConfirmations {
+        Some(DetachedEvidence {
+            protocol_metadata: None,
             confirmations: confirmation_models(self, key),
-            confirmation_only: holds_only_confirmations(self),
+            evidence_only: holds_only_confirmations(self),
         })
     }
 }
 
 /// The confirmation rows of `message` under `key`. Shared by `consolidate` and
-/// `detached_confirmations`, so the attached rows are identical to the ones a
+/// `detached_evidence`, so the attached rows are identical to the ones a
 /// consolidation would have written.
 fn confirmation_models(
     message: &Message,
@@ -1511,7 +1514,7 @@ mod tests {
         assert!(observations[1].detail.contains("source_transaction_hash"));
     }
 
-    // --- `Consolidate::detached_confirmations` ---
+    // --- `Consolidate::detached_evidence` ---
 
     fn confirmation(validator: u8, tx: u8, block: u64) -> ValidatorConfirmation {
         ValidatorConfirmation {
@@ -1524,7 +1527,7 @@ mod tests {
 
     /// An Eth->Gno entry holding only a signature: what a confirmation
     /// arriving after its message was finalized and evicted looks like.
-    fn confirmation_only_entry() -> Message {
+    fn evidence_only_entry() -> Message {
         Message {
             identity: Some(MessageIdentity::Nonce(U256::from(0x1adf_u64))),
             direction: Some(Direction::EthToGno),
@@ -1542,7 +1545,7 @@ mod tests {
     }
 
     #[test]
-    fn detached_confirmations_models_match_consolidate() {
+    fn detached_evidence_models_match_consolidate() {
         let mut message = source_request(0x1adf, addr(2), ts(1_000));
         message
             .validator_confirmations
@@ -1559,7 +1562,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .amb_confirmations;
-        let mut from_hook = message.detached_confirmations(&key).unwrap().confirmations;
+        let mut from_hook = message.detached_evidence(&key).unwrap().confirmations;
         from_consolidate.sort_by_key(|model| set_value!(model.validator_address));
         from_hook.sort_by_key(|model| set_value!(model.validator_address));
 
@@ -1568,13 +1571,13 @@ mod tests {
     }
 
     #[test]
-    fn detached_confirmations_is_confirmation_only_iff_no_evidence() {
+    fn detached_evidence_is_evidence_only_iff_no_evidence() {
         let key = eth_to_gno_key();
-        let base = confirmation_only_entry();
+        let base = evidence_only_entry();
         assert!(
-            base.detached_confirmations(&key)
+            base.detached_evidence(&key)
                 .expect("an entry with confirmations reports them")
-                .confirmation_only,
+                .evidence_only,
             "identity metadata plus confirmations alone is confirmation-only"
         );
 
@@ -1637,10 +1640,10 @@ mod tests {
             let mut message = base.clone();
             set_evidence(&mut message);
             let detached = message
-                .detached_confirmations(&key)
+                .detached_evidence(&key)
                 .unwrap_or_else(|| panic!("{field}: confirmations must still be reported"));
             assert!(
-                !detached.confirmation_only,
+                !detached.evidence_only,
                 "{field} is evidence: the entry must not be confirmation-only"
             );
             assert_eq!(
@@ -1654,7 +1657,7 @@ mod tests {
     /// A Gno->Eth confirmation drained through `apply_validator_confirmation`
     /// carries no identity, direction or chain ids -- only the confirmation.
     #[test]
-    fn detached_confirmations_without_identity_direction_or_chain_ids() {
+    fn detached_evidence_without_identity_direction_or_chain_ids() {
         let message = Message {
             validator_confirmations: std::collections::HashMap::from([(
                 addr(9),
@@ -1666,10 +1669,10 @@ mod tests {
             key_from_native_id(&native_id_blob(100, U256::from(0x140a_u64)).unwrap(), 3).unwrap();
 
         let detached = message
-            .detached_confirmations(&key)
+            .detached_evidence(&key)
             .expect("a drained confirmation is reported");
 
-        assert!(detached.confirmation_only);
+        assert!(detached.evidence_only);
         assert_eq!(detached.confirmations.len(), 1);
         assert_eq!(
             set_value!(detached.confirmations[0].message_id),
@@ -1679,13 +1682,13 @@ mod tests {
     }
 
     #[test]
-    fn detached_confirmations_without_confirmations_is_none() {
+    fn detached_evidence_without_confirmations_is_none() {
         let key = eth_to_gno_key();
 
-        assert!(Message::default().detached_confirmations(&key).is_none());
+        assert!(Message::default().detached_evidence(&key).is_none());
         assert!(
             source_request(0x1adf, addr(2), ts(1_000))
-                .detached_confirmations(&key)
+                .detached_evidence(&key)
                 .is_none(),
             "a source without confirmations has nothing to attach"
         );

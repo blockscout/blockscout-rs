@@ -47,6 +47,13 @@ fetch_interval = 1
 # record_retry_attempts = 3
 # record_retry_initial_backoff = 200  # milliseconds
 
+# OP interop indexer settings (all fields optional, these are the defaults)
+# [op_interop_indexer]
+# pull_interval_ms = 1000
+# batch_size = 500
+# expiry_window_secs = 604800         # the protocol's EXPIRY_WINDOW, 7 days
+# expiry_check_interval_secs = 60
+
 [database.connect_options]
 min_connections = 10
 max_connections = 20

@@ -68,6 +68,13 @@ The repo-specific condition under which a message is ready for canonical final
 storage. For Avalanche flows, finality is more complex than “an execution event
 exists”; it depends on execution success and, for ICTT, transfer completion.
 
+## Terminal Status
+
+`completed`, `failed` or OP interop `expired`: the row never again holds a
+non-terminal status (ADR-021, ADR-023, `MessageStatus::is_terminal`). A stored
+`completed` never becomes `expired`. Not the same as `is_final` (the
+buffer entry may be evicted) or as countable (stats may count the row).
+
 ## Checkpoint
 
 Persisted cursor state that lets an indexer resume log streaming safely after
@@ -155,16 +162,18 @@ database, so the comparison cannot live there. Returns a plain `Vec` because it
 runs before the transaction opens. AMB and Avalanche inherit the empty default
 and pay nothing for it.
 
-## Detached Confirmation Channel
+## Detached Evidence Channel
 
-The defaulted `Consolidate::detached_confirmations` method: an entry that cannot
-consolidate on its own (typically a late validator signature for an already
-finalized message) reports its confirmations, and the maintenance transaction
-attaches them to the stored `crosschain_messages` row with the same key
-(`persistence::attach_detached_confirmations`). Only an entry that held nothing
-but confirmations is resolved and evicted. Returns `Option`, not `Result`,
-because it runs before the transaction opens. AMB and Avalanche inherit the
-`None` default. See ADR-015.
+The defaulted `Consolidate::detached_evidence` method: an entry that cannot
+consolidate on its own (a late validator signature, or an OP interop
+`MessageExpired` / `RefundETH`, for an already finalized message) reports its
+confirmations and/or a `protocol_metadata` patch, and the maintenance
+transaction attaches them to the stored `crosschain_messages` row with the same
+key (`persistence::attach_detached_evidence`). It never writes a status and
+never inserts a row. Only an entry that held nothing but that evidence is
+resolved and evicted. Returns `Option`, not `Result`, because it runs before the
+transaction opens. AMB and Avalanche inherit the `None` default. See ADR-015 and
+ADR-023.
 
 ## Teleporter / ICM
 
@@ -239,3 +248,64 @@ build it from query params; cluster entry points take it from the
 A cluster route never returns rows outside the cluster. Chain directories
 intersect with the cluster chain set, per-chain stats derive focal and peers or
 reject the path chain, and empty intersections are empty.
+
+## Raw Execution (OP Interop)
+
+One `CrossL2Inbox` `ExecutingMessage` log, stored as an `op_interop_events` row
+of any origin. It is linked to a message only if it delivered that message. It
+carries no status and is not listed.
+
+## Relay Window (OP Interop)
+
+The messenger-origin `ExecutingMessage`s of a transaction since the previous
+`RelayedMessage`. Those of the relay's source chain are its candidates, and
+consolidation picks the delivering one by content.
+
+## Provisional / Confirmed / Retracted (OP Interop Leg State)
+
+The journal state of one `op_interop_events` row and of the buffered leg it
+mirrors. `provisional` is read above the confirmation tag; it moves only to
+`confirmed` (the confirmed stream wrote the same `(bridge_id, chain_id,
+block_hash, log_index)`) or `retracted` (the sweep). Never back (ADR-022).
+
+## Unsettled Entry
+
+A buffer entry holding at least one non-confirmed candidate
+(`Message::is_unsettled`, `ConsolidatedMessage.unsettled`). It is written with
+the guarded overwrite instead of the merge and, while partial, persisted to
+`pending_messages` in the maintenance transaction.
+
+## `pending_finality`
+
+Non-terminal message status: relayed, with an active source or relay leg that
+is not yet confirmed.
+
+## `invalidated`
+
+Non-terminal message status: every source candidate was retracted. The row is
+kept visible, never deleted, and a later confirmed source revives it.
+
+## Confirmation Sweep
+
+`op_interop::sweep::sweep`: retracts the provisional ledger rows at or below a
+frontier and outside open failed ranges, in the buffer (durably) first, then in
+the ledger.
+
+## Optimistic Overlay (OP Interop)
+
+The per-chain loop (`op_interop::overlay`) that reads `(confirmed head, latest]`
+and shows its messages as provisional. It always runs (no setting since
+2026-12-03). It is
+not a scanner of record: no checkpoint, no failure rows (ADR-022).
+
+## Confirmed Reach
+
+`ChainProgress.confirmed_reach`: the highest block of any realtime batch the
+confirmed stream has started to apply. Raised under a lock before the batch
+writes; the overlay never writes or applies at or below it.
+
+## Sweep Frontier
+
+`ChainProgress.sweep_frontier`: the end of the last confirmed realtime range
+that is fully handled (processed, failures recorded). The sweep never looks
+above it. Never the RPC tag head.

@@ -9,11 +9,12 @@ use std::{
 
 use anyhow::{Context, Result};
 use chrono::{TimeDelta, Utc};
+use interchain_indexer_entity::sea_orm_active_enums::MessageStatus;
 use sea_orm::{DbErr, TransactionTrait};
 
 use super::{
     BufferItem, BufferItemVersion, Consolidate, ConsolidatedMessage, DestinationExecution,
-    DetachedConfirmations, Key, MessageBuffer, persistence,
+    DetachedEvidence, Key, MessageBuffer, persistence,
 };
 use crate::message_buffer::{
     cursor::{BridgeId, CursorBlocksBuilder, Cursors},
@@ -130,22 +131,68 @@ impl BridgeCounts {
     }
 }
 
+/// Classifies a dirty buffer entry for this maintenance cycle.
+///
+/// An entry is `Complete` (flushed, then evicted from both tiers) only when
+/// it is `is_final` and its status is terminal (ADR-021, clause 4). A final
+/// entry with a non-terminal status is an indexer bug. It is handled as
+/// `Partial`: flushed, kept, and offloaded at `hot_ttl`, so a later event can
+/// still finish it. It is logged at `error`, and panics only under
+/// `cfg(test)`, so the crate's tests catch it while debug and release builds
+/// of the service keep running. Never an `Err`: that would stall maintenance
+/// for the whole bridge on every cycle.
 fn classify_item<T: Consolidate>(key: &Key, item: &BufferItem<T>) -> Result<ConsolidationOutcome> {
     if !item.is_dirty() {
         return Ok(ConsolidationOutcome::Unchanged);
     }
 
-    match item.inner.consolidate(key)? {
-        Some(message) if message.is_final => Ok(ConsolidationOutcome::Complete(message)),
-        Some(message) => Ok(ConsolidationOutcome::Partial(message)),
-        None => Ok(ConsolidationOutcome::NotReady),
-    }
+    Ok(match item.inner.consolidate(key)? {
+        Some(message) if is_complete(&message) => ConsolidationOutcome::Complete(message),
+        Some(message) => {
+            if message.is_final {
+                tracing::error!(
+                    bridge_id = key.bridge_id,
+                    message_id = key.message_id,
+                    status = ?message.message.status,
+                    "consolidated entry is final but its status is not terminal; \
+                     keeping it in the buffer as partial"
+                );
+                // Tests only, not `debug_assert!`: `just run*` builds debug,
+                // and a panic here would kill this bridge's maintenance task
+                // until restart, while the release path below keeps running.
+                if cfg!(test) {
+                    panic!(
+                        "is_final implies a terminal status (ADR-021): bridge_id={} \
+                         message_id={} status={:?}",
+                        key.bridge_id, key.message_id, message.message.status
+                    );
+                }
+            }
+            ConsolidationOutcome::Partial(message)
+        }
+        None => ConsolidationOutcome::NotReady,
+    })
+}
+
+/// `is_final` and a terminal status (ADR-021, clause 4). A status left
+/// `NotSet` takes the column default, `initiated`, which is not terminal.
+fn is_complete(message: &ConsolidatedMessage) -> bool {
+    message.is_final
+        && message
+            .message
+            .status
+            .try_as_ref()
+            .is_some_and(MessageStatus::is_terminal)
 }
 
 #[derive(Clone, Debug, Default)]
 struct MaintenancePlan<T: Consolidate + Default> {
     consolidated_entries: Vec<ConsolidatedMessage>,
     stale_entries: Vec<(Key, BufferItem<T>)>,
+    /// Non-stale partial entries whose consolidation is `unsettled`: written to
+    /// `pending_messages` in the maintenance transaction, marked flushed at the
+    /// version consolidated (the flush of that very version commits with them).
+    persisted_entries: Vec<(Key, BufferItem<T>)>,
     finalized_keys: Vec<Key>,
     keys_to_mark_flushed: Vec<(Key, BufferItemVersion)>,
     hot_evictions: Vec<(Key, BufferItemVersion, HotEvictionReason)>,
@@ -157,10 +204,10 @@ struct MaintenancePlan<T: Consolidate + Default> {
     /// and every operation gated on it is a no-op for them (Hard Constraint 3).
     destination_executions: Vec<(Key, BufferItemVersion, Vec<DestinationExecution>)>,
     /// Confirmations reported by dirty `NotReady` entries through
-    /// `Consolidate::detached_confirmations`, with the planning-time version so a
+    /// `Consolidate::detached_evidence`, with the planning-time version so a
     /// resolved key can be CAS-evicted after commit. Empty for AMB and Avalanche,
     /// which keep the `None` default (Hard Constraint 3).
-    detached_confirmations: Vec<(Key, BufferItemVersion, DetachedConfirmations)>,
+    detached_evidence: Vec<(Key, BufferItemVersion, DetachedEvidence)>,
     cursor_builder: CursorBlocksBuilder,
     stats: BridgeCounts,
 }
@@ -200,9 +247,16 @@ impl<T: Consolidate + Default> MaintenancePlan<T> {
                 self.stats.entry(bridge_id).not_consolidatable += 1;
             }
             ConsolidationOutcome::Partial(message) => {
+                let unsettled = message.unsettled;
                 self.consolidated_entries.push(message);
                 self.keys_to_mark_flushed.push((key, item.version));
                 self.stats.entry(bridge_id).consolidated_not_final += 1;
+                // A stale entry is offloaded by `collect_stale` below, so it is
+                // never persisted twice.
+                if unsettled && !is_stale {
+                    self.persisted_entries
+                        .push((key, item.clone().flushed_at(item.version)));
+                }
             }
             ConsolidationOutcome::Complete(message) => {
                 let transfer_count = message.transfers.len();
@@ -237,6 +291,10 @@ impl<T: Consolidate + Default> MessageBuffer<T> {
     /// 2. **Flush** consolidatable entries to `crosschain_messages` and
     ///    `crosschain_transfers`.
     /// 3. **Update** `indexer_checkpoints` based on hot/cold cursors.
+    ///
+    /// A partial entry whose consolidation is `unsettled` is also written to
+    /// `pending_messages` in the maintenance transaction: a canonical row never
+    /// reflects a buffer state that a crash could lose (ADR-022).
     ///
     /// After commit, hot entries are removed using CAS to avoid racing with
     /// concurrent updates. Non-final consolidated entries remain in the hot
@@ -317,10 +375,9 @@ impl<T: Consolidate + Default> MessageBuffer<T> {
             // same transaction, and the attach step clears that row again
             // only when it resolves the key.
             if matches!(outcome, ConsolidationOutcome::NotReady)
-                && let Some(detached) = value.inner.detached_confirmations(key)
+                && let Some(detached) = value.inner.detached_evidence(key)
             {
-                plan.detached_confirmations
-                    .push((*key, value.version, detached));
+                plan.detached_evidence.push((*key, value.version, detached));
             }
 
             plan.collect(*key, value, outcome, is_stale);
@@ -331,15 +388,16 @@ impl<T: Consolidate + Default> MessageBuffer<T> {
     /// Returns the keys that a reconciliation channel determined have nothing
     /// left to wait for, so `run()` can evict them from hot after commit. There
     /// are two channels: `reconcile_destination_executions` (destination
-    /// executions) and `attach_detached_confirmations` (confirmations of an
+    /// executions) and `attach_detached_evidence` (confirmations of an
     /// entry that cannot consolidate). The result is their union, without
     /// duplicates. It is empty whenever both `plan.destination_executions` and
-    /// `plan.detached_confirmations` are empty (AMB, Avalanche, and any xDai
+    /// `plan.detached_evidence` are empty (AMB, Avalanche, and any xDai
     /// cycle whose dirty entries carry neither) -- both functions return before
     /// any query in that case (Hard Constraint 3).
     async fn commit_maintenance(&self, plan: &MaintenancePlan<T>) -> Result<Vec<Key>> {
         let mut consolidated_entries = plan.consolidated_entries.clone();
         let stale_entries = plan.stale_entries.clone();
+        let persisted_entries = plan.persisted_entries.clone();
         let finalized_keys = plan.finalized_keys.clone();
         let cursor_builder = plan.cursor_builder.clone();
         let observations: Vec<(Key, Vec<DestinationExecution>)> = plan
@@ -347,8 +405,8 @@ impl<T: Consolidate + Default> MessageBuffer<T> {
             .iter()
             .map(|(key, _version, observations)| (*key, observations.clone()))
             .collect();
-        let detached: Vec<(Key, DetachedConfirmations)> = plan
-            .detached_confirmations
+        let detached: Vec<(Key, DetachedEvidence)> = plan
+            .detached_evidence
             .iter()
             .map(|(key, _version, detached)| (*key, detached.clone()))
             .collect();
@@ -388,7 +446,11 @@ impl<T: Consolidate + Default> MessageBuffer<T> {
             .transaction::<_, (Cursors, Vec<Key>), DbErr>(move |tx| {
                 let stats = stats.clone();
                 Box::pin(async move {
-                    persistence::offload_stale_to_pending(tx, &stale_entries).await?;
+                    persistence::upsert_pending_entries(tx, &stale_entries).await?;
+                    // Unsettled partial entries: the canonical row this
+                    // transaction writes never reflects a buffer state a crash
+                    // could lose (ADR-022). No eviction, no cursor change.
+                    persistence::upsert_pending_entries(tx, &persisted_entries).await?;
 
                     // Reads the stored destination state, decides promotion
                     // and retention per key, and neutralizes
@@ -418,7 +480,7 @@ impl<T: Consolidate + Default> MessageBuffer<T> {
                     // entry's fresh pending row is deleted again below), and
                     // before the pending cleanup that consumes its result.
                     let attached_keys =
-                        persistence::attach_detached_confirmations(tx, &detached).await?;
+                        persistence::attach_detached_evidence(tx, &detached).await?;
 
                     stats
                         .apply_stats_for_flushed_batch(tx, &flushed_for_stats)
@@ -473,7 +535,7 @@ impl<T: Consolidate + Default> MessageBuffer<T> {
     /// uses, kept separate from it because that function's bookkeeping
     /// (`removed_*`, `skipped_modified`) is for the `stale`/`finalized` reasons
     /// only. The channels are `reconcile_destination_executions` and
-    /// `attach_detached_confirmations`; `resolved_hot_evictions` selects what
+    /// `attach_detached_evidence`; `resolved_hot_evictions` selects what
     /// this evicts and does not touch `Counts` or metrics.
     ///
     /// Each key is evicted **at most once**, and never a key `plan.hot_evictions`
@@ -552,7 +614,7 @@ fn resolved_hot_evictions<T: Consolidate + Default>(
         .iter()
         .map(|(key, version, _)| (*key, *version))
         .chain(
-            plan.detached_confirmations
+            plan.detached_evidence
                 .iter()
                 .map(|(key, version, _)| (*key, *version)),
         )
@@ -576,17 +638,65 @@ mod tests {
         indexer_checkpoints, pending_messages,
         sea_orm_active_enums::{MessageStatus, TransferAssetLinkage},
     };
-    use sea_orm::{ActiveValue, ColumnTrait, EntityTrait, QueryFilter, prelude::BigDecimal};
+    use sea_orm::{
+        ActiveValue, ColumnTrait, EntityTrait, Iterable, QueryFilter, prelude::BigDecimal,
+    };
     use serde::{Deserialize, Serialize};
 
     use super::{
-        BufferItem, Consolidate, ConsolidatedMessage, DestinationExecution, DetachedConfirmations,
-        HotEvictionReason, Key, MaintenancePlan, MessageBuffer, resolved_hot_evictions,
+        BufferItem, Consolidate, ConsolidatedMessage, DestinationExecution, DetachedEvidence,
+        HotEvictionReason, Key, MaintenancePlan, MessageBuffer, classify_item, is_complete,
+        resolved_hot_evictions,
     };
     use crate::{
         InterchainDatabase, StatsReadSettings, StatsService, settings::MessageBufferSettings,
         stats::IndexedChains, test_utils::init_db,
     };
+
+    /// Violates ADR-021 clause 4 on purpose: final, but `Initiated`.
+    #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+    struct FinalNonTerminalDummyMessage;
+
+    impl Consolidate for FinalNonTerminalDummyMessage {
+        fn consolidate(&self, key: &Key) -> anyhow::Result<Option<ConsolidatedMessage>> {
+            let mut message = completed_without_transfers(key);
+            message.message.status = ActiveValue::Set(MessageStatus::Initiated);
+            Ok(Some(message))
+        }
+    }
+
+    #[test]
+    fn test_is_complete_requires_is_final_and_a_terminal_status() {
+        let key = Key::new(1, 1);
+        for status in MessageStatus::iter() {
+            for is_final in [true, false] {
+                let mut message = completed_without_transfers(&key);
+                message.is_final = is_final;
+                message.message.status = ActiveValue::Set(status.clone());
+                assert_eq!(
+                    is_complete(&message),
+                    is_final && status.is_terminal(),
+                    "status {status:?}, is_final {is_final}"
+                );
+            }
+        }
+
+        let mut unset = completed_without_transfers(&key);
+        unset.message.status = ActiveValue::NotSet;
+        assert!(
+            !is_complete(&unset),
+            "an unset status takes the column default, initiated, which is not terminal"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "is_final implies a terminal status")]
+    fn test_classify_item_final_entry_with_non_terminal_status_panics_under_test() {
+        let key = Key::new(1, 1);
+        let mut item = BufferItem::new(FinalNonTerminalDummyMessage);
+        item.touch().unwrap();
+        let _ = classify_item(&key, &item);
+    }
 
     /// Minimal `Consolidate` impl carrying one transfer, used only to drive
     /// `MessageBuffer::run()` end to end (offload/restore/flush/stats hook)
@@ -608,7 +718,12 @@ mod tests {
                 message: crosschain_messages::ActiveModel {
                     id: ActiveValue::Set(key.message_id),
                     bridge_id: ActiveValue::Set(key.bridge_id as i32),
-                    status: ActiveValue::Set(MessageStatus::Initiated),
+                    // `is_final` implies a terminal status (ADR-021).
+                    status: ActiveValue::Set(if self.is_final {
+                        MessageStatus::Completed
+                    } else {
+                        MessageStatus::Initiated
+                    }),
                     init_timestamp: ActiveValue::Set(Utc::now().naive_utc()),
                     src_chain_id: ActiveValue::Set(1),
                     dst_chain_id: ActiveValue::Set(Some(100)),
@@ -632,6 +747,8 @@ mod tests {
                 }],
                 amb_confirmations: vec![],
                 amb_anomalies: vec![],
+                op_interop_events: vec![],
+                unsettled: false,
             }))
         }
     }
@@ -715,10 +832,10 @@ mod tests {
         .await
         .unwrap();
 
-        // Chain 100 is unindexed for bridge 1, so the `Initiated` (never
-        // `Completed`) message/transfer this dummy produces is countable via
-        // the "destination confirmation can never arrive" branch — without
-        // this, nothing here would ever become countable regardless of
+        // Chain 100 is unindexed for bridge 1, so the `Initiated`
+        // message/transfer this dummy produces while not final is countable
+        // via the "destination confirmation can never arrive" branch —
+        // without this, nothing here would ever become countable before
         // `is_final`, and the test would not exercise the widened trigger.
         let stats = Arc::new(StatsService::new(
             Arc::new(db.clone()),
@@ -915,17 +1032,19 @@ mod tests {
         assert!(anomalies.is_empty());
     }
 
-    // --- `Consolidate::detached_confirmations` channel (xdai-lost-confirmations) ---
+    // --- `Consolidate::detached_evidence` channel (xdai-lost-confirmations) ---
 
     /// An entry that reports `validators` as detached confirmations and, when
     /// `consolidatable`, consolidates to a final `Completed` message with no
     /// transfers (so a second key can prove the maintenance transaction
     /// committed). Does not implement `destination_executions`.
     #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-    struct DetachedConfirmationsDummyMessage {
+    struct DetachedEvidenceDummyMessage {
         /// Validator byte per confirmation (validator address = [b; 20]).
         validators: Vec<u8>,
-        confirmation_only: bool,
+        evidence_only: bool,
+        /// A `protocol_metadata` patch reported as detached evidence.
+        patch: Option<serde_json::Value>,
         /// When true, `consolidate` returns a final `Completed` message with no
         /// transfers (keys 1/100 chains), so another key can prove the tx committed.
         consolidatable: bool,
@@ -967,23 +1086,26 @@ mod tests {
             transfers: vec![],
             amb_confirmations: vec![],
             amb_anomalies: vec![],
+            op_interop_events: vec![],
+            unsettled: false,
         }
     }
 
-    impl Consolidate for DetachedConfirmationsDummyMessage {
+    impl Consolidate for DetachedEvidenceDummyMessage {
         fn consolidate(&self, key: &Key) -> anyhow::Result<Option<ConsolidatedMessage>> {
             Ok(self
                 .consolidatable
                 .then(|| completed_without_transfers(key)))
         }
 
-        fn detached_confirmations(&self, key: &Key) -> Option<DetachedConfirmations> {
-            if self.validators.is_empty() {
+        fn detached_evidence(&self, key: &Key) -> Option<DetachedEvidence> {
+            if self.validators.is_empty() && self.patch.is_none() {
                 return None;
             }
-            Some(DetachedConfirmations {
+            Some(DetachedEvidence {
+                protocol_metadata: self.patch.clone(),
                 confirmations: dummy_confirmation_models(key, &self.validators),
-                confirmation_only: self.confirmation_only,
+                evidence_only: self.evidence_only,
             })
         }
     }
@@ -1022,13 +1144,14 @@ mod tests {
             }]
         }
 
-        fn detached_confirmations(&self, key: &Key) -> Option<DetachedConfirmations> {
+        fn detached_evidence(&self, key: &Key) -> Option<DetachedEvidence> {
             if self.validators.is_empty() {
                 return None;
             }
-            Some(DetachedConfirmations {
+            Some(DetachedEvidence {
+                protocol_metadata: None,
                 confirmations: dummy_confirmation_models(key, &self.validators),
-                confirmation_only: true,
+                evidence_only: true,
             })
         }
     }
@@ -1145,14 +1268,15 @@ mod tests {
             dst_chain_id: None,
             detail: "test".to_string(),
         };
-        let detached = || DetachedConfirmations {
+        let detached = || DetachedEvidence {
+            protocol_metadata: None,
             confirmations: vec![],
-            confirmation_only: true,
+            evidence_only: true,
         };
         let plan = MaintenancePlan::<TransferDummyMessage> {
             hot_evictions: vec![(k1, 3, HotEvictionReason::Stale)],
             destination_executions: vec![(k2, 5, vec![observation])],
-            detached_confirmations: vec![
+            detached_evidence: vec![
                 (k1, 3, detached()),
                 (k2, 5, detached()),
                 (k3, 7, detached()),
@@ -1174,22 +1298,22 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs database to run"]
-    async fn test_detached_confirmation_only_entry_with_stored_row_is_attached_and_evicted() {
+    async fn test_detached_evidence_only_entry_with_stored_row_is_attached_and_evicted() {
         let test_db = init_db("maintenance_detached_only_attached_and_evicted").await;
         let db = InterchainDatabase::new(test_db.client());
         seed_bridge_one_and_chains(&db).await;
         let key = Key::new(9201, 1);
         insert_stored_message(&db, key).await;
-        insert_pending_entry::<DetachedConfirmationsDummyMessage>(&db, key).await;
-        let buffer = MessageBuffer::<DetachedConfirmationsDummyMessage>::new_with_stats(
+        insert_pending_entry::<DetachedEvidenceDummyMessage>(&db, key).await;
+        let buffer = MessageBuffer::<DetachedEvidenceDummyMessage>::new_with_stats(
             stats_service(&db),
             test_buffer_settings(),
         );
 
         buffer
-            .alter(key, 1, 20, |m: &mut DetachedConfirmationsDummyMessage| {
+            .alter(key, 1, 20, |m: &mut DetachedEvidenceDummyMessage| {
                 m.validators = vec![1, 2];
-                m.confirmation_only = true;
+                m.evidence_only = true;
                 Ok(())
             })
             .await
@@ -1206,22 +1330,22 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs database to run"]
-    async fn test_detached_confirmations_with_other_evidence_are_attached_but_entry_is_kept() {
+    async fn test_detached_evidence_with_other_evidence_are_attached_but_entry_is_kept() {
         let test_db = init_db("maintenance_detached_other_evidence_kept").await;
         let db = InterchainDatabase::new(test_db.client());
         seed_bridge_one_and_chains(&db).await;
         let key = Key::new(9202, 1);
         insert_stored_message(&db, key).await;
-        insert_pending_entry::<DetachedConfirmationsDummyMessage>(&db, key).await;
-        let buffer = MessageBuffer::<DetachedConfirmationsDummyMessage>::new_with_stats(
+        insert_pending_entry::<DetachedEvidenceDummyMessage>(&db, key).await;
+        let buffer = MessageBuffer::<DetachedEvidenceDummyMessage>::new_with_stats(
             stats_service(&db),
             test_buffer_settings(),
         );
 
         buffer
-            .alter(key, 1, 20, |m: &mut DetachedConfirmationsDummyMessage| {
+            .alter(key, 1, 20, |m: &mut DetachedEvidenceDummyMessage| {
                 m.validators = vec![1, 2];
-                m.confirmation_only = false;
+                m.evidence_only = false;
                 Ok(())
             })
             .await
@@ -1236,33 +1360,143 @@ mod tests {
         assert!(pending_row_exists(&db, key).await);
     }
 
-    /// A confirmation-only entry without a stored message must neither write
-    /// rows (the FK would reject them) nor abort the transaction: an unrelated
-    /// key in the same cycle still commits.
+    async fn stored_protocol_metadata(
+        db: &InterchainDatabase,
+        key: Key,
+    ) -> Option<serde_json::Value> {
+        crosschain_messages::Entity::find_by_id((key.message_id, key.bridge_id as i32))
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .and_then(|row| row.protocol_metadata)
+    }
+
+    /// A metadata-only evidence merges one level deep under `op_interop`
+    /// (stored keys survive), never touches the status, and resolves an
+    /// `evidence_only` key.
     #[tokio::test]
     #[ignore = "needs database to run"]
-    async fn test_detached_confirmations_without_stored_row_are_neither_written_nor_evicted() {
-        let test_db = init_db("maintenance_detached_without_stored_row").await;
+    async fn test_detached_metadata_patch_merges_one_level_deep_and_resolves() {
+        let test_db = init_db("maintenance_detached_metadata_merge").await;
         let db = InterchainDatabase::new(test_db.client());
         seed_bridge_one_and_chains(&db).await;
-        let key_a = Key::new(9203, 1);
-        let key_b = Key::new(9204, 1);
-        let buffer = MessageBuffer::<DetachedConfirmationsDummyMessage>::new_with_stats(
+        let key = Key::new(9210, 1);
+        insert_stored_message(&db, key).await;
+        crosschain_messages::Entity::update_many()
+            .col_expr(
+                crosschain_messages::Column::ProtocolMetadata,
+                sea_orm::sea_query::Expr::cust(
+                    r#"'{"op_interop": {"source": {"a": 1}}, "other": 1}'::jsonb"#,
+                ),
+            )
+            .filter(crosschain_messages::Column::Id.eq(key.message_id))
+            .exec(db.db.as_ref())
+            .await
+            .unwrap();
+        insert_pending_entry::<DetachedEvidenceDummyMessage>(&db, key).await;
+        let buffer = MessageBuffer::<DetachedEvidenceDummyMessage>::new_with_stats(
             stats_service(&db),
             test_buffer_settings(),
         );
 
         buffer
-            .alter(key_a, 1, 30, |m: &mut DetachedConfirmationsDummyMessage| {
+            .alter(key, 1, 20, |m: &mut DetachedEvidenceDummyMessage| {
+                m.patch = Some(serde_json::json!({"op_interop": {"refund": {"amount": "5"}}}));
+                m.evidence_only = true;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        buffer.run().await.unwrap();
+
+        assert_eq!(
+            stored_protocol_metadata(&db, key).await,
+            Some(serde_json::json!({
+                "op_interop": {"source": {"a": 1}, "refund": {"amount": "5"}},
+                "other": 1
+            }))
+        );
+        let row = crosschain_messages::Entity::find_by_id((key.message_id, 1))
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, MessageStatus::Completed);
+        assert!(buffer.inner.get(&key).is_none());
+        assert!(!pending_row_exists(&db, key).await);
+    }
+
+    /// A metadata patch is kept (entry stays) when the entry is not
+    /// `evidence_only`, and never creates a row when none is stored.
+    #[tokio::test]
+    #[ignore = "needs database to run"]
+    async fn test_detached_metadata_patch_keeps_non_evidence_only_and_never_inserts() {
+        let test_db = init_db("maintenance_detached_metadata_keep_and_no_insert").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_bridge_one_and_chains(&db).await;
+        let stored_key = Key::new(9211, 1);
+        let unstored_key = Key::new(9212, 1);
+        insert_stored_message(&db, stored_key).await;
+        insert_pending_entry::<DetachedEvidenceDummyMessage>(&db, stored_key).await;
+        let buffer = MessageBuffer::<DetachedEvidenceDummyMessage>::new_with_stats(
+            stats_service(&db),
+            test_buffer_settings(),
+        );
+        for key in [stored_key, unstored_key] {
+            buffer
+                .alter(key, 1, 20, |m: &mut DetachedEvidenceDummyMessage| {
+                    m.patch = Some(serde_json::json!({"op_interop": {"refund": {"amount": "5"}}}));
+                    m.evidence_only = false;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        buffer.run().await.unwrap();
+
+        assert_eq!(
+            stored_protocol_metadata(&db, stored_key).await,
+            Some(serde_json::json!({"op_interop": {"refund": {"amount": "5"}}}))
+        );
+        assert!(buffer.inner.get(&stored_key).is_some());
+        assert!(pending_row_exists(&db, stored_key).await);
+        assert!(
+            crosschain_messages::Entity::find_by_id((unstored_key.message_id, 1))
+                .one(db.db.as_ref())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(buffer.inner.get(&unstored_key).is_some());
+    }
+
+    /// A confirmation-only entry without a stored message must neither write
+    /// rows (the FK would reject them) nor abort the transaction: an unrelated
+    /// key in the same cycle still commits.
+    #[tokio::test]
+    #[ignore = "needs database to run"]
+    async fn test_detached_evidence_without_stored_row_are_neither_written_nor_evicted() {
+        let test_db = init_db("maintenance_detached_without_stored_row").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_bridge_one_and_chains(&db).await;
+        let key_a = Key::new(9203, 1);
+        let key_b = Key::new(9204, 1);
+        let buffer = MessageBuffer::<DetachedEvidenceDummyMessage>::new_with_stats(
+            stats_service(&db),
+            test_buffer_settings(),
+        );
+
+        buffer
+            .alter(key_a, 1, 30, |m: &mut DetachedEvidenceDummyMessage| {
                 m.consolidatable = true;
                 Ok(())
             })
             .await
             .unwrap();
         buffer
-            .alter(key_b, 1, 20, |m: &mut DetachedConfirmationsDummyMessage| {
+            .alter(key_b, 1, 20, |m: &mut DetachedEvidenceDummyMessage| {
                 m.validators = vec![1, 2];
-                m.confirmation_only = true;
+                m.evidence_only = true;
                 Ok(())
             })
             .await
@@ -1359,7 +1593,7 @@ mod tests {
         .await;
     }
 
-    /// A double that keeps the default `detached_confirmations` hook is
+    /// A double that keeps the default `detached_evidence` hook is
     /// neither evicted nor given rows, even with a stored row for its key.
     #[tokio::test]
     #[ignore = "needs database to run"]
@@ -1387,5 +1621,76 @@ mod tests {
         assert!(buffer.inner.get(&key).is_some(), "still hot");
         assert!(pending_row_exists(&db, key).await, "pending row intact");
         assert_eq!(confirmation_count(&db, key).await, 0);
+    }
+
+    fn unsettled_partial(key: &Key, unsettled: bool) -> ConsolidatedMessage {
+        let mut message = completed_without_transfers(key);
+        message.is_final = false;
+        message.message.status = ActiveValue::Set(MessageStatus::Initiated);
+        message.unsettled = unsettled;
+        message
+    }
+
+    fn dirty_item() -> BufferItem<TransferDummyMessage> {
+        let mut item = BufferItem::new(TransferDummyMessage::default());
+        item.version = 3;
+        item.last_flushed_version = 1;
+        item
+    }
+
+    #[test]
+    fn test_collect_persists_an_unsettled_partial_entry() {
+        let key = Key::new(9301, 1);
+        let item = dirty_item();
+        let mut plan = MaintenancePlan::<TransferDummyMessage>::new();
+
+        plan.collect(
+            key,
+            &item,
+            super::ConsolidationOutcome::Partial(unsettled_partial(&key, true)),
+            false,
+        );
+
+        assert_eq!(plan.persisted_entries.len(), 1);
+        let (persisted_key, persisted) = &plan.persisted_entries[0];
+        assert_eq!(*persisted_key, key);
+        assert_eq!(
+            persisted.last_flushed_version, 3,
+            "marked flushed at its version"
+        );
+        assert!(plan.stale_entries.is_empty());
+    }
+
+    #[test]
+    fn test_collect_persists_nothing_for_a_settled_partial_entry() {
+        let key = Key::new(9302, 1);
+        let item = dirty_item();
+        let mut plan = MaintenancePlan::<TransferDummyMessage>::new();
+
+        plan.collect(
+            key,
+            &item,
+            super::ConsolidationOutcome::Partial(unsettled_partial(&key, false)),
+            false,
+        );
+
+        assert!(plan.persisted_entries.is_empty());
+    }
+
+    #[test]
+    fn test_collect_persists_a_stale_unsettled_entry_only_through_the_offload() {
+        let key = Key::new(9303, 1);
+        let item = dirty_item();
+        let mut plan = MaintenancePlan::<TransferDummyMessage>::new();
+
+        plan.collect(
+            key,
+            &item,
+            super::ConsolidationOutcome::Partial(unsettled_partial(&key, true)),
+            true,
+        );
+
+        assert_eq!(plan.stale_entries.len(), 1, "offloaded once");
+        assert!(plan.persisted_entries.is_empty(), "not persisted twice");
     }
 }

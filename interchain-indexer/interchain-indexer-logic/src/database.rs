@@ -147,17 +147,23 @@ pub struct InterchainDatabase {
 /// `sea_query` has no ergonomic way to express a `MATERIALIZED` CTE feeding two
 /// grouped arms combined with `UNION ALL`.
 ///
-/// No status filter, no transfer-to-message join, NULL addresses excluded —
-/// same inclusion rules as before this task.
+/// No status filter except `invalidated`: a message whose source block was
+/// replaced has no canonical sender (ADR-022). No transfer-to-message join,
+/// NULL addresses excluded. The recompute is a periodic full refresh, so a
+/// revived message counts again at the next run. Provisional rows
+/// (`pending_finality`, `initiated` with an unconfirmed source) still count
+/// until they resolve: the sender of a retracted relay is real, and an
+/// unconfirmed source either confirms or becomes `invalidated`.
 const STATS_CHAINS_MESSAGE_USER_COUNTS_SQL: &str = r#"
 WITH bridge_user_pairs AS MATERIALIZED (
   SELECT bridge_id, src_chain_id AS chain_id, sender_address AS addr
   FROM crosschain_messages
-  WHERE sender_address IS NOT NULL
+  WHERE sender_address IS NOT NULL AND status <> 'invalidated'
   UNION
   SELECT bridge_id, dst_chain_id AS chain_id, recipient_address AS addr
   FROM crosschain_messages
   WHERE dst_chain_id IS NOT NULL AND recipient_address IS NOT NULL
+    AND status <> 'invalidated'
 )
 SELECT NULL::integer AS bridge_id, chain_id, COUNT(DISTINCT addr)::bigint AS user_count
 FROM bridge_user_pairs
@@ -169,16 +175,26 @@ GROUP BY bridge_id, chain_id
 "#;
 
 /// Transfer-domain counterpart of [`STATS_CHAINS_MESSAGE_USER_COUNTS_SQL`]: same
-/// shape, over `crosschain_transfers` token src/dst roles.
+/// shape, over `crosschain_transfers` token src/dst roles. No status filter
+/// except `invalidated`: the transfers of an `invalidated` message are excluded
+/// (ADR-022).
 const STATS_CHAINS_TRANSFER_USER_COUNTS_SQL: &str = r#"
 WITH bridge_user_pairs AS MATERIALIZED (
-  SELECT bridge_id, token_src_chain_id AS chain_id, sender_address AS addr
-  FROM crosschain_transfers
-  WHERE sender_address IS NOT NULL
+  SELECT t.bridge_id, t.token_src_chain_id AS chain_id, t.sender_address AS addr
+  FROM crosschain_transfers t
+  WHERE t.sender_address IS NOT NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM crosschain_messages m
+      WHERE m.id = t.message_id AND m.bridge_id = t.bridge_id
+        AND m.status = 'invalidated')
   UNION
-  SELECT bridge_id, token_dst_chain_id AS chain_id, recipient_address AS addr
-  FROM crosschain_transfers
-  WHERE recipient_address IS NOT NULL
+  SELECT t.bridge_id, t.token_dst_chain_id AS chain_id, t.recipient_address AS addr
+  FROM crosschain_transfers t
+  WHERE t.recipient_address IS NOT NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM crosschain_messages m
+      WHERE m.id = t.message_id AND m.bridge_id = t.bridge_id
+        AND m.status = 'invalidated')
 )
 SELECT NULL::integer AS bridge_id, chain_id, COUNT(DISTINCT addr)::bigint AS user_count
 FROM bridge_user_pairs
@@ -3904,8 +3920,8 @@ mod tests {
         stats_messages, stats_messages_days, tokens,
     };
     use sea_orm::{
-        ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-        QueryOrder, TransactionTrait, Value, prelude::BigDecimal,
+        ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, Iterable, PaginatorTrait,
+        QueryFilter, QueryOrder, TransactionTrait, Value, prelude::BigDecimal,
     };
 
     use super::{
@@ -13692,6 +13708,352 @@ mod tests {
         );
     }
 
+    /// One cohort of the status-gate test. Message id = transfer id.
+    struct StatusGateCohort {
+        /// Non-terminal messages with `stats_processed = 0`, each with an
+        /// uncounted transfer.
+        fresh: Vec<(i64, i32)>,
+        /// Non-terminal messages with `stats_processed = 1`, as if counted
+        /// through the observability horizon before their destination chain
+        /// became indexed, each with an uncounted transfer. Only this shape
+        /// isolates `message_countable_condition` in the transfer backfill
+        /// query, whose parent `stats_processed > 0` filter hides it otherwise.
+        precounted: Vec<(i64, i32)>,
+        /// `Completed` messages with an uncounted transfer: must be counted,
+        /// which proves the fixture is otherwise countable.
+        controls: Vec<(i64, i32)>,
+    }
+
+    impl StatusGateCohort {
+        fn message_pks(&self) -> Vec<(i64, i32)> {
+            self.fresh
+                .iter()
+                .chain(&self.precounted)
+                .chain(&self.controls)
+                .copied()
+                .collect()
+        }
+
+        fn transfer_ids(&self) -> Vec<i64> {
+            self.message_pks().into_iter().map(|(id, _)| id).collect()
+        }
+    }
+
+    async fn insert_status_gate_row(
+        db: &sea_orm::DatabaseConnection,
+        id: i64,
+        bridge_id: i32,
+        status: MessageStatus,
+        message_stats_processed: i16,
+    ) {
+        crosschain_messages::Entity::insert(crosschain_messages::ActiveModel {
+            id: Set(id),
+            bridge_id: Set(bridge_id),
+            status: Set(status),
+            init_timestamp: Set(Utc::now().naive_utc()),
+            src_chain_id: Set(1),
+            dst_chain_id: Set(Some(100)),
+            src_tx_hash: Set(Some(vec![0xabu8; 32])),
+            stats_processed: Set(message_stats_processed),
+            ..Default::default()
+        })
+        .exec(db)
+        .await
+        .unwrap();
+        // Per-bridge tokens, so no asset is shared across bridges.
+        let token = bridge_id as u8;
+        crosschain_transfers::Entity::insert(transfer_active_model(
+            id,
+            id,
+            bridge_id,
+            1,
+            100,
+            Some(vec![token; 20]),
+            Some(vec![token | 0x80; 20]),
+        ))
+        .exec(db)
+        .await
+        .unwrap();
+    }
+
+    async fn seed_status_gate_cohort(
+        db: &sea_orm::DatabaseConnection,
+        bridge_ids: &[i32],
+        non_terminal: &[MessageStatus],
+        id_base: i64,
+    ) -> StatusGateCohort {
+        let mut cohort = StatusGateCohort {
+            fresh: Vec::new(),
+            precounted: Vec::new(),
+            controls: Vec::new(),
+        };
+        let mut next_id = id_base;
+        for &bridge_id in bridge_ids {
+            for status in non_terminal {
+                insert_status_gate_row(db, next_id, bridge_id, status.clone(), 0).await;
+                cohort.fresh.push((next_id, bridge_id));
+                next_id += 1;
+                insert_status_gate_row(db, next_id, bridge_id, status.clone(), 1).await;
+                cohort.precounted.push((next_id, bridge_id));
+                next_id += 1;
+            }
+            insert_status_gate_row(db, next_id, bridge_id, MessageStatus::Completed, 0).await;
+            cohort.controls.push((next_id, bridge_id));
+            next_id += 1;
+        }
+        cohort
+    }
+
+    async fn assert_status_gate_cohort(
+        db: &sea_orm::DatabaseConnection,
+        cohort: &StatusGateCohort,
+        phase: &str,
+    ) {
+        let message = |id: i64, bridge_id: i32| async move {
+            crosschain_messages::Entity::find_by_id((id, bridge_id))
+                .one(db)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let transfer = |id: i64| async move {
+            crosschain_transfers::Entity::find_by_id(id)
+                .one(db)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        for &(id, bridge_id) in &cohort.fresh {
+            let m = message(id, bridge_id).await;
+            assert_eq!(
+                m.stats_processed, 0,
+                "{phase}: non-terminal {:?} message {id} on bridge {bridge_id} was counted",
+                m.status
+            );
+            assert_eq!(
+                transfer(id).await.stats_processed,
+                0,
+                "{phase}: transfer of non-terminal {:?} message {id} on bridge {bridge_id} was counted",
+                m.status
+            );
+        }
+        for &(id, bridge_id) in &cohort.precounted {
+            let m = message(id, bridge_id).await;
+            assert_eq!(
+                m.stats_processed, 1,
+                "{phase}: pre-counted message {id} changed"
+            );
+            assert_eq!(
+                transfer(id).await.stats_processed,
+                0,
+                "{phase}: transfer of non-terminal {:?} message {id} on bridge {bridge_id} was counted",
+                m.status
+            );
+        }
+        for &(id, bridge_id) in &cohort.controls {
+            assert_eq!(
+                message(id, bridge_id).await.stats_processed,
+                1,
+                "{phase}: completed control message {id} on bridge {bridge_id} was not counted"
+            );
+            assert_eq!(
+                transfer(id).await.stats_processed,
+                1,
+                "{phase}: completed control transfer {id} on bridge {bridge_id} was not counted"
+            );
+        }
+    }
+
+    /// ADR-021 clause 3 against the stats gate. While a message's destination
+    /// chain is indexed for its bridge, no non-terminal status is counted, by
+    /// live message or transfer projection or by either backfill candidate
+    /// query, on any bridge type. A value added later is covered with no edit.
+    /// `failed` is left out on purpose: which terminal values count per
+    /// bridge is a stats decision, covered by
+    /// `stats_backfill_failed_amb_included_non_amb_excluded_idempotent`. The
+    /// observability-horizon branch (ADR-004) is the stated exception and is
+    /// not exercised here.
+    #[tokio::test]
+    #[ignore = "needs database to run"]
+    async fn test_stats_gate_counts_no_non_terminal_status_while_destination_is_indexed() {
+        let _db = init_db("test_stats_gate_no_non_terminal_status").await;
+        let conn = _db.client();
+        let db = conn.as_ref();
+        chains::Entity::insert_many([
+            chains::ActiveModel {
+                id: Set(1),
+                name: Set("A".into()),
+                ..Default::default()
+            },
+            chains::ActiveModel {
+                id: Set(100),
+                name: Set("B".into()),
+                ..Default::default()
+            },
+        ])
+        .exec(db)
+        .await
+        .unwrap();
+
+        // One bridge per bridge type, plus the legacy untyped bridge.
+        let bridge_types: Vec<Option<BridgeType>> =
+            BridgeType::iter().map(Some).chain([None]).collect();
+        let bridge_ids: Vec<i32> = (1..=bridge_types.len() as i32).collect();
+        for (&bridge_id, bridge_type) in bridge_ids.iter().zip(&bridge_types) {
+            bridges::Entity::insert(bridges::ActiveModel {
+                id: Set(bridge_id),
+                name: Set(format!("gate-{bridge_id}")),
+                r#type: Set(bridge_type.clone()),
+                ..Default::default()
+            })
+            .exec(db)
+            .await
+            .unwrap();
+        }
+        // Every destination is indexed for every bridge.
+        let indexed =
+            IndexedChains::from_pairs(bridge_ids.iter().flat_map(|&b| [(b, 1i64), (b, 100i64)]));
+        let non_terminal: Vec<MessageStatus> =
+            MessageStatus::iter().filter(|s| !s.is_terminal()).collect();
+        assert!(!non_terminal.is_empty(), "the test would pass vacuously");
+
+        let assert_messages_count = |expected: i64| {
+            let bridge_ids = bridge_ids.clone();
+            async move {
+                for bridge_id in bridge_ids {
+                    let row = stats_messages::Entity::find_by_id((1i64, 100i64, bridge_id))
+                        .one(db)
+                        .await
+                        .unwrap()
+                        .expect("the control message must have created the stats row");
+                    assert_eq!(row.messages_count, expected, "bridge {bridge_id}");
+                }
+            }
+        };
+
+        // Live projection, in the order `apply_stats_for_flushed_batch` uses.
+        let live = seed_status_gate_cohort(db, &bridge_ids, &non_terminal, 10_000).await;
+        let pks = live.message_pks();
+        let ids = live.transfer_ids();
+        db.transaction(|tx| {
+            let indexed = indexed.clone();
+            Box::pin(async move {
+                crate::stats::projection::project_messages_batch(tx, &pks, &indexed).await?;
+                crate::stats::projection::project_transfers_batch(tx, &ids, &indexed).await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+        assert_status_gate_cohort(db, &live, "live").await;
+        assert_messages_count(1).await;
+
+        // Backfill: a fresh cohort above every live id.
+        let backfill = seed_status_gate_cohort(db, &bridge_ids, &non_terminal, 20_000).await;
+        let ic = InterchainDatabase::new(conn.clone());
+        let report = ic
+            .backfill_stats_projection_round(&indexed, 19_999, 10_000, 19_999, 10_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            report.messages_scanned,
+            bridge_ids.len(),
+            "the message candidate query must select only the completed controls"
+        );
+        assert_eq!(
+            report.transfers_scanned,
+            bridge_ids.len(),
+            "the transfer candidate query must select only the completed controls"
+        );
+        assert_status_gate_cohort(db, &backfill, "backfill").await;
+        assert_messages_count(2).await;
+    }
+
+    /// ADR-023: OP interop `expired` is terminal but never counted. Only
+    /// `completed` (any bridge) and `failed` (AMB) are countable, so an
+    /// `expired` message and its transfer stay `stats_processed = 0` after live
+    /// projection and after the backfill, while the completed control beside
+    /// each is counted.
+    #[tokio::test]
+    #[ignore = "needs database to run"]
+    async fn test_stats_gate_never_counts_an_expired_op_interop_message() {
+        let _db = init_db("test_stats_gate_expired_op_interop").await;
+        let conn = _db.client();
+        let db = conn.as_ref();
+        chains::Entity::insert_many([
+            chains::ActiveModel {
+                id: Set(1),
+                name: Set("A".into()),
+                ..Default::default()
+            },
+            chains::ActiveModel {
+                id: Set(100),
+                name: Set("B".into()),
+                ..Default::default()
+            },
+        ])
+        .exec(db)
+        .await
+        .unwrap();
+        bridges::Entity::insert(bridges::ActiveModel {
+            id: Set(1),
+            name: Set("op-interop".into()),
+            r#type: Set(Some(BridgeType::OpInterop)),
+            ..Default::default()
+        })
+        .exec(db)
+        .await
+        .unwrap();
+        let indexed = IndexedChains::from_pairs([(1, 1i64), (1, 100i64)]);
+
+        let seed = |base: i64| async move {
+            insert_status_gate_row(db, base, 1, MessageStatus::Expired, 0).await;
+            insert_status_gate_row(db, base + 1, 1, MessageStatus::Completed, 0).await;
+        };
+        let assert_counts = |base: i64, phase: &'static str| async move {
+            for (id, counted) in [(base, 0), (base + 1, 1)] {
+                let message = crosschain_messages::Entity::find_by_id((id, 1))
+                    .one(db)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(message.stats_processed, counted, "{phase}: message {id}");
+                let transfer = crosschain_transfers::Entity::find_by_id(id)
+                    .one(db)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(transfer.stats_processed, counted, "{phase}: transfer {id}");
+            }
+        };
+
+        // Live projection.
+        seed(10_000).await;
+        let pks = vec![(10_000i64, 1i32), (10_001, 1)];
+        let ids = vec![10_000i64, 10_001];
+        db.transaction(|tx| {
+            let indexed = indexed.clone();
+            Box::pin(async move {
+                crate::stats::projection::project_messages_batch(tx, &pks, &indexed).await?;
+                crate::stats::projection::project_transfers_batch(tx, &ids, &indexed).await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+        assert_counts(10_000, "live").await;
+
+        // Backfill.
+        seed(20_000).await;
+        let report = InterchainDatabase::new(conn.clone())
+            .backfill_stats_projection_round(&indexed, 19_999, 10_000, 19_999, 10_000)
+            .await
+            .unwrap();
+        assert_eq!(report.messages_scanned, 1, "only the completed control");
+        assert_eq!(report.transfers_scanned, 1, "only the completed control");
+        assert_counts(20_000, "backfill").await;
+    }
+
     #[tokio::test]
     #[ignore = "needs database to run"]
     async fn test_backfill_and_live_projection_agree() {
@@ -17351,5 +17713,122 @@ mod tests {
             .unwrap();
         assert_eq!(updated.token_icon.as_deref(), Some(TOKEN_ICON_X));
         assert_eq!(updated, stored_token(db, &address).await);
+    }
+
+    #[test]
+    fn test_stats_chains_sql_excludes_the_invalidated_status() {
+        use sea_orm::ActiveEnum;
+
+        assert_eq!(MessageStatus::Invalidated.to_value(), "invalidated");
+        assert!(super::STATS_CHAINS_MESSAGE_USER_COUNTS_SQL.contains("'invalidated'"));
+        assert!(super::STATS_CHAINS_TRANSFER_USER_COUNTS_SQL.contains("'invalidated'"));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database to run"]
+    async fn test_stats_chains_excludes_invalidated_messages_and_their_transfers() {
+        use interchain_indexer_entity::bridges;
+
+        let _db = init_db("stats_chains_excludes_invalidated").await;
+        let conn = _db.client();
+        let interchain_db = InterchainDatabase::new(conn.clone());
+        let (c1, c2) = (92_001i64, 92_002i64);
+
+        chains::Entity::insert_many([
+            chains::ActiveModel {
+                id: Set(c1),
+                name: Set("inv_c1".to_string()),
+                ..Default::default()
+            },
+            chains::ActiveModel {
+                id: Set(c2),
+                name: Set("inv_c2".to_string()),
+                ..Default::default()
+            },
+        ])
+        .exec(conn.as_ref())
+        .await
+        .unwrap();
+        bridges::Entity::insert(bridges::ActiveModel {
+            id: Set(1),
+            name: Set("inv_bridge".to_string()),
+            enabled: Set(true),
+            ..Default::default()
+        })
+        .exec(conn.as_ref())
+        .await
+        .unwrap();
+
+        let message =
+            |id: i64, status: MessageStatus, sender: u8| crosschain_messages::ActiveModel {
+                id: Set(id),
+                bridge_id: Set(1),
+                status: Set(status),
+                src_chain_id: Set(c1),
+                dst_chain_id: Set(Some(c2)),
+                sender_address: Set(Some(vec![sender; 20])),
+                recipient_address: Set(None),
+                stats_processed: Set(0),
+                ..Default::default()
+            };
+        crosschain_messages::Entity::insert_many([
+            message(1, MessageStatus::Invalidated, 0x0A),
+            message(2, MessageStatus::Completed, 0x0B),
+        ])
+        .exec(conn.as_ref())
+        .await
+        .unwrap();
+        crosschain_transfers::Entity::insert(crosschain_transfers::ActiveModel {
+            id: Set(1),
+            message_id: Set(1),
+            bridge_id: Set(1),
+            index: Set(0),
+            token_src_chain_id: Set(c1),
+            token_dst_chain_id: Set(c2),
+            src_amount: Set(Some(BigDecimal::from(1u64))),
+            dst_amount: Set(Some(BigDecimal::from(1u64))),
+            token_src_address: Set(Some(vec![0x11; 20])),
+            token_dst_address: Set(Some(vec![0x11; 20])),
+            sender_address: Set(Some(vec![0x0C; 20])),
+            recipient_address: Set(None),
+            stats_processed: Set(0),
+            asset_linkage: Set(Some(TransferAssetLinkage::Mirror)),
+            ..Default::default()
+        })
+        .exec(conn.as_ref())
+        .await
+        .unwrap();
+
+        interchain_db.recompute_stats_chains().await.unwrap();
+        let row = stats_chains::Entity::find_by_id(c1)
+            .one(conn.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.unique_message_users_count, 1,
+            "only the completed sender"
+        );
+        assert_eq!(row.unique_transfer_users_count, 0);
+
+        // The message is revived: it counts again at the next recompute.
+        crosschain_messages::Entity::update_many()
+            .col_expr(
+                crosschain_messages::Column::Status,
+                sea_orm::sea_query::Expr::val("initiated")
+                    .cast_as(sea_orm::sea_query::Alias::new("message_status")),
+            )
+            .filter(crosschain_messages::Column::Id.eq(1))
+            .exec(conn.as_ref())
+            .await
+            .unwrap();
+        interchain_db.recompute_stats_chains().await.unwrap();
+        let row = stats_chains::Entity::find_by_id(c1)
+            .one(conn.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.unique_message_users_count, 2);
+        assert_eq!(row.unique_transfer_users_count, 1);
     }
 }

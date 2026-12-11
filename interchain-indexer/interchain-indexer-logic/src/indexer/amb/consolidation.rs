@@ -214,6 +214,8 @@ fn build_source_led(
         transfers,
         amb_confirmations,
         amb_anomalies: Vec::new(),
+        op_interop_events: Vec::new(),
+        unsettled: false,
     })
 }
 
@@ -266,6 +268,8 @@ fn build_destination_only(
         transfers,
         amb_confirmations: Vec::new(),
         amb_anomalies: Vec::new(),
+        op_interop_events: Vec::new(),
+        unsettled: false,
     })
 }
 

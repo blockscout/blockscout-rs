@@ -63,6 +63,30 @@ Existing package-level enums with bare value names (`SortOrder`,
 inputs; renaming them would break the live request contract, so they stay as
 they are. Do not add new ones.
 
+## `google.protobuf.Struct` In A Response: Integers As Strings, Keys Sorted
+
+`InterchainMessage.extra` is a `google.protobuf.Struct`. Its only number type
+is a double, so a JSON integer put into it reaches the client as `579196.0`,
+and above 2^53 loses precision. A `PublicMetadata::extra_value` builder
+(`protocol_metadata.rs`) therefore emits every integer as a decimal string,
+with `decimal(...)`: `extra` holds no JSON numbers, and
+`test_render_extra_holds_no_json_numbers` enforces it. The stored
+`protocol_metadata` JSONB keeps numbers; the conversion happens only at render.
+
+`IndexerStatus.extra_info` (status endpoint) is the same type and still
+carries numbers (`chains_count`, `poll_interval_ms`, `batch_size`, …). It
+predates this rule and is a live contract for every indexer, so it is left as
+it is.
+
+The keys of `extra` come out sorted at every level. `prost_wkt_types::Struct` keeps its
+fields in a `HashMap` and serializes them in that map's order, which changes
+from one process to the next, so `build.rs` puts
+`serialize_with = "crate::sorted_struct::serialize_option"` on
+`InterchainMessage.extra` (`interchain-indexer-proto/src/sorted_struct.rs`,
+pinned by `tests/extra_json.rs`). Sorting in `render_extra` cannot do it: the
+order is lost when the map becomes a `Struct`. A new `Struct` field in a
+response gets the same attribute; `extra_info` does not have it.
+
 ## Logging
 
 Use `tracing` with field-style syntax (static messages, dynamic fields):

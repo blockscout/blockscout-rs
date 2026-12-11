@@ -81,12 +81,54 @@
     (registry, startup floor checks, window resolution by block)
   - `interchain-indexer-logic/src/message_buffer/persistence.rs`
     (`reconcile_destination_executions` — multiple-execution handling, ADR-014;
-    `attach_detached_confirmations` — late confirmations of stored messages,
+    `attach_detached_evidence` — late confirmations and metadata patches of stored messages,
     ADR-015)
   - `interchain-indexer-logic/src/indexer/xdai/events.rs`
     (`pair_colocated_hash_signatures` — a hash-keyed signature sharing its
     transaction with a hash-keyed completion follows the completion's canonical
     key, ADR-015)
+
+## If You Need to Understand OP Interop Indexing
+
+- `interchain-indexer-logic/src/indexer/op_interop/indexer.rs`
+  - stream construction per chain with the confirmation tag, log validation,
+    per-transaction grouping and sorting, plan → write ledger rows (legs and
+    executions) → apply, failed-block attribution
+- `interchain-indexer-logic/src/indexer/op_interop/events.rs`
+  - `plan_transaction` (executions, relay windows, skip rules),
+    `plan_and_report` and `apply_actions` (buffer mutation, metrics)
+- `interchain-indexer-logic/src/indexer/op_interop/version.rs`
+  - pinned `topic0` literals, contract kinds, grammar table
+- `interchain-indexer-logic/src/indexer/op_interop/consolidation.rs`
+  - infallible assembly, status, `op_interop_events` rows, `extra` metadata,
+    the ETH transfer row and the `RelayETH` check; `delivering_execution`
+    and `execution_row`
+- `interchain-indexer-logic/src/indexer/op_interop/lifecycle.rs`
+  - the status fold over leg candidates (`status`, `active`, `shown`)
+- `interchain-indexer-logic/src/indexer/op_interop/sweep.rs`
+  - the confirmation sweep: select provisional rows, retract in the buffer
+    (durably), then in the ledger
+- `interchain-indexer-logic/src/indexer/op_interop/overlay.rs`
+  - the per-chain overlay loop and its tick: sweep, read above the reach,
+    process in overlay mode under the reach lock
+- `interchain-indexer-logic/src/indexer/op_interop/expiry.rs`
+  - the clock expiry job: gate on the destination catch-up, read the frontier
+    block time, put a clock fact into due `initiated` entries, flush
+    (ADR-023)
+- `interchain-indexer-logic/src/indexer/op_interop/eth_transfer.rs`
+  - `classify` (the single payload decoder), the transfer model,
+    `check_relay_eth`
+- `interchain-indexer-logic/src/log_stream.rs`
+  - `HeadBlockTag` and `resolve_head_block`: the confirmed head
+- `interchain-indexer-logic/src/message_buffer/persistence.rs`
+  - the ledger write (`upsert_op_interop_events`, used by both writers, and the
+    link rule) and the one-level `op_interop` metadata merge
+- `.memory-bank/adr/018-op-interop-confirmed-reading-and-leg-ledger.md`
+- `.memory-bank/adr/019-op-interop-eth-transfer-from-message-payload.md`
+- `.memory-bank/adr/020-op-interop-ledger-records-every-inbox-execution.md`
+- `.memory-bank/adr/021-message-status-base-set-with-non-terminal-extensions.md`
+- `.memory-bank/adr/022-op-interop-optimistic-overlay-and-retraction.md`
+- `.memory-bank/adr/023-op-interop-expiry-is-a-terminal-status.md`
 
 ## If You Need to Understand Incoming ICTT Reconstruction / ICM Payload Decoding
 
@@ -304,4 +346,6 @@
 - `interchain-indexer-entity/src/codegen/`
   - generated entity view of the current schema
 - `interchain-indexer-entity/src/manual/mod.rs`
-  - place for manual entity customizations that survive regeneration
+  - place for manual entity customizations that survive regeneration;
+    `MessageStatus::is_terminal`, the only definition of terminality
+    (ADR-021)

@@ -2320,6 +2320,13 @@ second bridge's native leg land in the *same* Gnosis-native asset as xDai's,
 even though it no longer also merges with whatever asset sits on the other
 end of either bridge's edge.
 
+OP interop (ADR-019) is the second user of the sentinel: it imports
+`xdai::NATIVE_SENTINEL` (re-exported `pub(crate)` from `xdai/mod.rs`), writes
+it on both ends of every ETH transfer with `mirror` linkage, and seeds one
+`ETH` / 18-decimals native row per chain of the bridge at start. Like the xDai
+seed, it overwrites name, symbol and decimals of an existing native row on
+every start and keeps an existing icon.
+
 ---
 
 ## xDai Destination Events Can Carry Legacy Source Hashes Above The Epoch Floor
@@ -2895,8 +2902,8 @@ is not closed; `SELECT … FOR UPDATE` on the edge load would close both.
 ## Backward Catchup Orphans Confirmations Of Messages Finalized In A Later Batch
 
 **Status: fixed for xDai (2026-09-29, ADR-015); still present for AMB.** xDai
-implements `Consolidate::detached_confirmations`, and
-`persistence::attach_detached_confirmations` attaches such an entry's
+implements `Consolidate::detached_evidence`, and
+`persistence::attach_detached_evidence` attaches such an entry's
 confirmations to the stored row inside the maintenance transaction and resolves
 the key. AMB keeps the `None` default, so the shape below still forms there.
 
@@ -3022,7 +3029,7 @@ that carries evidence but is not checked would let real evidence be dropped.
 Classify the new field explicitly: identity metadata (`identity`, `direction`,
 `chain_ids` — ignored), the payload (`validator_confirmations`), or evidence
 that must be empty. Add a case to
-`detached_confirmations_is_confirmation_only_iff_no_evidence`.
+`detached_evidence_is_evidence_only_iff_no_evidence`.
 
 ## xDai Gno→Eth `messageHash` Correlation State Is Process-Local
 
@@ -3264,3 +3271,438 @@ See `NAME_SORT_PREFIX_CHARS` in
   the messages pagination index with a transfers probe per message: 68,804
   buffers for page 1. `:byAddress` transfers behaves the same. A
   denormalized timestamp on transfers would close it.
+
+## Catch-Up Batches Arrive In Descending `(block, log_index)` Order
+
+`LogStream` sorts realtime batches ascending and catch-up batches
+**descending** (the `.map` after each stream in `log_stream.rs`), and
+`evm::group_logs_by_transaction` keeps input order. Any per-transaction logic
+that depends on log order must sort its group ascending by `log_index` first.
+The OP interop indexer cuts relay windows at each `RelayedMessage` and
+collects candidate `ExecutingMessage`s per window; unsorted, the windows are
+wrong. `indexer/op_interop/indexer.rs` sorts each group before `plan_and_report`,
+and `test_replay_reversed_log_order_gives_same_result` pins it.
+
+## `protocol_metadata` Upsert Is A Shallow `||`, Except For The `op_interop` Key
+
+`crosschain_messages_on_conflict` merges `protocol_metadata` with a plain
+JSONB `||`: a key in the incoming value replaces the stored key wholesale.
+For `op_interop` it merges one level deep instead
+(`jsonb_set(S || E, '{op_interop}', S->'op_interop' || E->'op_interop')`).
+That namespace is one object with a sub-object per leg (`source`,
+`destination`, `executing_message`), and a source-only flush can follow a
+complete one: a retry or rescan re-reads the source block after the message
+was finalized and evicted. With a shallow `||` the incoming `{op_interop:
+{nonce, source}}` would erase the stored `destination`. A new namespace that
+holds per-leg sub-objects needs the same rule; one that does not should keep
+the shallow merge. See ADR-018.
+
+## A One-Sided Replay Of A Finalized OP Interop Message Leaves A `pending_messages` Row
+
+(An unsettled leftover against a terminal row is refused by the guarded
+overwrite, never merged; ADR-022.)
+
+If a retry or rescan re-reads only one chain's block of an already finalized
+OP interop message (for example only the source block), the new buffer entry
+holds one leg, consolidates as `initiated`, is flushed (non-regressing, so the
+canonical row keeps its `completed` status and destination columns) and, once
+stale, is offloaded to `pending_messages`. It can never finalize because the
+other leg is not re-read. This is harmless to the canonical row and is not a
+leak to chase. `test_replay_source_only_after_completion_keeps_destination`
+asserts the single leftover row. See ADR-018.
+
+A plain restart is the most common trigger. The realtime stream restarts at
+`realtime_cursor` inclusive (`scanning REALTIME logs from_block=<cursor>`), and
+the cursor only rests on blocks that held events, so each restart re-reads one
+event block per chain. Observed on the OP staging pair (2026-12-02): after a
+restart, one `pending_messages` row appeared for a `completed` message whose
+source block was re-read while its relay block on the other chain was not
+(the other chain's cursor had already moved past it). So expect up to one
+such row per finalized message leg sitting on a cursor block, per restart.
+
+The two sides are not symmetric. A source-only replay reaches the upsert; a
+**destination-only replay does not repair the message**: `consolidate` returns
+`Ok(None)` for an entry without a source leg. Ingestion still writes the
+block's `executing_message` rows (unlinked, or keeping an existing link) and
+its `relayed_message` row (linked), but the message row and the
+`sent_message` row are not touched, the rescan reports no failure, and the
+only trace is the leftover `pending_messages` row. So a relay that was stored
+wrongly — typically unpaired, because the `cross_l2_inbox` version window was
+misconfigured and its `ExecutingMessage` resolved `WrongVersion` (a warning,
+not a failed block) — is **not** repaired by rescanning the destination range
+alone. To repair an OP interop message:
+
+1. If a configured window caused it (a version boundary or `started_at_block`),
+   correct the configuration and restart the indexer first. The registry is
+   built from the configuration at startup and a rescan decodes with it, so a
+   rescan under the old configuration drops the same log again and still
+   reports success.
+2. Rescan both of its blocks: the destination block and the source block
+   (`protocol_metadata.op_interop.source.block_number` of the stored row).
+   With both legs the entry consolidates, the one-level metadata merge adds
+   the missing `executing_message` key, the ledger upsert adds the missing
+   row, and the pending row is removed.
+
+The same holds for a message that is already `expired` because its relay was
+missed: the terminal merge accepts `expired` → `completed`, but only an entry
+with both legs reaches it, so a destination-only rescan leaves the row
+`expired`.
+
+## An OP Interop ETH Transfer Row Exists Only If The Source Block Was Ingested By A Build That Derives It
+
+The transfer is built by `consolidate` from the source leg's payload
+(ADR-019). A message stored before that code shipped has no transfer row, and
+a destination-only replay writes nothing. To add transfers to older messages,
+rescan both chains' ranges; a source-only rescan also works (it upserts the
+transfer and the projection counts it once) but leaves one `pending_messages`
+row per message, as described above.
+
+## `op_interop_events` Writers; The Link Is Never Cleared
+
+Ingestion writes every leg (linked) and every execution (unlinked); the flush
+writes the legs again and links the delivering execution. Both go through
+`upsert_op_interop_events`. `message_id` / `message_hash` merge with
+`COALESCE(EXCLUDED, stored)`, so neither write order clears a link. As a
+result, a link or a nested identifier written wrongly is never repaired by a
+replay; the one-level `op_interop` metadata merge never removes a key either.
+
+`state` has its own rule: it moves only away from `provisional`, and the
+`*_seen_at` stamps are set once. A new column still needs a rule that holds in
+every write order. The table has four writers: confirmed ingestion, overlay
+ingestion, the flush, and the sweep's `UPDATE`. Never write it outside
+`upsert_op_interop_events` and `retract_op_interop_events`. See ADR-020 and
+ADR-022.
+
+## Every OP Interop Ledger Row Is Written At Ingestion, Before The Buffer Actions
+
+`process_batch` plans every transaction, writes every leg and every execution
+in one upsert, then applies the buffer actions. A write failure attributes the
+blocks of every row as failed, and those blocks apply **nothing** to the
+buffer: they are replayed whole, like a block with an invalid row. Applied
+anyway, a relay could finalize its message before the replay, and the replay
+would then put that relay into a fresh entry with no source, which never
+finalizes (the one-sided leftover below).
+
+The checkpoint can pass such a block (it certifies scanning; see "A Checkpoint
+Certifies Scanning, Not Correctness"). The failure ledger is the guarantee.
+Writing after the actions would open a single-fault window: a stop after
+maintenance flushed the block's entry, but before the write.
+
+## Two Reads Of The Same Source Log In One Relay Window Are Indistinguishable
+
+When a pull read of the very `SentMessage` being relayed shares the relay's
+window, both candidates match. The lower log index is linked, which may be the
+pull read in a multicall that placed it before the relay. Identity is
+identical and only `log_index` differs. Telling them apart needs a call trace.
+
+## `replace_existing` Bypasses The Terminal Status Guard
+
+`ConsolidatedMessage.replace_existing` makes `flush_to_final_storage` delete
+the stored `crosschain_messages` row (`delete_replaced_messages`, cascading
+to its transfers) before the upsert. The delete checks neither the status
+nor `stats_processed`: a terminal or already-counted row goes, and the
+replacement is a fresh row with `stats_processed = 0`. The terminal guard in
+`crosschain_messages_on_conflict` never sees the old row. Only AMB
+`messageId` collisions set the flag; that path predates ADR-021 and stays as
+it is. A new path that deletes or rewrites a canonical row must not reuse
+it: it must refuse a row whose status is terminal
+(`MessageStatus::is_terminal`) or whose `stats_processed > 0`. See ADR-021.
+
+## A Retraction Cannot Be An Upsert: Destination Columns Are Only Ever Filled
+
+`crosschain_messages_on_conflict` never writes `NULL` into `dst_chain_id`,
+`dst_tx_hash` or `recipient_address`. It keeps the stored value when the
+stored status is terminal and the incoming one is not; in every other case
+it takes `COALESCE(incoming, stored)`. The `protocol_metadata` merge removes nothing but
+`unresolved_destination`. Re-flushing a message without its destination leg
+therefore leaves the old destination on the row, and a client that reads
+`dst_tx_hash` as "delivered" keeps showing it. Retracting a destination leg
+needs a dedicated statement that clears those columns and refuses terminal
+or counted rows (ADR-021). The status-merge matrix test in `persistence.rs`
+pins this.
+
+For OP interop an unsettled entry is that dedicated statement: the guarded
+overwrite `crosschain_messages_overwrite_unsettled` (ADR-022).
+
+## Only The Overlay Writes `provisional`; Only The Confirmed Stream Writes `confirmed`
+
+`process_batch` takes a `ReadMode`: `Confirmed` stamps legs `confirmed`,
+`Overlay` stamps them `provisional`. A confirmed write over a block that is
+later replaced would be permanent: confirmed rows and legs never move back, and
+nothing retracts them. A new caller of `process_batch` must pick the mode by
+where it reads (at or below the confirmation tag, or above it). See ADR-022.
+
+## An Overlay Or Sweep Mutation Must Never Record A Block
+
+`MessageBuffer::alter` records the block, and `realtime_cursor` passes cold
+blocks, so a provisional block recorded through `alter` can move the cursor past
+the confirmed head. It cannot be undone (cursors are forward-only) and a lost
+hot entry would never be re-read. Overlay legs use `alter_unrecorded`; the sweep
+uses `alter_existing_durably`. See ADR-022.
+
+## Unsettled Entries Are Persisted With Their Flush
+
+A partial entry whose consolidation is `unsettled` is written to
+`pending_messages` in the same maintenance transaction as its canonical row, so
+the row never reflects a buffer state a crash could lose. As a result,
+`pending_messages` may hold a row for an entry that is still hot. The persisted
+copy is marked flushed at the version consolidated, so a restored copy does not
+re-flush an older state over a newer row. See ADR-022.
+
+## `invalidated` And Relay-Retracted Entries Stay In `pending_messages`
+
+Expected, not a leak: such an entry stays partial (a revival or a re-relay can
+still arrive) and is offloaded when stale. The count is bounded by the reorg
+rate. See ADR-022.
+
+## The Guarded Overwrite Must Stay On `batched_upsert`
+
+`crosschain_messages_overwrite_unsettled` refuses terminal and counted rows
+with `ON CONFLICT DO UPDATE … WHERE`. When every row of a statement is refused,
+PostgreSQL reports zero affected rows; `Insert::exec` turns that into
+`DbErr::RecordNotInserted`, which would roll back the whole maintenance
+transaction on every cycle. `batched_upsert` goes through `TryInsert`, which
+maps it to a normal `Conflicted` result. Never call `Insert::exec` for it.
+
+## The OP Sweep Frontier Is Not The Tagged Head
+
+The sweep retracts provisional rows at or below `sweep_frontier`, the end of
+the last confirmed realtime range whose failures are recorded
+(`RangeProcessor::range_processed`). The RPC tag head would retract a leg whose
+confirming batch is not yet read or committed, and nodes of one pool can
+disagree about it. `confirmed_reach` is raised before a batch writes and the
+frontier after it, so `reach >= frontier`. Both start at `realtime_cursor - 1`
+after a restart. That start is safe only if every block below the cursor was
+applied or recorded as failed. A stop between the maintenance commit that
+moved the cursor and the `record` of a failed block of the same batch (ADR-005's
+batch in flight) leaves an unrecorded failed block below it: the sweep can
+then retract a leg that block would have confirmed (a false `invalidated`),
+and the expiry gate can pass a relay that block held (a wrong `expired`).
+Neither is closed (ADR-022, ADR-023). Heights inside an open failed range are
+not swept until their retry succeeds. See ADR-022.
+
+## The OP Overlay Never Writes At Or Below The Confirmed Reach
+
+While running, the overlay can fall behind the confirmed stream (fetch errors,
+slow ticks, a node whose tag head runs ahead), so both streams can read the
+same heights. An overlay apply of a log the confirmed stream already applied, after maintenance evicted the completed
+message, would create a fresh buffer entry that never finalizes. The overlay
+therefore drops logs at or below the reach and holds the reach lock through its
+write and apply; the confirmed path raises the reach under the same lock before
+its write. The lock is never held across an RPC call. See ADR-022.
+
+## With A Stalled Confirmation Tag, Every OP Message Stays `pending_finality`
+
+On the Lagoon devnets the `finalized` tag stalled for more than a day. With the
+overlay, every relayed message there stays `pending_finality` until the tag
+(`safe` since 2026-12-03) passes its block. That is correct, not a bug.
+
+## The External Stats Service Counts Provisional Relays And `invalidated` Rows
+
+It counts a provisional relay as received (`dst_tx_hash IS NOT NULL`) until its
+retraction clears it and that day is recomputed; a day whose only received
+message was retracted keeps its value until a full recompute; its all-message
+charts count `invalidated` rows. Since 2026-12-03 the overlay cannot be turned
+off, so these discrepancies are live wherever OP interop runs, until the stats
+service excludes `invalidated`. They need a retraction, which needs an unsafe
+block to be replaced, so they are rare. See ADR-022.
+
+## OP Ledger Observations Cannot Be Rebuilt By A Reindex
+
+Provisional and retracted rows and their detection times exist only because the
+overlay saw them live. A reindex reads confirmed blocks only; dropping the
+database loses those observations for good.
+
+## Indexer Metrics Need The Launcher's `prometheus` Version
+
+The indexer metrics (`lazy_static` + `register_*!`) go into the default
+registry of the `prometheus` version the logic crate links. `/metrics` is
+served by `blockscout-service-launcher`, from the default registry of the
+version *it* links. Two versions in the tree means two registries: everything
+compiles and runs, and `/metrics` shows only the HTTP middleware metrics. The
+workspace pinned `0.13` against the launcher's `0.14` from the service's
+first commit, so no indexer metric was ever exported until the pin moved.
+
+When bumping `blockscout-service-launcher`, bump the workspace `prometheus` to
+the version it uses (`cargo tree -d -e normal` must not list `prometheus`).
+`tests/metrics_endpoint.rs` in the server crate fails when they diverge.
+
+## A Failed `eth_getLogs` Window Narrows; One Block Over The Cap Still Stalls
+
+After a failed `eth_getLogs`, the catch-up and realtime streams
+(`log_stream.rs`) halve the next request (`narrowed_width`, the same function
+the ledger's retry sweeps use) and double it back to `batch_size` after each
+success. A window that a node refuses as too dense no longer stalls the chain:
+`-32602 query exceeds max results 20000` on the OP staging private RPC, or
+`-32020 backend response too large` on the public gateway. The realtime tip
+error (`from block is greater than latest block`) keeps the width.
+
+Inside a long dense stretch every other request is refused, because the window
+grows back after each success, and each refusal logs `failed to fetch catchup
+logs batch, retrying` or `failed to fetch realtime logs` with `next_window`.
+The 2026-12-07 load test on op-int-0 is such a stretch: blocks 824910–825338
+hold 158400 `SentMessage`, up to 440 a block, so the private node took at most
+45 blocks per request. No fixed `batch_size` got through it before the change:
+2000, 200 and 100 all stalled there. After it, a stand catch-up over
+824900–825500 at `batch_size` 200 needed 25 requests, 12 of them refused, and
+stored exactly the 158400 messages an independent `eth_getLogs` count finds.
+
+What still stalls: one block with more logs than the cap, which is retried
+forever as before, and any error unrelated to size, which repeats at one block
+until it clears. A forward fetch failure never reaches the failure ledger
+(ADR-005, amendment 2026-12-09).
+
+The OP overlay (`op_interop/overlay.rs`) does not narrow. It reads from above
+the confirmed reach to the head, at most `batch_size` blocks, so it usually
+reads only the block or two that are new since the last tick. A wider read
+happens after a start or a stall. If the node refuses such a read, the overlay
+repeats it every tick and stays blind on that chain until the confirmed reach
+passes the refused blocks. Then it reads above them: no data is lost, only the
+optimistic view is late.
+
+`batch_size` is again a throughput setting, not a correctness one. The OP
+staging pair (`config/op-interop`, staging set) runs at the `justfile` default
+of `200`.
+
+## `max_rps` Does Not Cover The Pool's Health Probes
+
+`PoolState::health_tick` (`provider_layers.rs`, present since the service's
+first commit) sends `eth_blockNumber` to every node that is not in cooldown
+once per `health_period` (default 1 s), calling the node's service directly.
+The `max_rps` limiter is only consulted by `pick_node` and `dispatch`, so a node
+receives up to `max_rps + 1000 / health_period_ms` calls per second. A failed
+probe is ignored: it neither counts as a node error nor starts a cooldown. In a
+one-node pool the probes buy nothing (the pool head is that node's own head, so
+the `max_block_lag` check can never exclude it; cooldown expiry is checked by
+time in `is_node_available`). `pool_config.health_period`
+(`INTERCHAIN_INDEXER_CHAINS__<id>__POOL_CONFIG__HEALTH_PERIOD`) thins them out.
+
+Do not assume the probes are what trips a rate limit, though. On the OP staging
+pair (2026-12-01, both chains from one machine, `max_rps: 1`, caught up) the
+steady state drew 7.1 HTTP 429 a minute with `health_period` 1 s and 6.7 a
+minute with 10 s: no real change. With the overlay on, each OP chain wants about
+1.5 calls a second at the default `pull_interval_ms` of 2000 (realtime tag head
+0.5, overlay `eth_blockNumber` 0.5, overlay `eth_getLogs` 0.5), so at `max_rps:
+1` the limiter is saturated all the time and the gateway still refuses part of
+it. Whether that gateway limits per IP across `op-int-0` and `uni-int-0`, or
+weights `eth_getLogs` more heavily, was not established.
+
+The 429s matter because three in a row put the node into a 60 s cooldown
+(`error_threshold` / `cooldown_secs`), and a chain with one RPC node then stops
+entirely, the OP overlay included. With `max_rps: 2` both staging chains
+stalled ~60 s about every 90 s; with `max_rps: 1`, 9 stalls of 60 to 80 s in 29
+minutes during catch-up. Catch-up throughput barely depends on `max_rps` there:
+the catch-up stream sleeps `pull_interval_ms` after every window.
+
+## OP Interop: The Flush Does Not Know The Clock
+
+**OP interop: the flush does not know the clock.** `consolidate` has no clock,
+so a clock expiry is a fact (`clock_expiry`) the expiry job puts into the
+buffer entry; the fold turns it into `expired`. Writing the status directly
+would leave the entry `initiated` in `pending_messages` forever and race a
+relay that is read but not yet flushed. The deadline is the stored
+`expiry_deadline`, not `init_timestamp + window` (ADR-023).
+
+## OP Interop: `MessageExpired` And `RefundETH` Arrive After Eviction
+
+**OP interop: `MessageExpired` and `RefundETH` arrive after eviction.** The
+clock job expires and evicts a message about 7 days after the send;
+`MessageExpired` comes 8+ days after it and `RefundETH` later still. Both land
+in a fresh entry with no source and reach the stored row only through
+`Consolidate::detached_evidence` (ADR-023, ADR-015).
+
+## An OP Clock Fact Must Prove Expiry Where It Is Stored
+
+**Symptom (fixed 2026-12-07):** an OP interop message whose source was
+retracted and re-included later stayed `initiated` for good, although the
+destination's frontier had passed its new deadline.
+
+**Root cause:** `Message.clock_expiry` kept the first fact it was given. The
+expiry job could set it while the source was provisional, which expires
+nothing. A re-included source has a later block time, so its deadline can be
+later than the held fact's frontier time, and later ticks kept that old fact.
+The same rule made the job touch every selected entry on every tick: an entry
+that could not expire was re-versioned once a minute until its `u16` buffer
+version overflowed (about 45 days), and from then on the destination's whole
+pass failed.
+
+**Fix:** `Message::prove_clock_expiry` stores a fact only when the entry folds
+to `expired` with it and did not before, and then replaces the held one. An
+entry that cannot expire yet is not changed and not versioned. A regression
+test must move the re-included source's timestamp, not only its block hash
+(`test_expiry_a_reincluded_source_expires_against_a_later_frontier`).
+
+## A Batch Pass That Stops On Zero Progress Starves The Rows After It
+
+**Symptom (fixed 2026-12-07):** newer OP interop messages to a destination
+never expired while older due rows to it could not expire yet (provisional
+sources whose confirmed read failed or lags).
+
+**Root cause:** the expiry pass re-read the first 1000 due rows by
+`(init_timestamp, id)` and stopped when that batch expired nothing, so the
+same unready rows were the whole pass on every tick. Removing only the
+zero-progress break turns it into an infinite loop over the same batch.
+
+**Fix:** one pass walks the due rows in keyset order past the last inspected
+`(init_timestamp, id)` until a short batch, whatever each batch expired. The
+select also skips rows whose stored `op_interop.source.safety` is not
+`confirmed`, so provisional sources are not restored every minute for
+nothing. Any batched job that re-selects with `LIMIT` and no cursor has the
+same trap.
+
+## Terminal Guards Can Drop Late Facts After A CAS-Retained Flush
+
+**Symptom (fixed 2026-12-07):** a confirmed `RefundETH` was in
+`op_interop_events` but missing from `extra.op_interop.refund` of an `expired`
+message whose source had once been reorged.
+
+**Root cause:** an OP entry that ever held a retracted candidate stays
+`is_unsettled()` for good, so every flush of it goes through
+`crosschain_messages_overwrite_unsettled`, whose `WHERE` refuses a terminal
+row whole, `protocol_metadata` included. When `RefundETH` entered the entry
+while maintenance committed its `expired` snapshot, the version check kept the
+newer entry (correctly), but its next flush met the now-terminal row, wrote
+nothing, and maintenance evicted the entry as final.
+
+**Fix:** `flush_to_final_storage` also runs the regular merge for unsettled
+entries with a terminal status, after the overwrite (ADR-022, amendment
+2026-12-07). A guard that refuses a row whole is only safe when the entry it
+refused for is not evicted afterwards; check the eviction side of any new
+guarded write.
+
+## Catch-Up Completion Skips The Hot-Entry Cursor Barrier
+
+A hot buffer entry holds the cursors at its blocks, so a restart re-reads
+anything only memory held. The catch-up completion write is the exception:
+`mark_catchup_complete` sets `catchup_max_cursor` to `start_block - 1` with
+`LEAST`, past every hot entry of the finished catch-up, and nothing raises it
+again. An entry that is not written through (a confirmed `initiated` source,
+a relay read before its source) lives only in memory until `hot_ttl`, so a
+restart in that window loses it for good. OP streams pass
+`LogStream::before_catchup_complete`, which persists every hot entry
+(`MessageBuffer::persist_hot`) first (ADR-023, amendment 2026-12-07).
+Avalanche, AMB and xDai do not, and keep the window: a lost entry leaves its
+message `initiated`. Passing the same hook is a one-line change for them.
+
+## `TooManyRedirects` From Every `https` RPC Means The RPC Client Has No TLS
+
+alloy re-exports `reqwest` 0.13 with `default-features = false`, and its only
+TLS backends come from alloy's `reqwest-*-tls` features. The default feature
+set includes `reqwest-rustls-tls`, so declaring alloy with
+`default-features = false` and an explicit list drops TLS unless the list names
+one of them. The build passes, the tests pass (anvil and mocks speak `http`),
+and every `https` RPC fails at runtime. #1814 shipped exactly that
+(2026-12-01).
+
+The error depends on the environment. Behind an HTTP proxy (`HTTPS_PROXY`, as
+on a developer Mac) the client sends the request to the proxy in plain text,
+the node answers `301` to the same `https` URL, and the loop ends in
+`error following redirect ... too many redirects` on every node of every chain,
+so the pool rotates between them and the indexer stops. Without a proxy, as in
+a pod, it is `error sending request`. `curl` to the same URL works either way.
+
+The workspace enables `reqwest-native-tls`: it reuses the OpenSSL stack our own
+`reqwest` 0.12 already links, so no new crate enters the lockfile and
+aws-lc-sys stays out of the build (the reason #1814 trimmed the features).
+`provider_layers::rpc_client_builder` calls `tls_backend_native()`, which
+exists only with that feature, so trimming it again fails the build instead.

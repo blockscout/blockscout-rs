@@ -3298,9 +3298,9 @@ mod tests {
     /// maintenance transaction commits.
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn confirmation_only_entry_without_stored_message_is_offloaded_not_written() {
-        let fx = ConfirmationFixture::new("xdai_confirmation_only_without_message", Duration::ZERO)
-            .await;
+    async fn evidence_only_entry_without_stored_message_is_offloaded_not_written() {
+        let fx =
+            ConfirmationFixture::new("xdai_evidence_only_without_message", Duration::ZERO).await;
         let nonce_1 = U256::from(0x1ae1_u64);
         let nonce_2 = U256::from(0x1ae2_u64);
         let tx_src = B256::repeat_byte(0x11);

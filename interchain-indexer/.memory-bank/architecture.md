@@ -46,6 +46,47 @@ pub trait CrosschainIndexer: Send + Sync {
 
 States: `Idle` → `Running` → `Idle` or `Failed(String)`
 
+### OP Interop Indexer
+
+Location: `interchain-indexer-logic/src/indexer/op_interop/`
+
+Reads only logs, only up to a confirmed block tag (`HeadBlockTag` on
+`LogStream`, ADR-018). Per transaction, `events::plan_transaction` (pure)
+collects every `ExecutingMessage` and each relay's candidate executions;
+`process_batch` writes every leg (linked) and every execution (unlinked) as
+`op_interop_events` rows in one upsert, then `apply_actions` mutates
+`MessageBuffer` entries keyed by the messenger `messageHash`.
+`Message::consolidate` is infallible and selects the delivering execution by
+content; `flush_to_final_storage` writes the legs and links that execution
+(ADR-020). Besides `crosschain_messages`, every observed
+`SentMessage`, `RelayedMessage` and `ExecutingMessage` log is written to
+`op_interop_events`. A native ETH transfer through `SuperchainETHBridge`
+is derived from the `SentMessage` payload (`op_interop/eth_transfer.rs`,
+called from `Message::consolidate`); the bridge's `SendETH` / `RelayETH`
+events (third contract kind `superchain_eth_bridge`) are cross-checks only
+(ADR-019).
+
+Every leg carries a state (`provisional | confirmed | retracted`) and a buffer
+entry holds a candidate list per side; the pure fold `lifecycle::status` gives
+the message status, including `pending_finality` and `invalidated`. An entry
+with any non-confirmed candidate is written with the guarded overwrite
+(`crosschain_messages_overwrite_unsettled`) and, while partial, persisted to
+`pending_messages` with its flush; `sweep::sweep` retracts provisional rows
+the confirmed stream passed (ADR-022). One overlay
+loop per chain (`overlay.rs`) runs the sweep and reads above the confirmed
+reach up to `latest`, always (no setting since 2026-12-03);
+the per-chain `ChainProgress` holds the reach (raised before a confirmed batch
+writes) and the sweep frontier (raised after its failures are recorded).
+`expiry.rs` runs one clock-expiry job per bridge: past the destination's
+confirmed frontier time, it puts a clock fact into `initiated` entries and the
+fold turns them into the terminal `expired` (ADR-023). The late lifecycle
+events (`MessageExpired`, `RefundETH` on the source chain,
+`UndeliveredMessageExported` on the destination, fourth contract kind
+`undelivered_message_exporter`) are written to the ledger at ingestion; the
+first two enter the entry from confirmed reads only, and when the entry was
+already evicted they reach the stored row through `detached_evidence`
+(ADR-023, ADR-015).
+
 ### MessageBuffer
 
 Location: `interchain-indexer-logic/src/message_buffer/`
@@ -82,9 +123,10 @@ pub trait Consolidate: Clone + Send + Sync + 'static + Serialize + for<'de> Dese
         Vec::new()
     }
 
-    /// Confirmations held by a dirty entry whose `consolidate` returned
-    /// `Ok(None)`. Defaulted to `None`; only xDai implements it.
-    fn detached_confirmations(&self, _key: &Key) -> Option<DetachedConfirmations> {
+    /// Evidence (confirmations and/or a `protocol_metadata` patch) held by a
+    /// dirty entry whose `consolidate` returned `Ok(None)`. Defaulted to
+    /// `None`; xDai and OP interop implement it.
+    fn detached_evidence(&self, _key: &Key) -> Option<DetachedEvidence> {
         None
     }
 }
@@ -106,7 +148,7 @@ arrive after its message was finalized and evicted (backward catch-up delivers
 older signatures in a later batch; a failure-ledger retry can replay an old
 range). It then lands in a fresh entry under the same key that never
 consolidates. `plan_maintenance` asks every dirty `NotReady` entry for its
-confirmations, and `persistence::attach_detached_confirmations` — after the
+confirmations, and `persistence::attach_detached_evidence` — after the
 flush, before pending cleanup, inside the same transaction — checks with a
 `SELECT` which keys already have a `crosschain_messages` row, inserts their
 confirmations `ON CONFLICT DO NOTHING`, and resolves (clears from
@@ -118,8 +160,9 @@ message, canonical or second execution, one row per validator. See ADR-015.
 
 Three outcomes, not two: `Ok(None)` (not yet consolidatable), `Ok(Some(.. is_final:
 false ..))` (partial — flushed but kept in the buffer), `Ok(Some(.. is_final: true
-..))` (complete — flushed and evicted). "Ready for finality" is not simply "all
-expected events received" for every protocol — see
+..))` (complete — flushed and evicted, only with a terminal status; a final
+entry with a non-terminal status is kept as partial, ADR-021). "Ready for
+finality" is not simply "all expected events received" for every protocol — see
 `.memory-bank/research/message-lifecycle.md` for the full contract and
 `interchain-indexer-logic/src/indexer/avalanche/consolidation.rs` for how
 Avalanche's finality rule (execution success **and** ICTT completeness, where

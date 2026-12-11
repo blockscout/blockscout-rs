@@ -20,6 +20,15 @@ impl BlockRange {
     }
 }
 
+/// One narrowing step for the width of an `eth_getLogs` request: half,
+/// rounded up, and never below one block. It is the only splitting rule of
+/// the service: the retry sweeps over ledger rows (`RetryScheduler`) and the
+/// forward streams (`LogStream`), whose windows a node can refuse as too
+/// dense, both narrow with it.
+pub(crate) fn narrowed_width(width: u64) -> u64 {
+    width.div_ceil(2).max(1)
+}
+
 /// A recorded failed interval, mirroring one `indexer_failures` row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FailedInterval {
@@ -142,6 +151,19 @@ mod tests {
 
     fn range(from: u64, to: u64) -> BlockRange {
         BlockRange { from, to }
+    }
+
+    #[rstest]
+    #[case::even(200, 100)]
+    #[case::odd_rounds_up(101, 51)]
+    #[case::two(2, 1)]
+    #[case::one_stays(1, 1)]
+    #[case::zero_is_one_block(0, 1)]
+    fn narrowed_width_halves_rounding_up_and_stops_at_one_block(
+        #[case] width: u64,
+        #[case] expected: u64,
+    ) {
+        assert_eq!(narrowed_width(width), expected);
     }
 
     #[rstest]

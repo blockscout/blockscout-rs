@@ -2,18 +2,126 @@
 
 use alloy::{
     network::Ethereum,
+    primitives::{B256, U64},
     providers::{DynProvider, Provider},
     rpc::types::{Filter, Log},
 };
-use anyhow::{Error, Result};
+use anyhow::{Context, Error, Result};
 use bon::Builder;
 use futures::{StreamExt, stream};
+use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
 
 use crate::{
     InterchainDatabase,
+    indexer::{
+        failure_ledger::interval::narrowed_width,
+        metrics::{LOG_STREAM_HEAD_BLOCK, LOG_STREAM_HEAD_UNAVAILABLE_TOTAL},
+    },
     log_stream::log_stream_builder::{IsSet, IsUnset, SetEnableCatchup, SetEnableRealtime, State},
+    secret::sanitize_transport_error,
 };
+
+/// Which block the realtime stream treats as its head.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HeadBlockTag {
+    #[default]
+    Latest,
+    Safe,
+    Finalized,
+}
+
+impl HeadBlockTag {
+    /// The JSON-RPC block tag, also used as the `tag` metric label.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Latest => "latest",
+            Self::Safe => "safe",
+            Self::Finalized => "finalized",
+        }
+    }
+}
+
+/// The two fields of a block this module needs. Deliberately not alloy's full
+/// block type: resolving a tagged head must not depend on the header shape of
+/// whatever fork the chain is on. Unknown fields are ignored.
+#[derive(Debug, Deserialize)]
+struct HeadBlock {
+    number: U64,
+    hash: B256,
+}
+
+/// The two fields of a block `block_timestamp` reads, decoded as minimally as
+/// [`HeadBlock`] and for the same reason: a Lagoon block carries a transaction
+/// type (`0x7D`) alloy's `Ethereum` types do not decode.
+#[derive(Debug, Deserialize)]
+struct TimestampedBlock {
+    number: U64,
+    timestamp: U64,
+}
+
+/// The timestamp (Unix seconds) of block `number`, or `None` when the node has
+/// no such block (a JSON `null` result).
+pub(crate) async fn block_timestamp(
+    provider: &DynProvider<Ethereum>,
+    number: u64,
+) -> anyhow::Result<Option<u64>> {
+    let block: Option<TimestampedBlock> = provider
+        .raw_request(
+            "eth_getBlockByNumber".into(),
+            (format!("{number:#x}"), false),
+        )
+        .await
+        .with_context(|| format!("failed to fetch block {number}"))?;
+    block
+        .map(|block| {
+            anyhow::ensure!(
+                block.number.to::<u64>() == number,
+                "node answered block {} for a request of block {number}",
+                block.number
+            );
+            Ok(block.timestamp.to::<u64>())
+        })
+        .transpose()
+}
+
+/// Resolves the head block number for `tag`.
+///
+/// - `Latest` is `eth_blockNumber`, the call every stream made before tags
+///   existed.
+/// - `Safe` / `Finalized` is `eth_getBlockByNumber(<tag>, false)`. A node that
+///   has no such block yet answers `null`, which is `Ok(None)`.
+///
+/// There is no fallback from a tagged head to `latest`: the caller waits.
+pub(crate) async fn resolve_head_block(
+    provider: &DynProvider<Ethereum>,
+    tag: HeadBlockTag,
+) -> anyhow::Result<Option<u64>> {
+    if tag == HeadBlockTag::Latest {
+        return Ok(Some(provider.get_block_number().await?));
+    }
+
+    let block: Option<HeadBlock> = provider
+        .raw_request("eth_getBlockByNumber".into(), (tag.as_str(), false))
+        .await
+        .with_context(|| format!("failed to fetch the {} block", tag.as_str()))?;
+
+    Ok(block.map(|block| {
+        let number = block.number.to::<u64>();
+        tracing::trace!(
+            head_tag = tag.as_str(),
+            number,
+            hash = %block.hash,
+            "resolved tagged head block"
+        );
+        number
+    }))
+}
+
+/// Run before the catch-up stream persists its completion; see
+/// `LogStream::before_catchup_complete`.
+pub type CatchupCompleteHook =
+    Arc<dyn Fn() -> futures::future::BoxFuture<'static, Result<()>> + Send + Sync>;
 
 #[derive(Builder)]
 #[builder(finish_fn(name = build_config))]
@@ -30,14 +138,36 @@ pub struct LogStream {
     catchup_cursor: u64,
     #[builder(default = Duration::from_secs(10))]
     poll_interval: Duration,
+    /// The widest `eth_getLogs` window of the catch-up and realtime streams.
+    /// A failed request narrows the next one (`narrowed_width`, down to one
+    /// block), because a node can refuse a window as too dense for its result
+    /// or response cap; each success doubles it back up to this width.
     #[builder(default = 100)]
     batch_size: u64,
     bridge_id: Option<i32>,
     chain_id: Option<i64>,
+    /// The block the realtime stream reads up to. `Latest` (the default) keeps
+    /// the `eth_blockNumber` head; a confirmed tag bounds every realtime range
+    /// by that tag's block and never falls back to `latest`.
+    #[builder(default)]
+    head_tag: HeadBlockTag,
+    /// Yield a realtime range that returned no logs as an empty `LogBatch`,
+    /// so a consumer learns that the range is done (the OP sweep frontier,
+    /// ADR-022). Off by default: every other stream yields non-empty batches
+    /// only, as before.
+    #[builder(default)]
+    yield_empty_realtime: bool,
     /// Database handle used to persist the `catchup_max_cursor` checkpoint
     /// when the catchup stream finishes scanning down to `genesis_block`.
     /// Required for catchup completion to survive restarts.
     db: Option<Arc<InterchainDatabase>>,
+    /// Run before the completion write, and retried every `poll_interval`
+    /// until it succeeds. The write lowers `catchup_max_cursor` below every
+    /// block of the finished catch-up, past the buffer entries that still hold
+    /// it there, so a restart re-reads none of them: a consumer whose entries
+    /// can live only in memory makes them durable here. `None` (the default)
+    /// writes the completion at once, as before.
+    before_catchup_complete: Option<CatchupCompleteHook>,
     #[builder(setters(vis = ""))]
     enable_catchup: bool,
     #[builder(setters(vis = ""))]
@@ -98,14 +228,14 @@ impl LogStream {
         let provider = self.provider.clone();
         let filter = self.filter.clone();
         let poll_interval = self.poll_interval;
-        let batch_size = self.batch_size;
-        let batch_span = batch_size.saturating_sub(1);
+        let batch_size = self.batch_size.max(1);
         let genesis_block = self.genesis_block;
         let backward_cursor = self.catchup_cursor;
         let realtime_cursor = self.realtime_cursor;
         let bridge_id = self.bridge_id;
         let chain_id = self.chain_id;
         let db = self.db.clone();
+        let before_catchup_complete = self.before_catchup_complete.clone();
 
         tracing::info!(
             bridge_id,
@@ -118,8 +248,9 @@ impl LogStream {
         async_stream::stream! {
             let mut to_block = backward_cursor;
             let mut observed_logs = false;
+            let mut window = batch_size;
             while to_block >= genesis_block {
-                let from_block = to_block.saturating_sub(batch_span).max(genesis_block);
+                let from_block = to_block.saturating_sub(window - 1).max(genesis_block);
                 tracing::info!(bridge_id, chain_id, from_block, to_block, size =? (to_block - from_block + 1), "scanning CATCHUP  logs");
 
                 match fetch_logs(provider.clone(), &filter, from_block, to_block).await {
@@ -145,14 +276,17 @@ impl LogStream {
                             break;
                         }
                         to_block = from_block.saturating_sub(1);
+                        window = widened_width(window, batch_size);
                     }
                     Err(e) => {
+                        window = narrowed_width(window);
                         tracing::error!(
-                            err =? e,
+                            err = %sanitize_transport_error(&e),
                             bridge_id,
                             chain_id,
                             from_block,
                             to_block,
+                            next_window = window,
                             "failed to fetch catchup logs batch, retrying"
                         );
                         tokio::time::sleep(poll_interval).await;
@@ -161,6 +295,18 @@ impl LogStream {
                 }
 
                 tokio::time::sleep(poll_interval).await;
+            }
+
+            if let Some(hook) = &before_catchup_complete {
+                while let Err(err) = hook().await {
+                    tracing::error!(
+                        err = ?err,
+                        bridge_id,
+                        chain_id,
+                        "failed to prepare the catchup completion, retrying"
+                    );
+                    tokio::time::sleep(poll_interval).await;
+                }
             }
 
             let realtime_cursor_on_insert = safe_catchup_completion_realtime_cursor(
@@ -176,6 +322,7 @@ impl LogStream {
                 chain_id,
                 genesis_block,
                 realtime_cursor_on_insert,
+                poll_interval,
             )
             .await;
 
@@ -193,32 +340,79 @@ impl LogStream {
         let provider = self.provider.clone();
         let filter = self.filter.clone();
         let poll_interval = self.poll_interval;
-        let batch_size = self.batch_size;
-        let batch_span = batch_size.saturating_sub(1);
+        let batch_size = self.batch_size.max(1);
         let realtime_cursor = self.realtime_cursor;
         let bridge_id = self.bridge_id;
         let chain_id = self.chain_id;
+        let head_tag = self.head_tag;
+        let yield_empty_realtime = self.yield_empty_realtime;
+        // Only a tagged head is exported: the metric surface of every stream
+        // that reads to `latest` stays exactly what it was.
+        let head_metric_labels = (head_tag != HeadBlockTag::Latest).then(|| {
+            [
+                bridge_id.map(|id| id.to_string()).unwrap_or_default(),
+                chain_id.map(|id| id.to_string()).unwrap_or_default(),
+                head_tag.as_str().to_string(),
+            ]
+        });
 
         tracing::info!(
             bridge_id,
             chain_id,
             realtime_cursor,
+            head_tag = head_tag.as_str(),
             "Starting realtime stream"
         );
 
         async_stream::stream! {
             let mut from_block = realtime_cursor;
+            let mut window = batch_size;
             loop {
-                let to_block = provider
-                    .get_block_number()
-                    .await
-                    .inspect_err(|e| tracing::error!(err =? e, bridge_id, chain_id, "failed to get latest block number"))
-                    .ok()
-                    .filter(|latest| from_block <= *latest)
-                    .map(|latest| from_block.saturating_add(batch_span).min(latest));
+                // `Err` and "no such block yet" both mean: wait one interval and
+                // ask again. A tagged head never falls back to `latest`.
+                let head = match resolve_head_block(&provider, head_tag).await {
+                    Ok(Some(head)) => {
+                        if let Some([bridge, chain, tag]) = &head_metric_labels {
+                            LOG_STREAM_HEAD_BLOCK
+                                .with_label_values(&[bridge.as_str(), chain.as_str(), tag.as_str()])
+                                .set(head as f64);
+                        }
+                        Some(head)
+                    }
+                    Ok(None) => {
+                        tracing::debug!(
+                            bridge_id,
+                            chain_id,
+                            head_tag = head_tag.as_str(),
+                            "head block is not available yet"
+                        );
+                        None
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            err = %sanitize_transport_error(&e),
+                            bridge_id,
+                            chain_id,
+                            head_tag = head_tag.as_str(),
+                            "failed to resolve head block"
+                        );
+                        None
+                    }
+                };
+                if head.is_none()
+                    && let Some([bridge, chain, tag]) = &head_metric_labels
+                {
+                    LOG_STREAM_HEAD_UNAVAILABLE_TOTAL
+                        .with_label_values(&[bridge.as_str(), chain.as_str(), tag.as_str()])
+                        .inc();
+                }
+
+                let to_block = head
+                    .filter(|head| from_block <= *head)
+                    .map(|head| from_block.saturating_add(window - 1).min(head));
 
                 let Some(to_block) = to_block else {
-                    tracing::debug!(bridge_id, chain_id, from_block, "waiting for new blocks");
+                    tracing::debug!(bridge_id, chain_id, from_block, head_tag = head_tag.as_str(), "waiting for new blocks");
                     tokio::time::sleep(poll_interval).await;
                     continue;
                 };
@@ -226,7 +420,7 @@ impl LogStream {
                 tracing::info!(bridge_id, chain_id, from_block, to_block, size =? (to_block - from_block + 1), "scanning REALTIME logs");
                 match fetch_logs(provider.clone(), &filter, from_block, to_block).await {
                     Ok(logs) => {
-                        if !logs.is_empty() {
+                        if !logs.is_empty() || yield_empty_realtime {
                             tracing::debug!(
                                 bridge_id,
                                 chain_id,
@@ -244,11 +438,14 @@ impl LogStream {
                             };
                         }
                         from_block = to_block + 1;
+                        window = widened_width(window, batch_size);
                     }
                     Err(e) => {
+                        // The tip error says the block is not served yet, not
+                        // that the window is too dense: keep its width.
                         if is_get_logs_error_silent(&e) {
                             tracing::debug!(
-                                err =? e,
+                                err = %sanitize_transport_error(&e),
                                 bridge_id,
                                 chain_id,
                                 from_block,
@@ -256,12 +453,14 @@ impl LogStream {
                                 "realtime logs are not available at the reported latest block yet, retrying"
                             );
                         } else {
+                            window = narrowed_width(window);
                             tracing::error!(
-                                err =? e,
+                                err = %sanitize_transport_error(&e),
                                 bridge_id,
                                 chain_id,
                                 from_block,
                                 to_block,
+                                next_window = window,
                                 "failed to fetch realtime logs"
                             );
                         }
@@ -321,7 +520,14 @@ pub(crate) async fn fetch_logs(
     Ok(logs)
 }
 
-fn is_get_logs_error_silent(err: &Error) -> bool {
+/// The window after a successful request: double, up to `batch_size`. A
+/// forward stream walks the whole chain and a dense patch ends, so it widens
+/// again, unlike a retry session, whose range stays the failed one.
+fn widened_width(window: u64, batch_size: u64) -> u64 {
+    window.saturating_mul(2).min(batch_size)
+}
+
+pub(crate) fn is_get_logs_error_silent(err: &Error) -> bool {
     err.chain().any(|cause| {
         cause
             .to_string()
@@ -332,12 +538,17 @@ fn is_get_logs_error_silent(err: &Error) -> bool {
 /// Persist that catchup has scanned down to `genesis_block`. Without this,
 /// `catchup_max_cursor` would remain at the last observed message and a
 /// restart would re-walk the empty range below it on every boot.
+///
+/// Retried every `poll_interval` until it succeeds: nothing else ever writes
+/// the completion while the process runs, and a consumer can wait on it (the
+/// OP expiry gate reads catch-up as incomplete until it lands).
 async fn persist_catchup_complete(
     db: Option<&InterchainDatabase>,
     bridge_id: Option<i32>,
     chain_id: Option<i64>,
     genesis_block: u64,
     realtime_cursor_on_insert: Option<u64>,
+    poll_interval: Duration,
 ) {
     let (Some(db), Some(bridge_id), Some(chain_id)) = (db, bridge_id, chain_id) else {
         tracing::warn!(
@@ -348,7 +559,7 @@ async fn persist_catchup_complete(
         return;
     };
 
-    if let Err(err) = db
+    while let Err(err) = db
         .mark_catchup_complete(
             bridge_id as u64,
             chain_id as u64,
@@ -363,8 +574,9 @@ async fn persist_catchup_complete(
             chain_id,
             genesis_block,
             realtime_cursor_on_insert,
-            "failed to persist catchup completion checkpoint"
+            "failed to persist catchup completion checkpoint, retrying"
         );
+        tokio::time::sleep(poll_interval).await;
     }
 }
 
@@ -385,11 +597,697 @@ fn safe_catchup_completion_realtime_cursor(
     (catchup_cursor.saturating_add(1) >= realtime_cursor).then_some(realtime_cursor)
 }
 
+/// A mocked JSON-RPC transport for tests of the head tag: it records every
+/// request and answers the three methods a `LogStream` can issue.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::{
+        collections::{HashMap, VecDeque},
+        future,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        },
+        task::{Context as TaskContext, Poll},
+    };
+
+    use alloy::{
+        network::Ethereum,
+        primitives::B256,
+        providers::{DynProvider, Provider, ProviderBuilder},
+        rpc::{client::RpcClient, types::Log},
+        transports::{TransportError, TransportErrorKind, TransportFut},
+    };
+    use alloy_json_rpc::{Id, RequestPacket, Response, ResponsePacket, ResponsePayload};
+    use serde_json::{Value, json};
+    use tower::Service;
+
+    /// One scripted answer to `eth_getBlockByNumber(<tag>, false)`.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum TaggedHead {
+        Block(u64),
+        /// The node has no such block yet: a JSON `null` result.
+        Null,
+        /// A transport error.
+        Error,
+    }
+
+    /// One scripted answer to `eth_getLogs`.
+    #[derive(Clone, Debug)]
+    pub(crate) enum ScriptedLogs {
+        Logs(Vec<Log>),
+        Error,
+        /// Answers like `Logs`, but only once the test opens the gate: the mock
+        /// signals `entered`, then waits for `release`.
+        Gated(Vec<Log>, LogsGate),
+    }
+
+    /// Holds one scripted `eth_getLogs` answer until the test releases it.
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct LogsGate {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl LogsGate {
+        /// Resolves once the mock has received the gated request.
+        pub(crate) async fn entered(&self) {
+            self.entered.notified().await;
+        }
+
+        /// Lets the gated answer go.
+        pub(crate) fn release(&self) {
+            self.release.notify_one();
+        }
+    }
+
+    /// `eth_blockNumber` always answers `latest`. `eth_getBlockByNumber`
+    /// answers from the scripted queue, repeating the last entry once the
+    /// queue is down to one. `eth_getLogs` answers from the scripted queue
+    /// (`with_logs`), front first; once it is empty, one dummy log per call,
+    /// because a `LogStream` yields only non-empty batches unless it is built with
+    /// `yield_empty_realtime`.
+    #[derive(Clone)]
+    pub(crate) struct HeadMockService {
+        latest: Arc<AtomicU64>,
+        tagged_heads: Arc<Mutex<VecDeque<TaggedHead>>>,
+        logs_script: Arc<Mutex<VecDeque<ScriptedLogs>>>,
+        calls: Arc<Mutex<Vec<(String, Value)>>>,
+        /// `eth_getBlockByNumber(<number>, false)`: the timestamp per block;
+        /// a block not in the map is `null`.
+        block_timestamps: Arc<Mutex<HashMap<u64, u64>>>,
+        /// Every `eth_getBlockByNumber(<number>, false)` fails while set.
+        block_error: Arc<AtomicBool>,
+        dense_blocks: Option<DenseBlocks>,
+    }
+
+    /// Blocks `from..=to` hold more logs than a node returns for a request
+    /// wider than `max_width` blocks: such an `eth_getLogs` fails, like a
+    /// node's result cap over dense blocks.
+    #[derive(Clone, Copy)]
+    struct DenseBlocks {
+        from: u64,
+        to: u64,
+        max_width: u64,
+    }
+
+    impl HeadMockService {
+        pub(crate) fn new(latest: u64, tagged_heads: Vec<TaggedHead>) -> Self {
+            Self {
+                latest: Arc::new(AtomicU64::new(latest)),
+                tagged_heads: Arc::new(Mutex::new(tagged_heads.into())),
+                logs_script: Arc::new(Mutex::new(VecDeque::new())),
+                calls: Arc::new(Mutex::new(Vec::new())),
+                block_timestamps: Arc::new(Mutex::new(HashMap::new())),
+                block_error: Arc::new(AtomicBool::new(false)),
+                dense_blocks: None,
+            }
+        }
+
+        /// Blocks `from..=to` are too dense for a request wider than
+        /// `max_width` blocks: such an `eth_getLogs` fails before the script
+        /// is consulted.
+        pub(crate) fn with_dense_blocks(self, from: u64, to: u64, max_width: u64) -> Self {
+            Self {
+                dense_blocks: Some(DenseBlocks {
+                    from,
+                    to,
+                    max_width,
+                }),
+                ..self
+            }
+        }
+
+        fn exceeds_dense_cap(&self, params: &Value) -> bool {
+            self.dense_blocks
+                .zip(requested_range(params))
+                .is_some_and(|(dense, (from, to))| {
+                    from <= dense.to && dense.from <= to && to - from + 1 > dense.max_width
+                })
+        }
+
+        /// Scripts the answer to `eth_getBlockByNumber(<number>, false)`; the
+        /// tagged-head script is not involved.
+        pub(crate) fn set_block_timestamp(&self, number: u64, timestamp: u64) {
+            self.block_timestamps
+                .lock()
+                .expect("lock poisoned")
+                .insert(number, timestamp);
+        }
+
+        /// Makes every by-number block request fail (or stop failing).
+        pub(crate) fn set_block_error(&self, error: bool) {
+            self.block_error.store(error, Ordering::SeqCst);
+        }
+
+        /// `eth_getLogs` answers from this queue, front first; once it is
+        /// empty, the default single dummy log at `fromBlock`.
+        pub(crate) fn with_logs(self, script: Vec<ScriptedLogs>) -> Self {
+            *self.logs_script.lock().expect("lock poisoned") = script.into();
+            self
+        }
+
+        pub(crate) fn set_latest(&self, latest: u64) {
+            self.latest.store(latest, Ordering::SeqCst);
+        }
+
+        /// Every `(method, params)` received so far, in order.
+        pub(crate) fn calls(&self) -> Vec<(String, Value)> {
+            self.calls.lock().expect("lock poisoned").clone()
+        }
+
+        pub(crate) fn provider(&self) -> DynProvider<Ethereum> {
+            let client = RpcClient::builder().transport(self.clone(), false);
+            ProviderBuilder::new().connect_client(client).erased()
+        }
+
+        fn next_tagged_head(&self) -> Option<TaggedHead> {
+            let mut heads = self.tagged_heads.lock().expect("lock poisoned");
+            if heads.len() > 1 {
+                heads.pop_front()
+            } else {
+                heads.front().copied()
+            }
+        }
+    }
+
+    impl Service<RequestPacket> for HeadMockService {
+        type Response = ResponsePacket;
+        type Error = TransportError;
+        type Future = TransportFut<'static>;
+
+        fn poll_ready(&mut self, _cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: RequestPacket) -> Self::Future {
+            let mut gated: Option<(Id, Vec<Log>, LogsGate)> = None;
+            let result = match req.as_single() {
+                Some(request) => {
+                    let method = request.method().to_string();
+                    let params: Value = request
+                        .params()
+                        .and_then(|raw| serde_json::from_str(raw.get()).ok())
+                        .unwrap_or(Value::Null);
+                    self.calls
+                        .lock()
+                        .expect("lock poisoned")
+                        .push((method.clone(), params.clone()));
+                    let id = request.id().clone();
+                    match method.as_str() {
+                        "eth_blockNumber" => Ok(json_response(
+                            id,
+                            &json!(format!("{:#x}", self.latest.load(Ordering::SeqCst))),
+                        )),
+                        "eth_getBlockByNumber"
+                            if params
+                                .get(0)
+                                .and_then(Value::as_str)
+                                .is_some_and(|block| block.starts_with("0x")) =>
+                        {
+                            let number = params
+                                .get(0)
+                                .and_then(Value::as_str)
+                                .and_then(|block| {
+                                    u64::from_str_radix(block.trim_start_matches("0x"), 16).ok()
+                                })
+                                .unwrap_or_default();
+                            let timestamp = self
+                                .block_timestamps
+                                .lock()
+                                .expect("lock poisoned")
+                                .get(&number)
+                                .copied();
+                            if self.block_error.load(Ordering::SeqCst) {
+                                Err(TransportErrorKind::custom_str(
+                                    "HeadMockService: scripted block error",
+                                ))
+                            } else {
+                                Ok(json_response(
+                                    id,
+                                    &timestamp.map(|timestamp| {
+                                        json!({
+                                            "number": format!("{number:#x}"),
+                                            "hash": B256::with_last_byte(1),
+                                            "timestamp": format!("{timestamp:#x}"),
+                                        })
+                                    }),
+                                ))
+                            }
+                        }
+                        "eth_getBlockByNumber" => match self.next_tagged_head() {
+                            Some(TaggedHead::Block(number)) => Ok(json_response(
+                                id,
+                                // More fields than the minimal decode reads, to
+                                // show that the rest of the block is ignored.
+                                &json!({
+                                    "number": format!("{number:#x}"),
+                                    "hash": B256::with_last_byte(1),
+                                    "timestamp": "0x1",
+                                    "someFutureHeaderField": {"nested": true},
+                                }),
+                            )),
+                            Some(TaggedHead::Null) => Ok(json_response(id, &Value::Null)),
+                            Some(TaggedHead::Error) | None => Err(TransportErrorKind::custom_str(
+                                "HeadMockService: scripted head error",
+                            )),
+                        },
+                        "eth_getLogs" if self.exceeds_dense_cap(&params) => {
+                            Err(TransportErrorKind::custom_str(
+                                "HeadMockService: query exceeds max results",
+                            ))
+                        }
+                        "eth_getLogs" => {
+                            let scripted =
+                                self.logs_script.lock().expect("lock poisoned").pop_front();
+                            match scripted {
+                                Some(ScriptedLogs::Logs(logs)) => Ok(json_response(id, &logs)),
+                                Some(ScriptedLogs::Error) => Err(TransportErrorKind::custom_str(
+                                    "HeadMockService: scripted logs error",
+                                )),
+                                Some(ScriptedLogs::Gated(logs, gate)) => {
+                                    gated = Some((id, logs, gate));
+                                    Err(TransportErrorKind::custom_str("unreachable"))
+                                }
+                                None => {
+                                    let log: Log = Log {
+                                        block_number: requested_range(&params)
+                                            .map(|(from, _)| from),
+                                        log_index: Some(0),
+                                        ..Default::default()
+                                    };
+                                    Ok(json_response(id, &vec![log]))
+                                }
+                            }
+                        }
+                        other => Err(TransportErrorKind::custom_str(&format!(
+                            "HeadMockService: unexpected method {other}"
+                        ))),
+                    }
+                }
+                None => Err(TransportErrorKind::custom_str(
+                    "HeadMockService: expected a single request",
+                )),
+            };
+            if let Some((id, logs, gate)) = gated {
+                return Box::pin(async move {
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                    Ok(json_response(id, &logs))
+                });
+            }
+            Box::pin(future::ready(result))
+        }
+    }
+
+    fn json_response<T: serde::Serialize>(id: Id, value: &T) -> ResponsePacket {
+        let payload = serde_json::value::to_raw_value(value).expect("serialize mock response");
+        ResponsePacket::Single(Response {
+            id,
+            payload: ResponsePayload::Success(payload),
+        })
+    }
+
+    /// `(fromBlock, toBlock)` of an `eth_getLogs` request.
+    pub(crate) fn requested_range(params: &Value) -> Option<(u64, u64)> {
+        let block = |name: &str| {
+            let hex = params.get(0)?.get(name)?.as_str()?;
+            u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok()
+        };
+        Some((block("fromBlock")?, block("toBlock")?))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use anyhow::Context;
 
-    use super::*;
+    use super::{
+        test_support::{HeadMockService, ScriptedLogs, TaggedHead, requested_range},
+        *,
+    };
+
+    /// A stream that only does realtime work: catch-up starts below its own
+    /// floor and finishes at once, without a database. The poll interval is a
+    /// few milliseconds of real time; the mock answers at once, so the order
+    /// of requests does not depend on it.
+    fn realtime_only_stream(
+        mock: &HeadMockService,
+        cursor: u64,
+        head_tag: Option<HeadBlockTag>,
+    ) -> stream::BoxStream<'static, LogBatch> {
+        realtime_only_stream_with(mock, cursor, head_tag, false)
+    }
+
+    fn realtime_only_stream_with(
+        mock: &HeadMockService,
+        cursor: u64,
+        head_tag: Option<HeadBlockTag>,
+        yield_empty_realtime: bool,
+    ) -> stream::BoxStream<'static, LogBatch> {
+        let builder = LogStream::builder(mock.provider())
+            .genesis_block(cursor)
+            .realtime_cursor(cursor)
+            .catchup_cursor(cursor - 1)
+            .poll_interval(Duration::from_millis(5))
+            .batch_size(100)
+            .yield_empty_realtime(yield_empty_realtime);
+        match head_tag {
+            Some(head_tag) => builder.head_tag(head_tag).catchup().realtime().build(),
+            None => builder.catchup().realtime().build(),
+        }
+        .expect("stream builds")
+    }
+
+    fn methods(mock: &HeadMockService) -> Vec<String> {
+        mock.calls().into_iter().map(|(method, _)| method).collect()
+    }
+
+    fn log_ranges(mock: &HeadMockService) -> Vec<(u64, u64)> {
+        mock.calls()
+            .iter()
+            .filter(|(method, _)| method == "eth_getLogs")
+            .map(|(_, params)| requested_range(params).expect("eth_getLogs carries a block range"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_realtime_stream_finalized_tag_never_reads_above_head() {
+        let heads = [105, 103, 110];
+        let mock = HeadMockService::new(
+            1_000,
+            heads.iter().copied().map(TaggedHead::Block).collect(),
+        );
+        let mut stream = realtime_only_stream(&mock, 100, Some(HeadBlockTag::Finalized));
+
+        let first = stream.next().await.expect("first batch");
+        let second = stream.next().await.expect("second batch");
+
+        assert_eq!((first.from_block, first.to_block), (100, 105));
+        assert_eq!((second.from_block, second.to_block), (106, 110));
+        assert_eq!(log_ranges(&mock), vec![(100, 105), (106, 110)]);
+        // Nothing is requested while the head (103) is behind the cursor (106).
+        assert_eq!(
+            methods(&mock),
+            vec![
+                "eth_getBlockByNumber",
+                "eth_getLogs",
+                "eth_getBlockByNumber",
+                "eth_getBlockByNumber",
+                "eth_getLogs",
+            ]
+        );
+
+        // Every range ends at or below the head it was derived from, i.e. the
+        // last head answered before that `eth_getLogs`.
+        let mut answered_heads = heads.iter();
+        let mut current_head = None;
+        for (method, params) in mock.calls() {
+            match method.as_str() {
+                "eth_getBlockByNumber" => {
+                    assert_eq!(params, serde_json::json!(["finalized", false]));
+                    current_head = answered_heads.next().copied();
+                }
+                "eth_getLogs" => {
+                    let (_, to_block) = requested_range(&params).expect("block range");
+                    let head = current_head.expect("a head precedes every eth_getLogs");
+                    assert!(
+                        to_block <= head,
+                        "range end {to_block} is above head {head}"
+                    );
+                }
+                other => panic!("unexpected RPC method {other}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_block_timestamp_reads_one_block_and_reports_absence_and_errors() {
+        let mock = HeadMockService::new(0, vec![]);
+        mock.set_block_timestamp(500, 1_700_000_000);
+        let provider = mock.provider();
+
+        assert_eq!(
+            block_timestamp(&provider, 500).await.unwrap(),
+            Some(1_700_000_000)
+        );
+        assert_eq!(block_timestamp(&provider, 501).await.unwrap(), None);
+        assert_eq!(
+            mock.calls()[0],
+            (
+                "eth_getBlockByNumber".to_string(),
+                serde_json::json!(["0x1f4", false])
+            )
+        );
+
+        mock.set_block_error(true);
+        assert!(block_timestamp(&provider, 500).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_realtime_stream_tagged_head_unavailable_waits_and_recovers() {
+        let mock = HeadMockService::new(
+            1_000,
+            vec![TaggedHead::Null, TaggedHead::Error, TaggedHead::Block(105)],
+        );
+        let mut stream = realtime_only_stream(&mock, 100, Some(HeadBlockTag::Safe));
+
+        let batch = stream.next().await.expect("batch after the head recovers");
+
+        assert_eq!((batch.from_block, batch.to_block), (100, 105));
+        // No `eth_getLogs` before the third answer, and never `eth_blockNumber`:
+        // an unavailable tagged head does not fall back to `latest`.
+        assert_eq!(
+            methods(&mock),
+            vec![
+                "eth_getBlockByNumber",
+                "eth_getBlockByNumber",
+                "eth_getBlockByNumber",
+                "eth_getLogs",
+            ]
+        );
+        assert!(
+            mock.calls()
+                .iter()
+                .filter(|(method, _)| method == "eth_getBlockByNumber")
+                .all(|(_, params)| *params == serde_json::json!(["safe", false]))
+        );
+        assert_eq!(log_ranges(&mock), vec![(100, 105)]);
+    }
+
+    #[tokio::test]
+    async fn test_realtime_stream_latest_tag_uses_eth_block_number_only() {
+        let mock = HeadMockService::new(105, vec![TaggedHead::Block(50)]);
+        let mut stream = realtime_only_stream(&mock, 100, None);
+
+        let batch = stream.next().await.expect("batch");
+
+        assert_eq!((batch.from_block, batch.to_block), (100, 105));
+        assert_eq!(methods(&mock), vec!["eth_blockNumber", "eth_getLogs"]);
+    }
+
+    #[tokio::test]
+    async fn test_realtime_stream_yields_empty_ranges_when_asked() {
+        let mock =
+            HeadMockService::new(1_000, vec![TaggedHead::Block(105), TaggedHead::Block(110)])
+                .with_logs(vec![ScriptedLogs::Logs(vec![]), ScriptedLogs::Logs(vec![])]);
+        let mut stream = realtime_only_stream_with(&mock, 100, Some(HeadBlockTag::Finalized), true);
+
+        let first = stream.next().await.expect("first batch");
+        let second = stream.next().await.expect("second batch");
+
+        assert_eq!((first.from_block, first.to_block), (100, 105));
+        assert_eq!((second.from_block, second.to_block), (106, 110));
+        assert!(first.logs.is_empty());
+        assert!(second.logs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_realtime_stream_skips_empty_ranges_by_default() {
+        let mock =
+            HeadMockService::new(1_000, vec![TaggedHead::Block(105), TaggedHead::Block(110)])
+                .with_logs(vec![ScriptedLogs::Logs(vec![]), ScriptedLogs::Logs(vec![])]);
+        let mut stream = realtime_only_stream(&mock, 100, Some(HeadBlockTag::Finalized));
+
+        let next = tokio::time::timeout(Duration::from_millis(100), stream.next()).await;
+
+        assert!(next.is_err(), "an empty range must not be yielded");
+        assert!(
+            methods(&mock).iter().any(|method| method == "eth_getLogs"),
+            "eth_getLogs was still called"
+        );
+    }
+
+    /// A failed completion write is retried until it lands, not logged and
+    /// dropped: nothing else writes it while the process runs, and the OP
+    /// expiry gate waits on it.
+    #[tokio::test]
+    #[ignore = "needs database to run"]
+    async fn test_persist_catchup_complete_retries_a_failed_write() {
+        use sea_orm::ConnectionTrait;
+
+        let guard =
+            crate::test_utils::init_db("test_persist_catchup_complete_retries_a_failed_write")
+                .await;
+        crate::test_utils::mock_db::fill_mock_interchain_database(&guard.client()).await;
+        let db = InterchainDatabase::new(guard.client());
+        let rename = |from: &str, to: &str| format!("ALTER TABLE {from} RENAME TO {to}");
+
+        // Every write fails while the table is away.
+        guard
+            .client()
+            .execute_unprepared(&rename("indexer_checkpoints", "indexer_checkpoints_away"))
+            .await
+            .unwrap();
+        let write = tokio::spawn({
+            let db = db.clone();
+            async move {
+                persist_catchup_complete(
+                    Some(&db),
+                    Some(1),
+                    Some(1),
+                    11,
+                    Some(100),
+                    Duration::from_millis(10),
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!write.is_finished(), "the failed write is retried");
+
+        guard
+            .client()
+            .execute_unprepared(&rename("indexer_checkpoints_away", "indexer_checkpoints"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), write)
+            .await
+            .expect("the write lands once the table is back")
+            .unwrap();
+        let checkpoint = db.get_checkpoint(1, 1).await.unwrap().unwrap();
+        assert_eq!(checkpoint.catchup_max_cursor, 10);
+        assert_eq!(checkpoint.realtime_cursor, 100);
+    }
+
+    fn range_width((from, to): (u64, u64)) -> u64 {
+        to - from + 1
+    }
+
+    /// Blocks 1400..=1449 are too dense for a request wider than 10 blocks.
+    /// The catch-up stream halves its window there, covers every block once,
+    /// and widens back to `batch_size` below the dense stretch.
+    #[tokio::test]
+    async fn test_catchup_stream_narrows_through_dense_blocks_and_widens_after() {
+        let (dense_from, dense_to, cap) = (1_400, 1_449, 10);
+        // `latest` 0 keeps the realtime half waiting below its cursor.
+        let mock = HeadMockService::new(0, vec![]).with_dense_blocks(dense_from, dense_to, cap);
+        let mut stream = LogStream::builder(mock.provider())
+            .genesis_block(1_000)
+            .catchup_cursor(1_999)
+            .realtime_cursor(1_000_000)
+            .poll_interval(Duration::from_millis(1))
+            .batch_size(100)
+            .catchup()
+            .realtime()
+            .build()
+            .expect("stream builds");
+
+        let mut ranges = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(batch) = stream.next().await {
+                assert_eq!(batch.direction, ScanDirection::Catchup);
+                ranges.push((batch.from_block, batch.to_block));
+                if batch.from_block == 1_000 {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("catch-up reaches genesis");
+
+        assert_eq!(ranges.first().map(|range| range.1), Some(1_999));
+        assert_eq!(ranges.last().map(|range| range.0), Some(1_000));
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[1].1 + 1, pair[0].0, "gap or overlap between {pair:?}");
+        }
+        for &range in &ranges {
+            if range.0 <= dense_to && dense_from <= range.1 {
+                assert!(
+                    range_width(range) <= cap,
+                    "{range:?} over the dense blocks is wider than {cap}"
+                );
+            }
+        }
+        assert_eq!(
+            ranges[..6],
+            [
+                (1_900, 1_999),
+                (1_800, 1_899),
+                (1_700, 1_799),
+                (1_600, 1_699),
+                (1_500, 1_599),
+                (1_450, 1_499),
+            ]
+        );
+        assert_eq!(
+            ranges[ranges.len() - 3..],
+            [(1_196, 1_295), (1_096, 1_195), (1_000, 1_095)]
+        );
+
+        // A refused request is retried from the same top at half its width.
+        let requests = log_ranges(&mock);
+        for pair in requests.windows(2) {
+            let (refused, retry) = (pair[0], pair[1]);
+            if refused.0 <= dense_to && dense_from <= refused.1 && range_width(refused) > cap {
+                assert_eq!(retry.1, refused.1, "{pair:?}");
+                assert_eq!(
+                    range_width(retry),
+                    narrowed_width(range_width(refused)),
+                    "{pair:?}"
+                );
+            }
+        }
+    }
+
+    /// The realtime stream narrows the same way over dense blocks 150..=169
+    /// (cap 5) and widens back towards `batch_size`, bounded by the head.
+    #[tokio::test]
+    async fn test_realtime_stream_narrows_through_dense_blocks_and_widens_after() {
+        let mock = HeadMockService::new(399, vec![]).with_dense_blocks(150, 169, 5);
+        let mut stream = realtime_only_stream(&mock, 100, None);
+
+        let mut ranges = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(batch) = stream.next().await {
+                assert_eq!(batch.direction, ScanDirection::Realtime);
+                ranges.push((batch.from_block, batch.to_block));
+                if batch.to_block == 399 {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("realtime reaches the head");
+
+        assert_eq!(
+            ranges,
+            vec![
+                (100, 149),
+                (150, 153),
+                (154, 157),
+                (158, 161),
+                (162, 165),
+                (166, 169),
+                (170, 177),
+                (178, 193),
+                (194, 225),
+                (226, 289),
+                (290, 389),
+                (390, 399),
+            ]
+        );
+    }
 
     #[test]
     fn recognizes_realtime_tip_ahead_error() {
