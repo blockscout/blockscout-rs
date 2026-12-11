@@ -267,6 +267,95 @@ docs still describe them.
     while 250-block windows passed. HTTP 429 appeared at ~2.5 calls per
     second. Lag at check time: `safe` 200 to 600 blocks, `finalized` 600 to
     1600 blocks.
+  - The cap is on response bytes, about 10 MiB (bisected 2026-12-01 on
+    op-int-0, indexer filter `0x42…22`–`24`): blocks 517550–517799 (12500
+    logs, 10367286 bytes) pass, 517542–517799 (12900 logs, ~10.7 MB) fail.
+    One log is ~830 bytes, so a window holds at most ~12600 logs. The densest
+    100-block window of the whole load test held 5025 logs (4.2 MB, blocks
+    517700–517799; uni-int-0: 3516). `batch_size` 100 therefore has ~2.5x
+    headroom over the observed traffic, but no guarantee: 100 blocks at the
+    observed peak of 144 logs per block would be ~12 MB.
+  - Manual relays work through the public staging RPCs (unlike devnet-4/5,
+    whose proxyd had no interop validation backend), but only with the full
+    `CrossL2Inbox` access-list encoding the tx filter parses
+    (`op-core/interop/messages` `ParseAccess`): a lookup entry `0x01 ‖ 3 zero
+    bytes ‖ chainId u64 ‖ blockNumber u64 ‖ timestamp u64 ‖ logIndex u32`
+    (source chain and log), then the checksum from `calculateChecksum`
+    (`0x03…`). A bare checksum is refused with `-32602 "failed to read data:
+    expected lookup, got entry type 3"`, although the on-chain
+    `validateMessage` only checks the checksum slot.
+  - **Live overlay run (2026-12-01/02, `OPTIMISTIC_OVERLAY=true`,
+    `finalized`):** two generic messages and two `sendETH`, one per direction,
+    plus one unrelayed message. Each send appeared as `initiated` with
+    `source.safety = provisional` 1 to 4 s after its receipt; each relay
+    turned the message into `pending_finality` 1 to 5 s after its receipt.
+    The message stayed `pending_finality` after its source leg confirmed and
+    became `completed` only when the relay leg's block was finalized too,
+    ~31 minutes after the send. Transfers and messages were projected into
+    stats once, at completion; the unrelayed message stayed `initiated`
+    with `source.safety = confirmed`. No leg was retracted.
+- **[V] Update 2026-12-03, real block replacement on local Supersim:**
+  supersim 0.1.0-alpha.56 (chains 901/902, anvil 1.7.1) ships
+  `CrossL2Inbox` 1.0.2, `L2ToL2CrossDomainMessenger` 1.3.0 and
+  `SuperchainETHBridge` 1.0.1, whose event topics match grammar `version 1`.
+  Its anvil chains mine every ~2 s and answer `safe` = latest − 32;
+  `anvil_reorg <depth> []` through the supersim L2 port replaces the last
+  blocks with empty ones and drops their transactions for good. A
+  `sendMessage` and a `sendETH`, both relayed while their source blocks were
+  above `safe`, went `pending_finality`; after `anvil_reorg` removed the
+  source blocks, each turned `invalidated` when 901's `safe` reached its source
+  block (~57 s after the reorg, one confirmation delay): the `sent_message`
+  row `retracted`, `source.safety = retracted` with the old block hash kept.
+  The relay legs stayed canonical (supersim does not replace a destination
+  block holding an invalid executing message), confirmed later, and the status
+  stayed `invalidated`; nothing reached stats, and both entries stayed in
+  `pending_messages` as ADR-022 expects. A control message on the same stand
+  went `pending_finality` → `completed` in ~65 s.
+  - Relay rollback: a relay dropped by `anvil_reorg` on the destination
+    (source already confirmed) turned the message from `pending_finality`
+    back to `initiated` when the destination's `safe` passed the block:
+    relay and executing rows `retracted`, `dst_tx_hash` NULL, the retracted
+    relay kept in `extra.op_interop.destination`. A second relay completed it,
+    counted in stats once.
+  - Re-inclusion: `anvil_reorg <depth> [[raw tx, offset]]` moved two sends 3
+    blocks later (same tx and message hashes). Each message was `invalidated`
+    for the 2 to 3 blocks between the sweep passing its old block and the
+    confirmed stream reading the new one, then revived on the same row. The
+    re-included rows have `confirmed_seen_at` NULL (confirmed when first
+    seen). A relay made before the reorg still names the old log in its
+    `Identifier`; that message completed without `executing_message` detail,
+    with the `identifier_mismatch` warning and metric. On a real chain such a
+    relay is invalid and its block is replaced, which is the relay-rollback
+    case above.
+  - Both legs in one run, as the protocol behaves: reorgs on both chains
+    re-included one send 3 blocks later and dropped another, and dropped both
+    relays; the moved message was relayed again against its new log. The
+    moved message went `invalidated` for a few blocks, then `completed` on the
+    new legs, its `executing_message` naming the new source block, without an
+    identifier mismatch. The new relay's `ExecutingMessage` was linked to the
+    message only once the re-included send was read. The dropped message
+    ended `invalidated` with every leg `retracted`, `dst_tx_hash` NULL, and
+    the retracted relay and its identifier still shown in `extra`. Not
+    exercised: an indexer restart between a reorg and the sweep.
+  - **Status history is recoverable from the ledger, in observation time.**
+    `op_interop_events` rows are never deleted, a row's state only moves
+    `provisional → confirmed | retracted`, and each move has its own
+    timestamp (`created_at`, `confirmed_seen_at`, `retracted_seen_at`).
+    `lifecycle::status` is a pure fold over the `sent_message` /
+    `relayed_message` states, so replaying it over those timestamps gives the
+    sequence of statuses the indexer held. On the stand this reproduced all
+    eight messages' live timelines (revival, relay rollback and re-relay
+    included) within 1 to 3 s; the canonical row changes at the buffer flush,
+    a little after the ledger write. Limits: a leg confirmed on its first
+    read (catch-up, or any block the overlay did not see) has
+    `confirmed_seen_at` NULL and no provisional phase; `confirmed_seen_at`
+    and `retracted_seen_at` are detection times, a confirmation delay after
+    the chain events, and the reorg moment itself is not stored; clock expiry
+    writes no ledger row (only `expiry_deadline` is kept); `relayable` is
+    never stored; a reindex rebuilds confirmed rows only; and a replay applies
+    the current fold, not the rules that were in force at the time.
+  - `anvil_reorg` mines its replacement blocks with a single timestamp, so a
+    stand built on it cannot show an `init_timestamp` change.
 - **[V] Update 2026-12-01:** `sepolia-devnet-2` (420130015), `-3`
   (420130018) and `-6` (420130021) activated Lagoon at the same time (blocks
   6259153, 4705993, 1114123), but they were not migrated into an interop set.

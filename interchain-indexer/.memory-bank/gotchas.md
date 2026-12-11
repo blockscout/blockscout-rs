@@ -3311,6 +3311,15 @@ other leg is not re-read. This is harmless to the canonical row and is not a
 leak to chase. `test_replay_source_only_after_completion_keeps_destination`
 asserts the single leftover row. See ADR-018.
 
+A plain restart is the most common trigger. The realtime stream restarts at
+`realtime_cursor` inclusive (`scanning REALTIME logs from_block=<cursor>`), and
+the cursor only rests on blocks that held events, so each restart re-reads one
+event block per chain. Observed on the OP staging pair (2026-12-02): after a
+restart, one `pending_messages` row appeared for a `completed` message whose
+source block was re-read while its relay block on the other chain was not
+(the other chain's cursor had already moved past it). So expect up to one
+such row per finalized message leg sitting on a cursor block, per restart.
+
 The two sides are not symmetric. A source-only replay reaches the upsert; a
 **destination-only replay does not repair the message**: `consolidate` returns
 `Ok(None)` for an entry without a source leg. Ingestion still writes the
@@ -3554,6 +3563,36 @@ optimistic view is late.
 `batch_size` is again a throughput setting, not a correctness one. The OP
 staging pair (`config/op-interop`, staging set) runs at the `justfile` default
 of `200`.
+
+## `max_rps` Does Not Cover The Pool's Health Probes
+
+`PoolState::health_tick` (`provider_layers.rs`, present since the service's
+first commit) sends `eth_blockNumber` to every node that is not in cooldown
+once per `health_period` (default 1 s), calling the node's service directly.
+The `max_rps` limiter is only consulted by `pick_node` and `dispatch`, so a node
+receives up to `max_rps + 1000 / health_period_ms` calls per second. A failed
+probe is ignored: it neither counts as a node error nor starts a cooldown. In a
+one-node pool the probes buy nothing (the pool head is that node's own head, so
+the `max_block_lag` check can never exclude it; cooldown expiry is checked by
+time in `is_node_available`). `pool_config.health_period`
+(`INTERCHAIN_INDEXER_CHAINS__<id>__POOL_CONFIG__HEALTH_PERIOD`) thins them out.
+
+Do not assume the probes are what trips a rate limit, though. On the OP staging
+pair (2026-12-01, both chains from one machine, `max_rps: 1`, caught up) the
+steady state drew 7.1 HTTP 429 a minute with `health_period` 1 s and 6.7 a
+minute with 10 s: no real change. With the overlay on, each OP chain wants about
+1.5 calls a second at the default `pull_interval_ms` of 2000 (realtime tag head
+0.5, overlay `eth_blockNumber` 0.5, overlay `eth_getLogs` 0.5), so at `max_rps:
+1` the limiter is saturated all the time and the gateway still refuses part of
+it. Whether that gateway limits per IP across `op-int-0` and `uni-int-0`, or
+weights `eth_getLogs` more heavily, was not established.
+
+The 429s matter because three in a row put the node into a 60 s cooldown
+(`error_threshold` / `cooldown_secs`), and a chain with one RPC node then stops
+entirely, the OP overlay included. With `max_rps: 2` both staging chains
+stalled ~60 s about every 90 s; with `max_rps: 1`, 9 stalls of 60 to 80 s in 29
+minutes during catch-up. Catch-up throughput barely depends on `max_rps` there:
+the catch-up stream sleeps `pull_interval_ms` after every window.
 
 ## OP Interop: The Flush Does Not Know The Clock
 

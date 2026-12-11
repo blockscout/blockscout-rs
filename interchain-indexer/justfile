@@ -69,8 +69,8 @@ run:
 run-testnet:
     INTERCHAIN_INDEXER__DATABASE__CONNECT__URL={{DATABASE_URL}} \
     INTERCHAIN_INDEXER__DATABASE__RUN_MIGRATIONS=true \
-    INTERCHAIN_INDEXER__CHAINS_CONFIG=config/xdai/chains-testnet.json \
-    INTERCHAIN_INDEXER__BRIDGES_CONFIG=config/xdai/bridges-testnet.json \
+    INTERCHAIN_INDEXER__CHAINS_CONFIG=config/full-testnet/chains.json \
+    INTERCHAIN_INDEXER__BRIDGES_CONFIG=config/full-testnet/bridges.json \
     INTERCHAIN_INDEXER__XDAI_INDEXER__BATCH_SIZE=2000 \
     INTERCHAIN_INDEXER__XDAI_INDEXER__PULL_INTERVAL_MS=50 \
     INTERCHAIN_INDEXER__TOKEN_INFO__BLOCKSCOUT_TOKEN_INFO__URL=https://contracts-info-test.k8s-dev.blockscout.com \
