@@ -661,8 +661,10 @@ pub(crate) mod test_support {
         }
     }
 
-    /// `eth_blockNumber` always answers `latest`. `eth_getBlockByNumber`
-    /// answers from the scripted queue, repeating the last entry once the
+    /// `eth_blockNumber` always answers `latest`. `eth_getBlockByNumber("latest")`
+    /// answers the `latest` block, with a scripted or default timestamp, and
+    /// does not touch the tagged-head queue. Any other tagged
+    /// `eth_getBlockByNumber` answers from the scripted queue, repeating the last entry once the
     /// queue is down to one. `eth_getLogs` answers from the scripted queue
     /// (`with_logs`), front first; once it is empty, one dummy log per call,
     /// because a `LogStream` yields only non-empty batches unless it is built with
@@ -678,6 +680,8 @@ pub(crate) mod test_support {
         block_timestamps: Arc<Mutex<HashMap<u64, u64>>>,
         /// Every `eth_getBlockByNumber(<number>, false)` fails while set.
         block_error: Arc<AtomicBool>,
+        /// `eth_getBlockByNumber("latest", false)` fails while set.
+        latest_error: Arc<AtomicBool>,
         dense_blocks: Option<DenseBlocks>,
     }
 
@@ -700,8 +704,14 @@ pub(crate) mod test_support {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 block_timestamps: Arc::new(Mutex::new(HashMap::new())),
                 block_error: Arc::new(AtomicBool::new(false)),
+                latest_error: Arc::new(AtomicBool::new(false)),
                 dense_blocks: None,
             }
+        }
+
+        /// `eth_getBlockByNumber("latest", false)` fails while `error` is set.
+        pub(crate) fn set_latest_error(&self, error: bool) {
+            self.latest_error.store(error, Ordering::SeqCst);
         }
 
         /// Blocks `from..=to` are too dense for a request wider than
@@ -831,6 +841,35 @@ pub(crate) mod test_support {
                                             "hash": B256::with_last_byte(1),
                                             "timestamp": format!("{timestamp:#x}"),
                                         })
+                                    }),
+                                ))
+                            }
+                        }
+                        "eth_getBlockByNumber"
+                            if params.get(0).and_then(Value::as_str) == Some("latest") =>
+                        {
+                            if self.latest_error.load(Ordering::SeqCst) {
+                                Err(TransportErrorKind::custom_str(
+                                    "HeadMockService: scripted latest error",
+                                ))
+                            } else {
+                                let number = self.latest.load(Ordering::SeqCst);
+                                // Scripted time, else a deterministic default (the
+                                // number itself), which keeps block times increasing
+                                // with height.
+                                let timestamp = self
+                                    .block_timestamps
+                                    .lock()
+                                    .expect("lock poisoned")
+                                    .get(&number)
+                                    .copied()
+                                    .unwrap_or(number);
+                                Ok(json_response(
+                                    id,
+                                    &json!({
+                                        "number": format!("{number:#x}"),
+                                        "hash": B256::with_last_byte(1),
+                                        "timestamp": format!("{timestamp:#x}"),
                                     }),
                                 ))
                             }

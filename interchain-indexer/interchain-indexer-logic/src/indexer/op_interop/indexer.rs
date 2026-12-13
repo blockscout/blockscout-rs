@@ -41,7 +41,7 @@ use super::{
     events::{self, EventContext, ReadMode, TxAction, TxPlan},
     expiry,
     metrics::OP_INTEROP_SWEEP_FRONTIER,
-    overlay,
+    overlay::{self, OverlayRun},
     settings::OpInteropIndexerSettings,
     types::{LogRef, Message, key_from_message_hash},
 };
@@ -99,6 +99,10 @@ pub(super) struct ChainProgress {
     /// the lower bound of what the confirmed stream's catch-up reads. Fetched
     /// by the expiry job on first use; it never changes for the life of a run.
     pub(super) floor_time: tokio::sync::OnceCell<chrono::NaiveDateTime>,
+    /// The overlay's run of contiguous applied blocks. Written only by the
+    /// chain's overlay in step 6, under the reach lock; read by the expiry
+    /// job; `None` after a start. A leaf lock: never held across an `.await`.
+    pub(super) overlay_run: std::sync::Mutex<Option<OverlayRun>>,
 }
 
 impl ChainProgress {
@@ -107,12 +111,33 @@ impl ChainProgress {
             confirmed_reach: tokio::sync::Mutex::new(start),
             sweep_frontier: AtomicU64::new(start),
             floor_time: tokio::sync::OnceCell::new(),
+            overlay_run: std::sync::Mutex::new(None),
         }
     }
 
     pub(super) async fn reset(&self, start: u64) {
         *self.confirmed_reach.lock().await = start;
         self.sweep_frontier.store(start, Ordering::SeqCst);
+        self.update_overlay_run(|_| None);
+    }
+
+    #[allow(dead_code)] // used by the expiry job (task 4d)
+    pub(super) fn overlay_run(&self) -> Option<OverlayRun> {
+        *self
+            .overlay_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn update_overlay_run(
+        &self,
+        f: impl FnOnce(Option<OverlayRun>) -> Option<OverlayRun>,
+    ) {
+        let mut run = self
+            .overlay_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *run = f(*run);
     }
 
     pub(super) async fn raise_reach(&self, to_block: u64) {
