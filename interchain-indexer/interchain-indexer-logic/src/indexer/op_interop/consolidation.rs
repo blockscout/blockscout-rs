@@ -103,6 +103,12 @@ impl Message {
         lifecycle::status(&source_views, &relay_views, evidence)
     }
 
+    /// The active source (`lifecycle::active`), if any.
+    pub(super) fn active_source(&self) -> Option<&SourceLeg> {
+        let views: Vec<LegView> = self.sources.iter().map(LegView::of_source).collect();
+        lifecycle::active(&views).map(|index| &self.sources[index])
+    }
+
     /// The fold says `expired` with confirmed evidence only: a non-provisional
     /// clock fact, or an on-chain `MessageExpired`. A provisional clock fact
     /// alone is not final (ADR-021 decision 4: terminal, not final).

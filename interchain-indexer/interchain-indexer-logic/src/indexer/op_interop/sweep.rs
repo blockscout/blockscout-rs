@@ -15,7 +15,10 @@ use crate::message_buffer::{
     Key, ProvisionalEvent, provisional_op_interop_events, retract_op_interop_events,
 };
 
-use super::{indexer::RunContext, metrics, types::Message, version::OpInteropEvent};
+use super::{
+    expiry_queue::QueueAdjust, indexer::RunContext, metrics, types::Message,
+    version::OpInteropEvent,
+};
 
 /// At most this many rows per sweep; the rest waits for the next call. Bounds
 /// the time `alter_existing_durably` holds the maintenance lock.
@@ -140,8 +143,10 @@ pub(super) async fn retract_in_buffer(
     // A log identifies itself uniquely and an entry holds only its own logs,
     // so retracting the union in every entry is exact.
     let existing = ctx
-        .buffer
-        .alter_existing_durably(&keys, |message: &mut Message| message.retract(&logs))
+        .expiry
+        .alter_existing_durably(&ctx.buffer, &keys, |message: &mut Message| {
+            (message.retract(&logs), QueueAdjust::Follow)
+        })
         .await
         .context("failed to retract OP interop legs in the buffer")?;
     Ok(existing.len())

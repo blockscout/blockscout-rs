@@ -61,6 +61,7 @@ use crate::{
 };
 
 use super::{
+    expiry_queue::QueueAdjust,
     indexer::{ChainProgress, RunContext},
     metrics::{OP_INTEROP_EXPIRY_ERRORS_TOTAL, OP_INTEROP_MESSAGES_EXPIRED_TOTAL},
     types::{ClockExpiry, Message},
@@ -246,9 +247,9 @@ pub(super) async fn expire_chain_in_batches(
         // call stopped before its flush left its entry dirty, in memory or
         // in `pending_messages`, so the cycle below flushes it anyway.
         let existing = ctx
-            .buffer
-            .alter_existing_durably(&keys, |message: &mut Message| {
-                message.prove_clock_expiry(fact)
+            .expiry
+            .alter_existing_durably(&ctx.buffer, &keys, |message: &mut Message| {
+                (message.prove_clock_expiry(fact), QueueAdjust::Follow)
             })
             .await
             .context("failed to put the clock expiry into the buffer")
@@ -1226,12 +1227,14 @@ mod tests {
             provisional: false,
         };
         stand
-            .buffer
+            .ctx
+            .expiry
             .alter_existing_durably(
+                &stand.buffer,
                 &[Key::new(id, BRIDGE_ID as i16)],
                 |message: &mut Message| {
                     message.clock_expiry = Some(held);
-                    true
+                    (true, QueueAdjust::Follow)
                 },
             )
             .await
@@ -1432,9 +1435,10 @@ mod tests {
             .map(|due| Key::new(due.id, BRIDGE_ID as i16))
             .collect();
         stand
-            .buffer
-            .alter_existing_durably(&keys, |message: &mut Message| {
-                message.prove_clock_expiry(fact)
+            .ctx
+            .expiry
+            .alter_existing_durably(&stand.buffer, &keys, |message: &mut Message| {
+                (message.prove_clock_expiry(fact), QueueAdjust::Follow)
             })
             .await
             .unwrap();

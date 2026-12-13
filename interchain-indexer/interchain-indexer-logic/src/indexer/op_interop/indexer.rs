@@ -40,6 +40,7 @@ use super::{
     consolidation,
     events::{self, EventContext, ReadMode, TxAction, TxPlan},
     expiry,
+    expiry_queue::ExpiryQueue,
     metrics::OP_INTEROP_SWEEP_FRONTIER,
     overlay::{self, OverlayRun},
     settings::OpInteropIndexerSettings,
@@ -76,6 +77,9 @@ pub struct OpInteropIndexer {
     configured_chains: Arc<HashSet<ChainId>>,
     settings: OpInteropIndexerSettings,
     buffer: Arc<MessageBuffer<Message>>,
+    /// Lives as long as the buffer, so a `stop()` / `start()` that keeps hot
+    /// entries keeps their expiry items.
+    expiry: Arc<ExpiryQueue>,
     buffer_handle: Arc<parking_lot::RwLock<Option<JoinHandle<()>>>>,
     is_running: Arc<AtomicBool>,
     indexing_handle: Arc<parking_lot::RwLock<Option<JoinHandle<()>>>>,
@@ -201,6 +205,7 @@ pub(super) struct RunContext {
     pub(super) configured_chains: Arc<HashSet<ChainId>>,
     pub(super) settings: OpInteropIndexerSettings,
     pub(super) buffer: Arc<MessageBuffer<Message>>,
+    pub(super) expiry: Arc<ExpiryQueue>,
     pub(super) progress: Arc<HashMap<i64, ChainProgress>>,
 }
 
@@ -262,6 +267,10 @@ impl OpInteropIndexer {
         );
         let db = stats.interchain_db_arc();
         let buffer = MessageBuffer::new_with_stats(stats, buffer_settings.clone());
+        let expiry = Arc::new(
+            ExpiryQueue::new(bridge_id, settings.expiry_window_secs)
+                .context("invalid OP interop expiry_window_secs")?,
+        );
 
         Ok(Self {
             db,
@@ -271,6 +280,7 @@ impl OpInteropIndexer {
             configured_chains: Arc::new(configured_chains),
             settings: settings.clone(),
             buffer,
+            expiry,
             buffer_handle: Arc::new(parking_lot::RwLock::new(None)),
             is_running: Arc::new(AtomicBool::new(false)),
             indexing_handle: Arc::new(parking_lot::RwLock::new(None)),
@@ -289,6 +299,7 @@ impl OpInteropIndexer {
             configured_chains: self.configured_chains.clone(),
             settings: self.settings.clone(),
             buffer: self.buffer.clone(),
+            expiry: self.expiry.clone(),
             progress: Arc::new(
                 self.chains
                     .iter()
@@ -451,6 +462,7 @@ impl OpInteropIndexer {
             registry: &ctx.registry,
             configured_chains: &ctx.configured_chains,
             buffer: &ctx.buffer,
+            expiry: &ctx.expiry,
             mode,
         };
 
@@ -1017,6 +1029,13 @@ pub(super) mod tests {
             chains,
             settings: OpInteropIndexerSettings::default(),
             buffer,
+            expiry: Arc::new(
+                ExpiryQueue::new(
+                    BRIDGE_ID,
+                    OpInteropIndexerSettings::default().expiry_window_secs,
+                )
+                .unwrap(),
+            ),
             progress: Arc::new(
                 [SOURCE, DESTINATION]
                     .into_iter()
@@ -3168,6 +3187,44 @@ pub(super) mod tests {
         key_from_message_hash(&MESSAGE_0_ID_HASH, BRIDGE_ID).unwrap()
     }
 
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_run_context_shares_the_indexers_queue() {
+        let (_guard, db) = setup("op_run_context_shares_queue").await;
+        let stats = Arc::new(StatsService::new(
+            Arc::new(db.clone()),
+            None,
+            Default::default(),
+            IndexedChains::from_pairs([(BRIDGE_ID, SOURCE), (BRIDGE_ID, DESTINATION)]),
+        ));
+        let provider = HeadMockService::new(0, vec![]).provider();
+        let chains = vec![
+            OpInteropChainConfig {
+                chain_id: SOURCE,
+                provider: provider.clone(),
+                start_block: 0,
+                contracts: contracts(0),
+            },
+            OpInteropChainConfig {
+                chain_id: DESTINATION,
+                provider,
+                start_block: 0,
+                contracts: contracts(0),
+            },
+        ];
+        let indexer = OpInteropIndexer::new(
+            stats,
+            BRIDGE_ID,
+            chains,
+            &OpInteropIndexerSettings::default(),
+            &buffer_settings(Duration::from_secs(60)),
+        )
+        .unwrap();
+
+        assert!(Arc::ptr_eq(&indexer.expiry, &indexer.run_context().expiry));
+        assert!(Arc::ptr_eq(&indexer.expiry, &indexer.run_context().expiry));
+    }
+
     fn entry_is_buffered(buffer: &MessageBuffer<Message>) -> bool {
         buffer.contains_hot(&message_0_key())
     }
@@ -3730,6 +3787,7 @@ pub(super) mod tests {
             registry: &ctx.registry,
             configured_chains: &ctx.configured_chains,
             buffer: &buffer,
+            expiry: &ctx.expiry,
             mode: ReadMode::Confirmed,
         };
         events::apply_actions(

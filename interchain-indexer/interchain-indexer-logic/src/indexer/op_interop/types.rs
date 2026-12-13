@@ -389,6 +389,16 @@ fn retract_legs<L: Leg>(candidates: &mut [L], logs: &[(B256, u64)]) -> bool {
 }
 
 impl Message {
+    /// The buffer key's `message_id` of this entry, from the hash of any leg it
+    /// holds; `None` for an entry with no leg (it never had a source, so it
+    /// never had an expiry item).
+    pub(crate) fn message_id(&self, bridge_id: i32) -> Option<i64> {
+        let hash = self.held_message_hash()?;
+        key_from_message_hash(&hash, bridge_id)
+            .ok()
+            .map(|key| key.message_id)
+    }
+
     /// The message hash of whichever leg the entry already holds.
     fn held_message_hash(&self) -> Option<B256> {
         self.sources
