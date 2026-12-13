@@ -133,6 +133,18 @@ lazy_static! {
     )
     .unwrap();
 
+    /// A provisional OP interop `expired` overturned by a valid relay (one at
+    /// or before the deadline) read after it: the named rare cases of a replaced
+    /// unsafe destination block, a pool node on another fork, or an endpoint
+    /// that clamps `eth_getLogs`. `chain_id` is the destination. Counted once,
+    /// by the completing consolidation. Zero is the expected value.
+    pub static ref OP_INTEROP_EXPIRY_REVOKED_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "interchain_indexer_op_interop_expiry_revoked_total",
+        "OP interop provisional expiries overturned by a valid relay",
+        &["bridge_id", "chain_id"],
+    )
+    .unwrap();
+
     /// Failures of the expiry job. `stage` is a closed set: `gate`, `head`,
     /// `select`, `alter`, `flush`, `missing_entry`.
     pub static ref OP_INTEROP_EXPIRY_ERRORS_TOTAL: IntCounterVec = register_int_counter_vec!(

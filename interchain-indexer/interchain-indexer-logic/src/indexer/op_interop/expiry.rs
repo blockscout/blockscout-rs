@@ -222,6 +222,7 @@ pub(super) async fn expire_chain_in_batches(
     let fact = ClockExpiry {
         frontier_block: frontier,
         frontier_timestamp: frontier_time,
+        provisional: false,
     };
     let mut expired_total = 0u64;
     // One pass walks every due row once, in keyset order: a batch that
@@ -1222,6 +1223,7 @@ mod tests {
         let held = ClockExpiry {
             frontier_block: FRONTIER,
             frontier_timestamp: utc(DEADLINE + 1),
+            provisional: false,
         };
         stand
             .buffer
@@ -1423,6 +1425,7 @@ mod tests {
         let fact = ClockExpiry {
             frontier_block: FRONTIER,
             frontier_timestamp: utc(DEADLINE + 1),
+            provisional: false,
         };
         let keys: Vec<Key> = due
             .iter()
