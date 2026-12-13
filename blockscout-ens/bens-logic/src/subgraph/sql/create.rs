@@ -2,7 +2,7 @@
 
 use crate::{
     entity::subgraph::domain::{CreationAddr2Name, CreationDomain},
-    protocols::Protocol,
+    protocols::{Protocol, ProtocolSpecific},
     subgraph::sql::{Addr2NameTable, DbErr, DOMAIN_BLOCK_RANGE_WHERE_CLAUSE},
 };
 use sqlx::{PgPool, Postgres, Transaction};
@@ -22,24 +22,22 @@ const LATEST_EVENT_FIRST: &str = "e.block_number DESC, \
 
 /// Saves an offchain resolution of `domain` into the subgraph table: the
 /// current row of the domain is updated if there is one, otherwise a row is
-/// inserted.
-///
-/// A direct answer, with neither CCIP Read nor a wildcard, is what graph-node
-/// indexes itself from the resolver's events. An indexed row receiving one is
-/// therefore set back to its indexed values instead, which also undoes an
-/// offchain answer saved on it earlier. D3 answers are never direct.
+/// inserted. Any successful answer is saved, a direct one too: a resolver may
+/// compute its address without ever emitting `AddrChanged`.
 pub async fn upsert_offchain_domain(
     pool: &PgPool,
     domain: CreationDomain,
     protocol: &Protocol,
 ) -> Result<(), DbErr> {
     let schema = &protocol.subgraph_schema;
-    let direct = !domain.stored_offchain && !domain.resolved_with_wildcard;
+    // D3 subgraphs set the domain resolver without `NewResolver` events
+    let resolver_from_events = matches!(
+        protocol.info.protocol_specific,
+        ProtocolSpecific::EnsLike(_)
+    );
     let mut tx = pool.begin().await?;
     lock_domain(&mut tx, schema, &domain.id).await?;
-    if direct && indexed_row_exists(&mut tx, schema, &domain.id).await? {
-        restore_indexed_rows(&mut tx, schema, &domain.id).await?;
-    } else if update_domain(&mut tx, schema, &domain).await? == 0 {
+    if update_domain(&mut tx, schema, &domain, resolver_from_events).await? == 0 {
         create_domain(&mut tx, schema, &domain).await?;
     }
     tx.commit().await?;
@@ -146,14 +144,18 @@ async fn create_domain(
 
 /// Updates the current rows of the domain, returns how many there are.
 ///
-/// The resolver of an indexed row is left as graph-node indexed it: the
-/// resolver that answered may be a parent's, and writing it onto the row
-/// would pin the name to it.
+/// The resolver that answered is never written onto an indexed row: it may be
+/// a parent's, and the row would be pinned to it. With `resolver_from_events`
+/// the row gets the resolver graph-node indexed, see [`indexed_resolver_sql`],
+/// which also repairs a resolver older BENS versions overwrote; otherwise the
+/// row keeps its own.
 async fn update_domain(
     tx: &mut Transaction<'_, Postgres>,
     schema: &str,
     domain: &CreationDomain,
+    resolver_from_events: bool,
 ) -> Result<u64, DbErr> {
+    let indexed_resolver = indexed_resolver_sql(schema);
     let result = sqlx::query(&format!(
         r#"
         UPDATE {schema}.domain
@@ -164,6 +166,7 @@ async fn update_domain(
             expiry_date = COALESCE($5, expiry_date),
             resolver = CASE
                 WHEN block_range = {OFFCHAIN_ROW_BLOCK_RANGE} THEN COALESCE($6, resolver)
+                WHEN $7 THEN {indexed_resolver}
                 ELSE resolver
             END
         WHERE id = $1 AND {DOMAIN_BLOCK_RANGE_WHERE_CLAUSE}
@@ -175,31 +178,26 @@ async fn update_domain(
     .bind(domain.resolved_with_wildcard)
     .bind(&domain.expiry_date)
     .bind(&domain.resolver)
+    .bind(resolver_from_events)
     .execute(&mut **tx)
     .await?;
     Ok(result.rows_affected())
 }
 
-async fn indexed_row_exists(
-    tx: &mut Transaction<'_, Postgres>,
-    schema: &str,
-    domain_id: &str,
-) -> Result<bool, DbErr> {
-    let exists = sqlx::query_scalar(&format!(
-        r#"
-        SELECT EXISTS (
-            SELECT 1 FROM {schema}.domain
-            WHERE
-                id = $1
-                AND {DOMAIN_BLOCK_RANGE_WHERE_CLAUSE}
-                AND block_range <> {OFFCHAIN_ROW_BLOCK_RANGE}
-        )
-        "#
-    ))
-    .bind(domain_id)
-    .fetch_one(&mut **tx)
-    .await?;
-    Ok(exists)
+/// SQL expression: the resolver graph-node indexed for domain `$1`, taken
+/// from its latest `NewResolver` event. One that unset it, or no event at
+/// all, means no resolver.
+fn indexed_resolver_sql(schema: &str) -> String {
+    format!(
+        r#"(
+            -- the subgraph records an unset resolver as the zero address
+            SELECT NULLIF(e.resolver, '{ZERO_ADDRESS}')
+            FROM {schema}.new_resolver e
+            WHERE e.domain = $1
+            ORDER BY {LATEST_EVENT_FIRST}
+            LIMIT 1
+        )"#
+    )
 }
 
 /// Sets the current indexed rows of the domain back to what graph-node
@@ -207,12 +205,12 @@ async fn indexed_row_exists(
 ///
 /// The values are derived from the subgraph's own records, never from the
 /// row, since older BENS versions overwrote both fields, without flags:
-/// - the resolver comes from the latest `NewResolver` event; one that unset
-///   it, or no event at all, means no resolver;
+/// - the resolver, see [`indexed_resolver_sql`];
 /// - the address is that resolver's `addr`. ENS-like subgraphs keep the
 ///   domain address equal to the `addr` of its current resolver: every write
-///   of one copies or clears the other, `VersionChanged` included. D3 indexes
-///   its address straight into `domain`, so this must not be used for D3.
+///   of one copies or clears the other, `VersionChanged` included.
+///
+/// D3 indexes both straight into `domain`, so this must not be used for D3.
 ///
 /// Rows that already hold these values are not written.
 async fn restore_indexed_rows(
@@ -220,6 +218,7 @@ async fn restore_indexed_rows(
     schema: &str,
     domain_id: &str,
 ) -> Result<u64, DbErr> {
+    let indexed_resolver = indexed_resolver_sql(schema);
     let result = sqlx::query(&format!(
         r#"
         UPDATE {schema}.domain d
@@ -237,16 +236,7 @@ async fn restore_indexed_rows(
                     WHERE r.id = latest.resolver AND r.{DOMAIN_BLOCK_RANGE_WHERE_CLAUSE}
                     LIMIT 1
                 ) AS addr
-            FROM (
-                SELECT (
-                    -- the subgraph records an unset resolver as the zero address
-                    SELECT NULLIF(e.resolver, '{ZERO_ADDRESS}')
-                    FROM {schema}.new_resolver e
-                    WHERE e.domain = $1
-                    ORDER BY {LATEST_EVENT_FIRST}
-                    LIMIT 1
-                ) AS resolver
-            ) latest
+            FROM (SELECT {indexed_resolver} AS resolver) latest
         ) indexed
         WHERE
             d.id = $1
@@ -269,6 +259,7 @@ async fn restore_indexed_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocols::ProtocolInfo;
     use pretty_assertions::assert_eq;
 
     const VITALIK_ID: &str = "0xee6c4522aab0003e8d14cd40a6af439055fd2577951148c14b6cea9a53475835";
@@ -420,28 +411,23 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "tests/migrations")]
-    async fn direct_answer_leaves_indexed_row_untouched(pool: PgPool) {
+    async fn direct_answer_is_saved_on_indexed_row(pool: PgPool) {
         sync_vid_sequence(&pool).await;
-        let direct = CreationDomain {
-            stored_offchain: false,
-            resolved_with_wildcard: false,
-            ..offchain_domain(VITALIK_ID, ADDR_A, RESOLVER_A)
-        };
-        upsert(&pool, direct).await;
-        // neither changed nor duplicated by an insert
-        assert_eq!(rows(&pool, VITALIK_ID).await, vec![indexed_vitalik()]);
-    }
-
-    #[sqlx::test(migrations = "tests/migrations")]
-    async fn direct_answer_undoes_earlier_offchain_answer(pool: PgPool) {
         upsert(&pool, offchain_domain(VITALIK_ID, ADDR_A, RESOLVER_A)).await;
+        // e.g. a resolver that computes addr() without emitting AddrChanged
         let direct = CreationDomain {
             stored_offchain: false,
             resolved_with_wildcard: false,
             ..offchain_domain(VITALIK_ID, ADDR_B, RESOLVER_B)
         };
         upsert(&pool, direct).await;
-        assert_eq!(rows(&pool, VITALIK_ID).await, vec![indexed_vitalik()]);
+        assert_eq!(
+            rows(&pool, VITALIK_ID).await,
+            vec![Row {
+                resolved_address: Some(ADDR_B.to_string()),
+                ..indexed_vitalik()
+            }]
+        );
     }
 
     #[sqlx::test(migrations = "tests/migrations")]
@@ -510,6 +496,36 @@ mod tests {
             .unwrap();
         assert_eq!(changed, 1);
         assert_eq!(rows(&pool, VITALIK_ID).await, vec![indexed_vitalik()]);
+    }
+
+    #[sqlx::test(migrations = "tests/migrations")]
+    async fn upsert_restores_resolver_overwritten_by_older_versions(pool: PgPool) {
+        legacy_overwrite(&pool).await;
+        upsert(&pool, offchain_domain(VITALIK_ID, ADDR_B, RESOLVER_B)).await;
+        assert_eq!(
+            rows(&pool, VITALIK_ID).await,
+            vec![saved_row("[13695732,)", ADDR_B, VITALIK_RESOLVER)]
+        );
+    }
+
+    #[sqlx::test(migrations = "tests/migrations")]
+    async fn upsert_keeps_resolver_of_d3_row(pool: PgPool) {
+        // D3 subgraphs set the resolver without NewResolver events
+        legacy_overwrite(&pool).await;
+        let d3 = Protocol {
+            info: ProtocolInfo {
+                protocol_specific: ProtocolSpecific::D3Connect(Default::default()),
+                ..Default::default()
+            },
+            ..protocol()
+        };
+        upsert_offchain_domain(&pool, offchain_domain(VITALIK_ID, ADDR_B, RESOLVER_B), &d3)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&pool, VITALIK_ID).await,
+            vec![saved_row("[13695732,)", ADDR_B, RESOLVER_A)]
+        );
     }
 
     #[sqlx::test(migrations = "tests/migrations")]
