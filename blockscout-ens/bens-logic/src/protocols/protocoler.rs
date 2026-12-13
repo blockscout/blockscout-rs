@@ -289,6 +289,15 @@ impl Protocoler {
                     protocol.info.slug
                 ));
             }
+            if let ProtocolSpecific::EnsLike(ens) = &protocol.info.protocol_specific {
+                // only the registry can tell which resolver currently serves a name
+                if ens.try_offchain_resolve && ens.registry_contract.is_none() {
+                    return Err(anyhow!(
+                        "protocol '{}' sets try_offchain_resolve without registry_contract",
+                        protocol.info.slug
+                    ));
+                }
+            }
         }
 
         Ok(Self {
@@ -794,6 +803,38 @@ mod tests {
 
         Protocoler::initialize(networks, protocols, Some(5))
             .expect("should initialize successfully")
+    }
+
+    #[rstest]
+    #[case(None, false)]
+    #[case(Some(Address::ZERO), true)]
+    fn offchain_resolution_requires_registry(
+        blockscout_client: Arc<BlockscoutClient>,
+        #[case] registry_contract: Option<Address>,
+        #[case] ok: bool,
+    ) {
+        let network = Network {
+            network_id: 1,
+            blockscout_client,
+            use_protocols: vec!["ens".to_string()],
+            rpc_url: None,
+        };
+        let protocol = Protocol {
+            info: ProtocolInfo {
+                network_id: 1,
+                slug: "ens".to_string(),
+                tld_list: nonempty![Tld::new("eth")],
+                protocol_specific: ProtocolSpecific::EnsLike(EnsLikeProtocol {
+                    registry_contract,
+                    try_offchain_resolve: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            subgraph_schema: "ens".to_string(),
+        };
+        let result = Protocoler::initialize([(1, network)], [("ens".to_string(), protocol)], None);
+        assert_eq!(result.is_ok(), ok);
     }
 
     #[rstest]

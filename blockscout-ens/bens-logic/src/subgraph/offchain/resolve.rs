@@ -137,7 +137,7 @@ async fn offchain_resolve_cached(
 ) -> cached::Return<OffchainResolution> {
     let info = &from_user.deployed_protocol.protocol.info;
     let result = match &info.protocol_specific {
-        ProtocolSpecific::EnsLike(ens) => ens::maybe_wildcard_resolution(db, from_user, ens).await,
+        ProtocolSpecific::EnsLike(ens) => ens::maybe_wildcard_resolution(from_user, ens).await,
         ProtocolSpecific::D3Connect(d3) => {
             d3::maybe_offchain_resolution(db, from_user, d3, &info.address_resolve_technique).await
         }
@@ -238,7 +238,7 @@ mod tests {
         (protocol, network)
     }
 
-    /// A name under vitalik.eth, whose indexed resolver serves it by wildcard.
+    /// A name under vitalik.eth, which has an indexed resolver.
     fn subname<'a>(protocol: &'a Protocol, network: &'a Network) -> DomainNameOnProtocol<'a> {
         let deployed = DeployedProtocol {
             protocol,
@@ -298,26 +298,15 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "tests/migrations")]
-    async fn miss_without_registry_keeps_saved_answer(pool: PgPool) {
-        let rpc = rpc_answering(&[]).await;
-        let (protocol, network) = setup("ens-no-registry", None, &rpc).await;
-        let name = subname(&protocol, &network);
-        save(&pool, &name).await;
-
-        offchain_resolve(&pool, &name).await.unwrap();
-        assert_eq!(saved_addresses(&pool, &name).await, vec![SAVED_ADDR]);
-    }
-
-    #[sqlx::test(migrations = "tests/migrations")]
-    async fn lagging_index_falls_back_to_registry_resolver(pool: PgPool) {
-        // the index still points to the fixture resolver of vitalik.eth, which
-        // returns nothing, while the registry already moved to NEW_RESOLVER
+    async fn answer_comes_from_registry_resolver(pool: PgPool) {
+        // the index still points to the fixture resolver of vitalik.eth, the
+        // registry already moved to NEW_RESOLVER
         let rpc = rpc_answering(&[
             ((REGISTRY, REGISTRY_RESOLVER), NEW_RESOLVER),
             ((NEW_RESOLVER, ADDR), NEW_ADDR),
         ])
         .await;
-        let (protocol, network) = setup("ens-lagging-index", Some(REGISTRY), &rpc).await;
+        let (protocol, network) = setup("ens-registry-resolver", Some(REGISTRY), &rpc).await;
         let name = subname(&protocol, &network);
         save(&pool, &name).await;
 

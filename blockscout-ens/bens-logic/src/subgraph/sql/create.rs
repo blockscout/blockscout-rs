@@ -77,40 +77,6 @@ pub async fn forget_offchain_domain(
     Ok(deleted + restored)
 }
 
-/// Resolvers graph-node indexed for `domain_ids`, as `(id, resolver)` pairs,
-/// taken from the latest `NewResolver` event of each domain.
-///
-/// Events are read instead of `domain.resolver`, which BENS used to overwrite
-/// with the resolver that answered, possibly a parent's: graph-node alone
-/// writes the events. A domain whose latest event unset the resolver is
-/// returned with the zero address, which does not parse as a resolver.
-pub async fn find_indexed_resolvers(
-    pool: &PgPool,
-    protocol: &Protocol,
-    domain_ids: &[String],
-) -> Result<Vec<(String, String)>, DbErr> {
-    let schema = &protocol.subgraph_schema;
-    // one lookup per domain keeps the (domain, block_range) index usable,
-    // which `domain = ANY(...)` would not
-    let resolvers = sqlx::query_as(&format!(
-        r#"
-        SELECT ids.id, latest.resolver
-        FROM unnest($1::text[]) AS ids(id)
-        CROSS JOIN LATERAL (
-            SELECT e.resolver
-            FROM {schema}.new_resolver e
-            WHERE e.domain = ids.id
-            ORDER BY {LATEST_EVENT_FIRST}
-            LIMIT 1
-        ) latest
-        "#
-    ))
-    .bind(domain_ids)
-    .fetch_all(pool)
-    .await?;
-    Ok(resolvers)
-}
-
 pub async fn create_or_update_reverse_record_in_addr2name(
     pool: &PgPool,
     reverse_record: CreationAddr2Name,
@@ -591,19 +557,6 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "tests/migrations")]
-    async fn indexed_resolvers_order_events_by_log_index(pool: PgPool) {
-        set_then_unset_in_one_block(&pool).await;
-        let ids = [VITALIK_ID.to_string()];
-        let resolvers = find_indexed_resolvers(&pool, &protocol(), &ids)
-            .await
-            .unwrap();
-        assert_eq!(
-            resolvers,
-            vec![(VITALIK_ID.to_string(), ZERO_ADDRESS.to_string())]
-        );
-    }
-
-    #[sqlx::test(migrations = "tests/migrations")]
     async fn forget_orders_events_by_log_index(pool: PgPool) {
         legacy_overwrite(&pool).await;
         set_then_unset_in_one_block(&pool).await;
@@ -627,39 +580,5 @@ mod tests {
             .unwrap();
         assert_eq!(changed, 0);
         assert_eq!(rows(&pool, VITALIK_ID).await, vec![indexed_vitalik()]);
-    }
-
-    #[sqlx::test(migrations = "tests/migrations")]
-    async fn indexed_resolvers_come_from_resolver_events(pool: PgPool) {
-        // the old upsert overwrote the resolver of indexed rows
-        sqlx::query("UPDATE sgd1.domain SET resolver = $1 WHERE id = $2")
-            .bind(RESOLVER_A)
-            .bind(VITALIK_ID)
-            .execute(&pool)
-            .await
-            .unwrap();
-        let ids = [VITALIK_ID.to_string()];
-        let resolvers = find_indexed_resolvers(&pool, &protocol(), &ids)
-            .await
-            .unwrap();
-        // the latest of its two NewResolver events
-        assert_eq!(
-            resolvers,
-            vec![(VITALIK_ID.to_string(), VITALIK_RESOLVER.to_string())]
-        );
-    }
-
-    #[sqlx::test(migrations = "tests/migrations")]
-    async fn indexed_resolvers_skip_rows_bens_inserted(pool: PgPool) {
-        sync_vid_sequence(&pool).await;
-        upsert(&pool, offchain_domain(NEW_ID, ADDR_A, RESOLVER_A)).await;
-        let ids = [VITALIK_ID.to_string(), NEW_ID.to_string()];
-        let resolvers = find_indexed_resolvers(&pool, &protocol(), &ids)
-            .await
-            .unwrap();
-        assert_eq!(
-            resolvers,
-            vec![(VITALIK_ID.to_string(), VITALIK_RESOLVER.to_string())]
-        );
     }
 }
