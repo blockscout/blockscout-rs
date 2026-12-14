@@ -72,7 +72,6 @@ pub(super) fn after_tick(run: Option<OverlayRun>, tick: AppliedTick) -> Option<O
 /// `U` and `ts(U)` when the run joins the confirmed frontier: no block lies
 /// between `frontier` and the run, the run reaches above `frontier`, and
 /// `ts(run.end)` is known. `None` means "use the frontier".
-#[allow(dead_code)] // used by the expiry job (task 4d)
 pub(super) fn coverage_clock(
     frontier: u64,
     run: Option<OverlayRun>,

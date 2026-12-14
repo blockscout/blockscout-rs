@@ -125,7 +125,6 @@ impl ChainProgress {
         self.update_overlay_run(|_| None);
     }
 
-    #[allow(dead_code)] // used by the expiry job (task 4d)
     pub(super) fn overlay_run(&self) -> Option<OverlayRun> {
         *self
             .overlay_run
@@ -236,6 +235,10 @@ impl OpInteropIndexer {
         ensure!(
             !settings.expiry_check_interval_secs.is_zero(),
             "OP interop indexer expiry_check_interval_secs must be non-zero"
+        );
+        ensure!(
+            chrono::Duration::from_std(settings.expiry_check_interval_secs).is_ok(),
+            "OP interop indexer expiry_check_interval_secs is too large"
         );
         settings
             .failure_retry

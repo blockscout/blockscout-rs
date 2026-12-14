@@ -44,9 +44,7 @@ pub(super) struct Placement {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum QueueAdjust {
     Follow,
-    #[allow(dead_code)] // used by the expiry job (task 4d)
     Reschedule(NaiveDateTime),
-    #[allow(dead_code)] // used by the expiry job (task 4d)
     Remove,
 }
 
@@ -157,7 +155,6 @@ impl ExpiryQueue {
 
     /// Moves an existing item to `at`, keeping its `dst` and `slot`; a no-op
     /// if absent.
-    #[allow(dead_code)] // used by the expiry job (task 4d)
     pub(super) fn reschedule(&self, id: i64, at: NaiveDateTime) {
         let mut state = self.lock();
         if let Some(placement) = state.by_id.get(&id).copied() {
@@ -166,13 +163,18 @@ impl ExpiryQueue {
         }
     }
 
+    /// The due time of a message sent at `init`: `init + window`, the window
+    /// being the queue's current one.
+    pub(super) fn due_time(&self, init: NaiveDateTime) -> Option<NaiveDateTime> {
+        init.checked_add_signed(self.window)
+    }
+
     pub(super) fn remove(&self, id: i64) {
         self.lock().remove(id);
     }
 
     /// The ids of `slot` for `dst` with `at < before` (strict), in `(at, id)`
     /// order, at most `limit`. It copies: the items stay.
-    #[allow(dead_code)] // used by the expiry job (task 4d)
     pub(super) fn take(
         &self,
         dst: i64,
@@ -190,7 +192,6 @@ impl ExpiryQueue {
     }
 
     /// `(due, held)` item counts for `dst`.
-    #[allow(dead_code)] // used by the expiry job (task 4d)
     pub(super) fn counts(&self, dst: i64) -> (usize, usize) {
         let state = self.lock();
         let count = |slot| state.counts.get(&(dst, slot)).copied().unwrap_or(0);
@@ -198,7 +199,6 @@ impl ExpiryQueue {
     }
 
     /// Whether any item of `slot` exists for `dst`.
-    #[allow(dead_code)] // used by the expiry job (task 4d)
     pub(super) fn has(&self, dst: i64, slot: Slot) -> bool {
         self.lock().counts.contains_key(&(dst, slot))
     }
