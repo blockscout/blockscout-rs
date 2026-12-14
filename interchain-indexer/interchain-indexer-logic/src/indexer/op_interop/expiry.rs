@@ -586,10 +586,10 @@ pub(super) async fn check_destination(
                     "OP interop expiry: the destination node has no frontier block yet"
                 );
             }
+            Err(err) if coverage.is_none() && state.frontier.is_none() => {
+                Err(at("head")(err))?;
+            }
             Err(err) => {
-                if coverage.is_none() && state.frontier.is_none() {
-                    return Err(at("head")(err));
-                }
                 tracing::warn!(
                     err = ?err,
                     bridge_id,
@@ -628,7 +628,7 @@ pub(super) async fn check_destination(
     match destination_is_complete(ctx, d).await {
         Err(err) => {
             set_backoff(ctx, state, now, BackoffReason::StepFailed);
-            return Err(at("gate")(err));
+            Err(at("gate")(err))?;
         }
         Ok(false) => {
             tracing::debug!(
@@ -646,7 +646,7 @@ pub(super) async fn check_destination(
     let floor = match floor_time(ctx, d, progress).await {
         Err(err) => {
             set_backoff(ctx, state, now, BackoffReason::StepFailed);
-            return Err(at("head")(err));
+            Err(at("head")(err))?
         }
         Ok(None) => {
             tracing::debug!(
@@ -695,7 +695,10 @@ pub(super) async fn check_destination(
     let (existing, failed) =
         alter_batch(ctx, d, Slot::Due, &due, &due_mutator, clock_time, interval)
             .await
-            .map_err(at("alter"))?;
+            .map_err(|err| {
+                set_backoff(ctx, state, now, BackoffReason::StepFailed);
+                at("alter")(err)
+            })?;
     any_existing |= !existing.is_empty();
     report.failed_keys += failed.len() as u64;
     missing.extend(
@@ -723,7 +726,10 @@ pub(super) async fn check_destination(
             interval,
         )
         .await
-        .map_err(at("alter"))?;
+        .map_err(|err| {
+            set_backoff(ctx, state, now, BackoffReason::StepFailed);
+            at("alter")(err)
+        })?;
         any_existing |= !existing.is_empty();
         report.failed_keys += failed.len() as u64;
         missing.extend(
@@ -759,7 +765,7 @@ pub(super) async fn check_destination(
     };
     if let Err(err) = flushed {
         set_backoff(ctx, state, now, BackoffReason::StepFailed);
-        return Err(at("flush")(err));
+        Err(at("flush")(err))?;
     }
 
     // 11. Count and report.
@@ -877,19 +883,32 @@ where
         {
             Ok(found) => existing.extend(found.iter().map(|key| key.message_id)),
             Err(err) => {
-                tracing::warn!(
+                tracing::debug!(
                     err = ?err,
                     bridge_id = ctx.bridge_id,
                     chain_id = d,
                     message_id = key.message_id,
-                    "OP interop expiry could not alter one entry; rescheduling it"
+                    "OP interop expiry could not alter one entry"
                 );
-                count_error(ctx, Some(d), stage);
-                ctx.expiry
-                    .reschedule(key.message_id, later_by(base, interval));
                 failed.push(key.message_id);
             }
         }
+    }
+    // Every key failed alone too: the cause is not one entry. Leave the items
+    // as they are and let the caller back off.
+    if failed.len() == keys.len() {
+        Err(batch_err)?;
+    }
+    tracing::warn!(
+        bridge_id = ctx.bridge_id,
+        chain_id = d,
+        failed = failed.len(),
+        message_ids = ?failed,
+        "OP interop expiry could not alter some entries; rescheduling them"
+    );
+    for id in &failed {
+        count_error(ctx, Some(d), stage);
+        ctx.expiry.reschedule(*id, later_by(base, interval));
     }
     Ok((existing, failed))
 }
@@ -1083,36 +1102,47 @@ RETURNING id",
 /// `expired` rows that still have a pending entry as held items. Places only
 /// where there is no item yet, so a hook that already placed one wins.
 pub(super) async fn load(ctx: &RunContext) -> Result<LoadReport> {
+    load_paged(ctx, LOAD_PAGE).await
+}
+
+/// [`load`] with an explicit page size.
+async fn load_paged(ctx: &RunContext, page: i64) -> Result<LoadReport> {
     let started = Instant::now();
     let mut report = LoadReport::default();
     let mut skipped_chains: HashSet<i64> = HashSet::new();
     let configured: HashSet<i64> = ctx.chains.iter().map(|chain| chain.chain_id).collect();
 
-    // Query 1: paged keyset over `crosschain_messages_bridge_ts_idx`.
-    let sql = format!(
+    // Query 1: paged keyset over `crosschain_messages_bridge_ts_idx`. The
+    // first page has no keyset condition and the next ones a plain row
+    // comparison: an OR-expanded keyset is a filter, not an index range.
+    let select = format!(
         r"SELECT id, dst_chain_id, init_timestamp
 FROM crosschain_messages
-WHERE bridge_id = $1 AND status = '{initiated}' AND stats_processed = 0
-  AND ($2::timestamp IS NULL OR (init_timestamp, id) > ($2::timestamp, $3::bigint))
-ORDER BY init_timestamp, id
-LIMIT $4",
+WHERE bridge_id = $1 AND status = '{initiated}' AND stats_processed = 0",
         initiated = MessageStatus::Initiated.to_value(),
+    );
+    let first_sql = format!("{select}\nORDER BY init_timestamp, id\nLIMIT $2");
+    let next_sql = format!(
+        "{select}\n  AND (init_timestamp, id) > ($2::timestamp, $3::bigint)\nORDER BY init_timestamp, id\nLIMIT $4"
     );
     let mut after: Option<(NaiveDateTime, i64)> = None;
     loop {
+        let statement = match after {
+            None => Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                first_sql.clone(),
+                [ctx.bridge_id.into(), page.into()],
+            ),
+            Some((init, id)) => Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                next_sql.clone(),
+                [ctx.bridge_id.into(), init.into(), id.into(), page.into()],
+            ),
+        };
         let rows = ctx
             .db
             .db
-            .query_all(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                sql.clone(),
-                [
-                    ctx.bridge_id.into(),
-                    after.map(|(init, _)| init).into(),
-                    after.map(|(_, id)| id).into(),
-                    LOAD_PAGE.into(),
-                ],
-            ))
+            .query_all(statement)
             .await
             .context("failed to load the open OP interop messages")?;
         for row in &rows {
@@ -1126,7 +1156,7 @@ LIMIT $4",
                 }
             }
         }
-        if (rows.len() as i64) < LOAD_PAGE {
+        if (rows.len() as i64) < page {
             break;
         }
     }
@@ -2729,6 +2759,58 @@ mod tests {
             Some(due_at(DEADLINE + 1 + INTERVAL)),
             "pushed back by one interval"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_expiry_when_every_key_fails_the_destination_backs_off() {
+        let stand = stand_ttl("op_expiry_all_keys_fail", DEADLINE + 1, Duration::ZERO).await;
+        feed_send(&stand).await;
+        let id = message_0_id(&stand).await;
+        stand
+            .db
+            .db
+            .execute_unprepared(&format!(
+                "UPDATE pending_messages SET payload = '{{\"inner\": 5}}' \
+                 WHERE message_id = {id}"
+            ))
+            .await
+            .unwrap();
+        let mut state = DestinationState::default();
+        let now = Instant::now();
+
+        let err = check_destination(&stand.ctx, &mut state, DESTINATION, EXPIRY_BATCH, now)
+            .await
+            .expect_err("the only key fails");
+
+        assert_eq!(err.stage, "alter");
+        assert_eq!(
+            state.backoff_until,
+            Some(now + stand.ctx.settings.expiry_check_interval_secs)
+        );
+        assert_eq!(
+            placement_of(&stand, id),
+            Some(due_at(DEADLINE)),
+            "unchanged"
+        );
+        assert_eq!(status_of(&stand.db, id).await, MessageStatus::Initiated);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_expiry_load_pages_with_a_plain_keyset() {
+        let stand = stand("op_expiry_load_pages", DEADLINE + 1).await;
+        // One send time: the keyset must page on `id`.
+        for id in 1..=5 {
+            Row::new(id, 0).insert(&stand.db).await;
+        }
+
+        let loaded = load_paged(&stand.ctx, 2).await.unwrap();
+
+        assert_eq!(loaded.items, 5);
+        for id in 1..=5 {
+            assert_eq!(placement_of(&stand, id), Some(due_at(DEADLINE)), "row {id}");
+        }
     }
 
     #[tokio::test]
