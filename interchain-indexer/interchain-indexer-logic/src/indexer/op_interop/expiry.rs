@@ -894,18 +894,21 @@ where
             }
         }
     }
-    // Every key failed alone too: the cause is not one entry. Leave the items
-    // as they are and let the caller back off.
-    if failed.len() == keys.len() {
-        Err(batch_err)?;
+    // Every failed key moves one interval on, even when all of them failed:
+    // the count cannot tell a shared cause from one bad entry alone in its
+    // batch, and an item left in the due prefix would fail every pass and stop
+    // the held batch. A database that cannot be read failed the gate earlier
+    // in this pass and backed the destination off; one that cannot be written
+    // retries each key once per interval, the cadence of a backoff.
+    if !failed.is_empty() {
+        tracing::warn!(
+            bridge_id = ctx.bridge_id,
+            chain_id = d,
+            failed = failed.len(),
+            message_ids = ?failed,
+            "OP interop expiry could not alter some entries; rescheduling them"
+        );
     }
-    tracing::warn!(
-        bridge_id = ctx.bridge_id,
-        chain_id = d,
-        failed = failed.len(),
-        message_ids = ?failed,
-        "OP interop expiry could not alter some entries; rescheduling them"
-    );
     for id in &failed {
         count_error(ctx, Some(d), stage);
         ctx.expiry.reschedule(*id, later_by(base, interval));
@@ -2763,37 +2766,60 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_expiry_when_every_key_fails_the_destination_backs_off() {
-        let stand = stand_ttl("op_expiry_all_keys_fail", DEADLINE + 1, Duration::ZERO).await;
-        feed_send(&stand).await;
-        let id = message_0_id(&stand).await;
+    async fn test_expiry_a_lone_failing_due_key_neither_backs_off_nor_blocks_the_held_batch() {
+        // Message 0 is provisionally expired and held, in the cold tier.
+        let stand = provisionally_expired("op_expiry_lone_failing_key", Duration::ZERO).await;
+        let held = message_0_id(&stand).await;
+        assert_eq!(placement_of(&stand, held), Some(held_at(DEADLINE)));
+        // A second message, due at `DEADLINE + 1`, with a poisoned payload.
+        feed(&stand.ctx, SOURCE, later_send()).await;
+        stand.buffer.run().await.unwrap();
+        let poisoned = id_sent_at(&stand.db, SEND_TS + 1).await;
+        assert_eq!(placement_of(&stand, poisoned), Some(due_at(DEADLINE + 1)));
         stand
             .db
             .db
             .execute_unprepared(&format!(
                 "UPDATE pending_messages SET payload = '{{\"inner\": 5}}' \
-                 WHERE message_id = {id}"
+                 WHERE message_id = {poisoned}"
             ))
             .await
             .unwrap();
+        // Both clocks past both deadlines: the poisoned key is alone in the
+        // due batch, and every key of that batch fails.
+        stand
+            .mock
+            .set_block_timestamp(FRONTIER, DEADLINE as u64 + 2);
+        set_joined_run(&stand.ctx, DEADLINE + 2);
         let mut state = DestinationState::default();
-        let now = Instant::now();
 
-        let err = check_destination(&stand.ctx, &mut state, DESTINATION, EXPIRY_BATCH, now)
-            .await
-            .expect_err("the only key fails");
+        let report = report_of(check_with(&stand, &mut state, EXPIRY_BATCH, Instant::now()).await);
 
-        assert_eq!(err.stage, "alter");
+        assert_eq!(report.failed_keys, 1);
         assert_eq!(
-            state.backoff_until,
-            Some(now + stand.ctx.settings.expiry_check_interval_secs)
+            state.backoff_until, None,
+            "one bad entry is not a step failure"
         );
         assert_eq!(
-            placement_of(&stand, id),
-            Some(due_at(DEADLINE)),
-            "unchanged"
+            placement_of(&stand, poisoned),
+            Some(due_at(DEADLINE + 2 + INTERVAL)),
+            "pushed back by one interval, out of the due prefix"
         );
-        assert_eq!(status_of(&stand.db, id).await, MessageStatus::Initiated);
+        assert_eq!(
+            status_of(&stand.db, poisoned).await,
+            MessageStatus::Initiated
+        );
+        // The held batch ran in the same pass: confirmed and evicted.
+        assert_eq!(report.confirmed, 1);
+        assert_eq!(placement_of(&stand, held), None);
+        assert!(
+            pending_messages::Entity::find_by_id((held, BRIDGE_ID))
+                .one(stand.db.db.as_ref())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(status_of(&stand.db, held).await, MessageStatus::Expired);
     }
 
     #[tokio::test]

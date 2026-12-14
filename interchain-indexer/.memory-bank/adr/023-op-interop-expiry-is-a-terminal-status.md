@@ -189,8 +189,11 @@ the channel that attaches late evidence to an already-stored message.
    - **A failing key.** A batch error (a poisoned payload, a `u16` version
      overflow) retries the keys one at a time. The failing key is rescheduled
      by one interval and counted in `op_interop_expiry_errors_total`; its
-     destination goes on. If every key fails alone too, nothing is
-     rescheduled: the batch error is returned and the destination backs off.
+     destination goes on, held batch included. This holds when every key
+     fails too: the count cannot tell a shared cause from one bad entry alone
+     in its batch. A database that cannot be read fails the gate earlier in
+     the same pass and backs the destination off; one that cannot be written
+     retries each key once per interval, the cadence of a backoff.
    - **Backoff.** A closed gate backs off 5 ticks; a failed step backs off
      `expiry_check_interval_secs`. An open gate is never cached.
    - **The missing-entry fallback.** An id the queue gave that has no entry in
@@ -486,6 +489,7 @@ the channel that attaches late evidence to an already-stored message.
   `test_expiry_the_no_entry_fallback_checks_the_stored_deadline_and_needs_f`,
   `test_expiry_load_scope`,
   `test_expiry_a_failing_entry_does_not_block_its_destination`,
+  `test_expiry_a_lone_failing_due_key_neither_backs_off_nor_blocks_the_held_batch`,
   `test_expiry_after_downtime_waits_for_the_frontier`,
   `test_expiry_a_window_change_reschedules_exactly_or_expires_late`,
   `test_expiry_a_provisional_source_is_rescheduled_and_blocks_nothing`,

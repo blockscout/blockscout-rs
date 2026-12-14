@@ -3687,6 +3687,18 @@ fill a batch again. A batch error is retried one key at a time, so one bad
 entry does not starve its destination either. The general lesson stands for
 any batched job.
 
+*Updated 2026-12-14 (fixed):* `42fb8d3c` made `alter_batch` return the batch
+error, without rescheduling, when every key also failed alone, to back off a
+destination on a database outage. That condition also holds for one poisoned
+pending payload alone in its batch: the item stayed in the due prefix, failed
+every pass, and since the due batch runs first it kept healthy held entries
+from being confirmed and evicted after `F` passed their deadlines. The
+shortcut is gone: every failed key is rescheduled by one interval. **The
+number of failed keys cannot show how wide the cause is.** Detect a shared
+failure where it shows on its own: here the gate reads the database earlier
+in the same pass and backs off when it cannot
+(`test_expiry_a_lone_failing_due_key_neither_backs_off_nor_blocks_the_held_batch`).
+
 ## Terminal Guards Can Drop Late Facts After A CAS-Retained Flush
 
 **Symptom (fixed 2026-12-07):** a confirmed `RefundETH` was in
