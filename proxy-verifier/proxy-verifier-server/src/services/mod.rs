@@ -219,7 +219,6 @@ fn process_results_response(
     results: Vec<Result<VerificationSuccess, proxy_verifier_logic::Error>>,
 ) -> verification_response::VerificationStatus {
     use verification_response::{
-        contract_validation_results::contract_validation_result,
         contract_verification_results::{contract_verification_result, ContractVerificationResult},
         ContractVerificationResults, VerificationStatus,
     };
@@ -241,7 +240,7 @@ fn process_results_response(
             }
             Err(err) if err.is_internal_error() => ContractVerificationResult {
                 message: err.to_string(),
-                status: contract_validation_result::Status::InternalError.into(),
+                status: contract_verification_result::Status::InternalError.into(),
             },
             Err(proxy_verifier_logic::Error::AlreadyPartiallyVerifiedContract(url)) => {
                 let message = format!(
@@ -272,4 +271,26 @@ fn process_results_response(
         })
         .collect();
     VerificationStatus::ContractVerificationResults(ContractVerificationResults { items })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use verification_response::{
+        contract_verification_results::contract_verification_result, VerificationStatus,
+    };
+
+    #[test]
+    fn internal_error_maps_to_verification_internal_error_status() {
+        let status = process_results_response(vec![Err(proxy_verifier_logic::Error::Internal(
+            "blockscout returned 500".into(),
+        ))]);
+        let VerificationStatus::ContractVerificationResults(results) = status else {
+            panic!("expected contract verification results, got {status:?}");
+        };
+        assert_eq!(
+            results.items[0].status,
+            i32::from(contract_verification_result::Status::InternalError)
+        );
+    }
 }
