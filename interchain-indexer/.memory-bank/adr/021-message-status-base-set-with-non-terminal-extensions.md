@@ -43,6 +43,9 @@
    lifecycle defines a terminal outcome that is neither base meaning; OP
    interop `expired` (ADR-023). Like any terminal value it is stored only for
    data the indexer treats as final (decision 10).
+
+   *Amended 2026-12-14:* one exception: OP interop `expired` may be stored
+   provisionally (decision 10, same date).
 4. **`is_final` implies a terminal status**, not the converse. Maintenance
    (`classify_item`) evicts an entry as finalized only when it is final
    **and** terminal. (xDai's reconciliation channels, ADR-014 / ADR-015,
@@ -88,6 +91,15 @@
     would be a separate repair path (detection below the tag, a dedicated
     statement that bypasses the upsert, stats subtraction), never a
     relaxation of the guard.
+
+    *Amended 2026-12-14:* OP interop `expired` may be stored before its proof
+    reaches the confirmation boundary.
+    - The overlay's coverage proves it (ADR-023 decision 3) as a provisional
+      terminal status.
+    - The entry stays non-final (decision 4: terminal, not final) until the
+      destination's confirmed frontier passes the deadline.
+    - A confirmed relay read meanwhile completes the message.
+    - It is the only terminal status stored ahead of the boundary.
 
 ### Enforcement
 
@@ -163,7 +175,11 @@ covered with no edit.
     catches;
   - frontend release ordering, which is discipline, not code;
   - a reorg below the confirmation boundary leaves a wrong `completed` row
-    and its stats in place (decision 10).
+    and its stats in place (decision 10);
+  - a provisional OP interop `expired` (decision 10, *amended 2026-12-14*) can
+    be shown as `expired` and then flip to `completed` (`expired → completed`)
+    when a valid relay is read later, for up to one `safe` lag. The named cases
+    are in ADR-023, "Not closed".
 
 ### Neutral
 

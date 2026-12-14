@@ -109,12 +109,22 @@
   - the confirmation sweep: select provisional rows, retract in the buffer
     (durably), then in the ledger
 - `interchain-indexer-logic/src/indexer/op_interop/overlay.rs`
-  - the per-chain overlay loop and its tick: sweep, read above the reach,
-    process in overlay mode under the reach lock
+  - the per-chain overlay loop and its tick: sweep, resolve the `latest`
+    header (number and time), read above the reach, process in overlay mode
+    under the reach lock; `OverlayRun`, `after_tick` and `coverage_clock`
+    publish the contiguous coverage run that is the provisional expiry
+    clock (ADR-022, ADR-023)
 - `interchain-indexer-logic/src/indexer/op_interop/expiry.rs`
-  - the clock expiry job: gate on the destination catch-up, read the frontier
-    block time, put a clock fact into due `initiated` entries, flush
+  - the clock expiry job: `load` (the queue, once at start), the two clocks
+    (`F'` and the coverage clock `U`), the gate on the destination catch-up,
+    the due table (`decide_due`, `check_due`), the held table (`check_held`),
+    the per-key retry and backoff, and the missing-entry fallback
+    (`missing_entry_decision`); puts a clock fact into entries and flushes
     (ADR-023)
+- `interchain-indexer-logic/src/indexer/op_interop/expiry_queue.rs`
+  - the in-memory expiry queue (`ExpiryQueue`: due and held items per
+    destination), `sync`, and the three wrappers `alter`, `alter_unrecorded`
+    and `alter_existing_durably` through which every OP buffer mutation goes
 - `interchain-indexer-logic/src/indexer/op_interop/eth_transfer.rs`
   - `classify` (the single payload decoder), the transfer model,
     `check_relay_eth`

@@ -77,9 +77,17 @@ loop per chain (`overlay.rs`) runs the sweep and reads above the confirmed
 reach up to `latest`, always (no setting since 2026-12-03);
 the per-chain `ChainProgress` holds the reach (raised before a confirmed batch
 writes) and the sweep frontier (raised after its failures are recorded).
-`expiry.rs` runs one clock-expiry job per bridge: past the destination's
-confirmed frontier time, it puts a clock fact into `initiated` entries and the
-fold turns them into the terminal `expired` (ADR-023). The late lifecycle
+`expiry.rs` runs one clock-expiry job per bridge, ticking every
+`pull_interval_ms`. It uses two clocks per destination, never the wall clock:
+`F'`, the confirmed frontier and its block time, and `U`, the overlay's
+contiguous coverage run when it joins the frontier. Past either clock, it puts
+a clock fact into `initiated` entries and the fold turns them into the
+terminal `expired` (ADR-023). A fact proven by `U` is provisional: the row
+shows `expired` but the entry is not final and stays held until `F'` passes
+the deadline, when the job confirms it and the entry is flushed and evicted.
+The job works from an in-memory queue (`expiry_queue.rs`) that is loaded once
+at start and kept in step by the wrappers around every OP buffer mutation, so
+it runs no periodic select. The late lifecycle
 events (`MessageExpired`, `RefundETH` on the source chain,
 `UndeliveredMessageExported` on the destination, fourth contract kind
 `undelivered_message_exporter`) are written to the ledger at ingestion; the

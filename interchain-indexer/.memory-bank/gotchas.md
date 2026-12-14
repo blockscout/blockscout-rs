@@ -3481,6 +3481,12 @@ and the expiry gate can pass a relay that block held (a wrong `expired`).
 Neither is closed (ADR-022, ADR-023). Heights inside an open failed range are
 not swept until their retry succeeds. See ADR-022.
 
+The expiry job (ADR-023) has two clocks, not one: the confirmed frontier `F`
+and the overlay's coverage clock `U` (`ChainProgress.overlay_run`). `U` is
+usable only when the overlay's run joins `F` (`run.start <= F + 1`,
+`run.end > F`, and the run's end time known); otherwise the job uses `F`.
+A fact proven by `U` is provisional.
+
 ## The OP Overlay Never Writes At Or Below The Confirmed Reach
 
 While running, the overlay can fall behind the confirmed stream (fetch errors,
@@ -3490,6 +3496,11 @@ message, would create a fresh buffer entry that never finalizes. The overlay
 therefore drops logs at or below the reach and holds the reach lock through its
 write and apply; the confirmed path raises the reach under the same lock before
 its write. The lock is never held across an RPC call. See ADR-022.
+
+The overlay's coverage run (`overlay_run`) is published under the same lock,
+and it starts above the reach read under that lock (`applied_from =
+max(from, reach + 1)`). A run that started at or below the reach would claim
+blocks the confirmed stream owns.
 
 ## With A Stalled Confirmation Tag, Every OP Message Stays `pending_finality`
 
@@ -3582,7 +3593,9 @@ pair (2026-12-01, both chains from one machine, `max_rps: 1`, caught up) the
 steady state drew 7.1 HTTP 429 a minute with `health_period` 1 s and 6.7 a
 minute with 10 s: no real change. With the overlay on, each OP chain wants about
 1.5 calls a second at the default `pull_interval_ms` of 2000 (realtime tag head
-0.5, overlay `eth_blockNumber` 0.5, overlay `eth_getLogs` 0.5), so at `max_rps:
+0.5, overlay `latest` 0.5, overlay `eth_getLogs` 0.5; *since 2026-12-14* the
+overlay's `latest` is `eth_getBlockByNumber("latest", false)`, which also gives
+the head's block time, not `eth_blockNumber`; the count is the same), so at `max_rps:
 1` the limiter is saturated all the time and the gateway still refuses part of
 it. Whether that gateway limits per IP across `op-int-0` and `uni-int-0`, or
 weights `eth_getLogs` more heavily, was not established.
@@ -3600,8 +3613,9 @@ the catch-up stream sleeps `pull_interval_ms` after every window.
 so a clock expiry is a fact (`clock_expiry`) the expiry job puts into the
 buffer entry; the fold turns it into `expired`. Writing the status directly
 would leave the entry `initiated` in `pending_messages` forever and race a
-relay that is read but not yet flushed. The deadline is the stored
-`expiry_deadline`, not `init_timestamp + window` (ADR-023).
+relay that is read but not yet flushed. The fold decides by the stored
+`expiry_deadline`; the expiry queue only schedules when to look, by
+`init_timestamp + window` (ADR-023, decision 2 amended 2026-12-14).
 
 ## OP Interop: `MessageExpired` And `RefundETH` Arrive After Eviction
 
@@ -3632,6 +3646,12 @@ entry that cannot expire yet is not changed and not versioned. A regression
 test must move the re-included source's timestamp, not only its block hash
 (`test_expiry_a_reincluded_source_expires_against_a_later_frontier`).
 
+*Updated 2026-12-14:* a fact also has a kind. A provisional fact (proven by
+the overlay's coverage clock) is replaced by a confirmed one (the upgrade),
+never the other way: a confirmed fact or an on-chain `MessageExpired` is never
+downgraded. A repeated provisional fact does not re-version an entry that is
+already `expired`, or the `u16` overflow above comes back.
+
 ## A Batch Pass That Stops On Zero Progress Starves The Rows After It
 
 **Symptom (fixed 2026-12-07):** newer OP interop messages to a destination
@@ -3649,6 +3669,13 @@ select also skips rows whose stored `op_interop.source.safety` is not
 `confirmed`, so provisional sources are not restored every minute for
 nothing. Any batched job that re-selects with `LIMIT` and no cursor has the
 same trap.
+
+*Updated 2026-12-14:* the select is gone. The in-memory expiry queue keeps the
+lesson as an invariant: every checked id leaves the due prefix (it is removed,
+held, or moved to a time not before the clock time), so unready items cannot
+fill a batch again. A batch error is retried one key at a time, so one bad
+entry does not starve its destination either. The general lesson stands for
+any batched job.
 
 ## Terminal Guards Can Drop Late Facts After A CAS-Retained Flush
 
@@ -3669,6 +3696,42 @@ entries with a terminal status, after the overwrite (ADR-022, amendment
 2026-12-07). A guard that refuses a row whole is only safe when the entry it
 refused for is not evicted afterwards; check the eviction side of any new
 guarded write.
+
+## Every OP Buffer Mutation Goes Through The Expiry Queue Wrappers
+
+`ExpiryQueue::{alter, alter_unrecorded, alter_existing_durably}`
+(`op_interop/expiry_queue.rs`) call `sync` inside the buffer's mutator, under
+the entry's `DashMap` guard, so the queue follows the entry. A direct
+`MessageBuffer::alter*` call on an OP entry, in code or in a test, leaves the
+queue out of step: its message can stay `initiated` until the next restart.
+The three call sites are `events.rs` `apply_action` (`alter` for a confirmed
+read, `alter_unrecorded` for an overlay read), `sweep.rs`
+`retract_in_buffer` (`alter_existing_durably`) and the expiry job
+(`alter_existing_durably`). A new mutation path uses a wrapper (ADR-023
+decision 4, amended 2026-12-14).
+
+## The OP Expiry Queue Is Loaded Once At Start
+
+There is no DB refill. A direct SQL edit of `crosschain_messages` (a status
+or a deadline fixed by hand) is not seen until a restart. The load is a
+snapshot, so stale items are harmless: an item whose message completed and
+was evicted after the load read it as `initiated` reaches the missing-entry
+fallback, which finds a row that is not `initiated` and drops the item
+quietly, with no error stage and only a `debug` log. Do not chase these.
+Only an `initiated` row with no entry is unexpected; it logs `warn` and counts
+`missing_entry`.
+
+## An `expired` OP Interop Row Can Still Have A Buffer Entry
+
+A provisional expiry (proven by the overlay's coverage clock, ADR-023
+decision 3) is stored as `expired` but is not final, so its entry is held, hot
+and then in `pending_messages`, until the confirmed frontier passes the
+deadline. That takes about one `safe` lag, and longer while `safe` stalls, as
+on the Lagoon devnets. It is expected, not a leak:
+`op_interop_expiry_held_items` shows the count, and a restart rebuilds the
+held items from `pending_messages` joined to the `expired` rows. A held entry
+that receives an overlay relay keeps its row `expired` while the entry is
+`pending_finality`.
 
 ## Catch-Up Completion Skips The Hot-Entry Cursor Barrier
 

@@ -641,12 +641,26 @@ Applies to whichever set is loaded. The values are the defaults.
 ```bash
 INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__PULL_INTERVAL_MS=1000
 INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__BATCH_SIZE=500
+INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__EXPIRY_WINDOW_SECS=604800
+INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__EXPIRY_CHECK_INTERVAL_SECS=60
 ```
 
 The optimistic overlay always runs: it also reads above `safe` and shows
 messages as provisional within seconds; it roughly doubles `eth_getLogs` per
 chain. On the Lagoon devnets, whose tags have stalled for days, every relayed
 message stays `pending_finality`.
+
+The overlay also drives `expired`. At the head a message with no valid relay
+expires within seconds of its deadline (about one destination block plus two
+`PULL_INTERVAL_MS` ticks). The row is provisional until `safe` passes the
+deadline; a valid relay read meanwhile completes the message. The expiry job
+ticks every `PULL_INTERVAL_MS`; `EXPIRY_CHECK_INTERVAL_SECS` is its slow
+cadence (how often the confirmed frontier's block time is refreshed, and the
+backoff after a failed step). `EXPIRY_WINDOW_SECS` is the protocol's expiry
+window: it schedules the job and sets the deadline of messages read afterwards.
+On Lagoon, whose tags have stalled for days, held provisional expiries
+accumulate in `pending_messages` (and in the
+`interchain_indexer_op_interop_expiry_held_items` gauge) until `safe` moves.
 
 The confirmation tag is `safe` and is not configurable. Neither it nor the
 overlay is a setting any more: a leftover `CONFIRMATION_BLOCK_TAG` or
