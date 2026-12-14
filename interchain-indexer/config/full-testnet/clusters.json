@@ -1,7 +1,8 @@
 [
   {
     "id": "sepolia",
-    "home_chain_id": 11155111
+    "home_chain_id": 11155111,
+    "bridge_ids": [1001, 1003]
   },
   {
     "id": "chiado",

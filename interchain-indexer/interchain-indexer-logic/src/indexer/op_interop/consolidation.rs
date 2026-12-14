@@ -44,6 +44,22 @@ fn expired_and_relayed(
     onchain || deadline.is_some_and(|deadline| relay_time > deadline)
 }
 
+/// A provisional `expired` revoked: the completing consolidation holds a
+/// provisional clock fact that still proves expiry for the active source,
+/// no on-chain proof, and a relay at or before the deadline.
+fn expiry_revoked(
+    provisional_fact: bool,
+    onchain: bool,
+    still_proves: bool,
+    relay_time: chrono::NaiveDateTime,
+    deadline: Option<chrono::NaiveDateTime>,
+) -> bool {
+    provisional_fact
+        && !onchain
+        && still_proves
+        && deadline.is_some_and(|deadline| relay_time <= deadline)
+}
+
 /// `consolidate` never returns `Err`: an `Err` here stalls maintenance for the
 /// whole bridge on every cycle, so every conversion that can fail is done at
 /// ingestion (`events::log_ref`, `events::classify_chain`).
@@ -56,7 +72,7 @@ fn expired_and_relayed(
 /// | none | any | not ready: the source chain is always configured, so its `SentMessage` can still arrive |
 /// | all retracted | any | `invalidated`, flushed and kept |
 /// | an active one | none active | `initiated`, flushed and kept |
-/// | active, confirmed | none active, and the entry's clock fact is past the deadline, or the entry holds a confirmed on-chain `MessageExpired` | `expired`, flushed and evicted |
+/// | active, confirmed | none active, and the entry's clock fact is past the deadline, or the entry holds a confirmed on-chain `MessageExpired` | `expired`, flushed and evicted when the proof is confirmed (a confirmed clock fact or the on-chain event); with only a provisional clock fact, flushed and kept |
 /// | active, confirmed | active, confirmed | `completed`, flushed and evicted |
 /// | active | active, one of them provisional | `pending_finality`, flushed and kept |
 ///
@@ -86,6 +102,27 @@ impl Message {
         let (source_views, relay_views, evidence) = self.fold_inputs();
         lifecycle::status(&source_views, &relay_views, evidence)
     }
+
+    /// The active source (`lifecycle::active`), if any.
+    pub(super) fn active_source(&self) -> Option<&SourceLeg> {
+        let views: Vec<LegView> = self.sources.iter().map(LegView::of_source).collect();
+        lifecycle::active(&views).map(|index| &self.sources[index])
+    }
+
+    /// The fold says `expired` with confirmed evidence only: a non-provisional
+    /// clock fact, or an on-chain `MessageExpired`. A provisional clock fact
+    /// alone is not final (ADR-021 decision 4: terminal, not final).
+    pub(super) fn expiry_is_final(&self) -> bool {
+        let (source_views, relay_views, evidence) = self.fold_inputs();
+        let confirmed = ExpiryEvidence {
+            clock_frontier: self
+                .clock_expiry
+                .filter(|fact| !fact.provisional)
+                .map(|fact| fact.frontier_timestamp),
+            onchain: evidence.onchain,
+        };
+        lifecycle::status(&source_views, &relay_views, confirmed) == Some(MessageStatus::Expired)
+    }
 }
 
 impl Consolidate for Message {
@@ -100,7 +137,11 @@ impl Consolidate for Message {
         let destination = lifecycle::shown(&relay_views).map(|index| &self.destinations[index]);
         let active_destination =
             lifecycle::active(&relay_views).map(|index| &self.destinations[index]);
-        let is_final = matches!(status, MessageStatus::Completed | MessageStatus::Expired);
+        let is_final = match status {
+            MessageStatus::Completed => true,
+            MessageStatus::Expired => self.expiry_is_final(),
+            _ => false,
+        };
 
         let executing =
             destination.and_then(|destination| delivering_execution(destination, source));
@@ -164,6 +205,32 @@ impl Consolidate for Message {
                 dst_tx_hash = %relay.log.transaction_hash,
                 cause,
                 "OP interop message has a relay beside proof of expiry; the message completes"
+            );
+        }
+
+        if status == MessageStatus::Completed
+            && let Some(relay) = destination
+            && expiry_revoked(
+                self.clock_expiry.is_some_and(|fact| fact.provisional),
+                self.expired_onchain.is_some(),
+                lifecycle::status(&source_views, &[], evidence) == Some(MessageStatus::Expired),
+                relay.log.block_timestamp,
+                source.expiry_deadline,
+            )
+        {
+            metrics::OP_INTEROP_EXPIRY_REVOKED_TOTAL
+                .with_label_values(&[
+                    key.bridge_id.to_string().as_str(),
+                    source.destination_chain_id.to_string().as_str(),
+                ])
+                .inc();
+            tracing::warn!(
+                bridge_id = key.bridge_id,
+                message_id = key.message_id,
+                message_hash = %source.message_hash,
+                src_tx_hash = %source.log.transaction_hash,
+                dst_tx_hash = %relay.log.transaction_hash,
+                "OP interop provisional expiry revoked by a relay at or before the deadline; the message completes"
             );
         }
 
@@ -1764,6 +1831,10 @@ mod tests {
 
     /// Message 0 with a deadline at `1_000_000` and a clock fact at `frontier`.
     fn expiring(state: OpInteropEventState, frontier: i64) -> Message {
+        expiring_with(state, frontier, false)
+    }
+
+    fn expiring_with(state: OpInteropEventState, frontier: i64, provisional: bool) -> Message {
         Message {
             sources: vec![SourceLeg {
                 expiry_deadline: Some(utc(1_000_000)),
@@ -1772,13 +1843,14 @@ mod tests {
             clock_expiry: Some(super::super::types::ClockExpiry {
                 frontier_block: 7,
                 frontier_timestamp: utc(frontier),
+                provisional,
             }),
             ..Default::default()
         }
     }
 
     #[test]
-    fn test_consolidate_clock_expiry_past_the_deadline_is_expired_and_final() {
+    fn test_consolidate_confirmed_clock_expiry_is_expired_and_final() {
         let initiated = consolidated(&Message {
             clock_expiry: None,
             ..expiring(OpInteropEventState::Confirmed, 1_000_001)
@@ -1807,6 +1879,41 @@ mod tests {
             "the transfer is unchanged"
         );
         assert_eq!(expired.op_interop_events.len(), 1);
+    }
+
+    #[test]
+    fn test_consolidate_provisional_clock_expiry_is_expired_not_final() {
+        check(
+            &expiring_with(OpInteropEventState::Confirmed, 1_000_001, true),
+            Expect {
+                status: MessageStatus::Expired,
+                is_final: false,
+                unsettled: false,
+            },
+        );
+    }
+
+    #[test]
+    fn test_message_expiry_is_final_cases() {
+        let none = Message {
+            clock_expiry: None,
+            ..expiring(OpInteropEventState::Confirmed, 1_000_001)
+        };
+        assert!(!none.expiry_is_final());
+        assert!(!expiring_with(OpInteropEventState::Confirmed, 1_000_001, true).expiry_is_final());
+        assert!(expiring_with(OpInteropEventState::Confirmed, 1_000_001, false).expiry_is_final());
+
+        let onchain_fact = expiry_of(&fixture_lifecycle());
+        let onchain = Message {
+            expired_onchain: Some(onchain_fact.clone()),
+            ..none
+        };
+        assert!(onchain.expiry_is_final());
+        let both = Message {
+            expired_onchain: Some(onchain_fact),
+            ..expiring_with(OpInteropEventState::Confirmed, 1_000_001, true)
+        };
+        assert!(both.expiry_is_final());
     }
 
     #[test]
@@ -1840,6 +1947,31 @@ mod tests {
         assert!(!expired_and_relayed(false, utc(999), deadline));
         // No deadline and no on-chain proof: nothing to compare.
         assert!(!expired_and_relayed(false, utc(1_001), None));
+    }
+
+    #[test]
+    fn test_expiry_revoked_branches() {
+        let deadline = Some(utc(1_000));
+        assert!(expiry_revoked(true, false, true, utc(1_000), deadline));
+        assert!(!expiry_revoked(true, false, true, utc(1_001), deadline));
+        assert!(!expiry_revoked(true, true, true, utc(1_000), deadline));
+        assert!(!expiry_revoked(true, false, false, utc(1_000), deadline));
+        assert!(!expiry_revoked(false, false, true, utc(1_000), deadline));
+        assert!(!expiry_revoked(true, false, true, utc(1_000), None));
+    }
+
+    #[test]
+    fn test_consolidate_relay_beside_a_provisional_clock_fact_completes() {
+        let mut message = expiring_with(OpInteropEventState::Confirmed, 1_000_001, true);
+        message.destinations = vec![fixture_destination()];
+        check(
+            &message,
+            Expect {
+                status: MessageStatus::Completed,
+                is_final: true,
+                unsettled: false,
+            },
+        );
     }
 
     #[test]

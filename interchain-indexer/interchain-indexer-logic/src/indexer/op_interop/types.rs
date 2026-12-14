@@ -194,10 +194,12 @@ pub(crate) struct Message {
     /// The same for `RelayedMessage` logs (a re-relay after a retraction).
     #[serde(default, alias = "destination", deserialize_with = "one_or_many")]
     pub(crate) destinations: Vec<DestinationLeg>,
-    /// Proof, put in by the expiry job, that the destination's confirmed
-    /// frontier passed this message's deadline (ADR-023). The fold reads it.
-    /// Stored only when it proves expiry (`prove_clock_expiry`); never
-    /// cleared.
+    /// Proof, put in by the expiry job, that a destination clock passed this
+    /// message's deadline (ADR-023): the confirmed frontier (a confirmed
+    /// fact), or the overlay's coverage clock above it (a provisional fact).
+    /// The fold reads it. Stored only when it proves expiry
+    /// (`prove_clock_expiry`); a provisional fact is replaced by a confirmed
+    /// one (the upgrade); never cleared.
     #[serde(default)]
     pub(crate) clock_expiry: Option<ClockExpiry>,
     /// The on-chain `MessageExpired` of this message, from the confirmed read.
@@ -208,12 +210,20 @@ pub(crate) struct Message {
     pub(crate) refund: Option<RefundFact>,
 }
 
-/// Proof, set by the expiry job, that the destination's confirmed frontier
-/// passed this message's deadline with no relay in the entry.
+/// Proof, set by the expiry job, that a destination clock passed this
+/// message's deadline with no relay in the entry: the destination's confirmed
+/// frontier, or (provisional) the overlay's coverage clock above it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ClockExpiry {
     pub(crate) frontier_block: u64,
     pub(crate) frontier_timestamp: NaiveDateTime,
+    /// Proven by the overlay's coverage clock, above the destination's
+    /// confirmed frontier: the entry is `expired` but not final until a
+    /// confirmed fact replaces it (ADR-023). Payloads stored before this field
+    /// have none and read as `false`: those facts were all proven by the
+    /// confirmed frontier.
+    #[serde(default)]
+    pub(crate) provisional: bool,
 }
 
 /// `null` -> empty, an object -> one element, an array -> as is.
@@ -379,6 +389,16 @@ fn retract_legs<L: Leg>(candidates: &mut [L], logs: &[(B256, u64)]) -> bool {
 }
 
 impl Message {
+    /// The buffer key's `message_id` of this entry, from the hash of any leg it
+    /// holds; `None` for an entry with no leg (it never had a source, so it
+    /// never had an expiry item).
+    pub(crate) fn message_id(&self, bridge_id: i32) -> Option<i64> {
+        let hash = self.held_message_hash()?;
+        key_from_message_hash(&hash, bridge_id)
+            .ok()
+            .map(|key| key.message_id)
+    }
+
     /// The message hash of whichever leg the entry already holds.
     fn held_message_hash(&self) -> Option<B256> {
         self.sources
@@ -425,8 +445,19 @@ impl Message {
     /// it with a later frontier. A held fact is replaced by one that proves
     /// expiry: a source retracted and re-included later has a later
     /// deadline, which the first frontier may not pass.
+    ///
+    /// | Entry before | Fact given | Result |
+    /// | --- | --- | --- |
+    /// | not `expired` | proves expiry (either kind) | stored (replaces a held one), `true` |
+    /// | not `expired` | proves nothing yet | unchanged, `false` |
+    /// | `expired` by a provisional fact only | confirmed, proves | replaced (the upgrade), `true` |
+    /// | `expired` by a provisional fact only | confirmed, does not prove yet | unchanged, `false` |
+    /// | `expired` by a provisional fact only | provisional | unchanged, `false` (no re-versioning every tick) |
+    /// | `expired` by a confirmed fact or an on-chain `MessageExpired` | any | unchanged, `false` (never a downgrade) |
     pub(crate) fn prove_clock_expiry(&mut self, fact: ClockExpiry) -> bool {
-        if self.status() == Some(MessageStatus::Expired) {
+        if self.expiry_is_final()
+            || (fact.provisional && self.status() == Some(MessageStatus::Expired))
+        {
             return false;
         }
         let held = self.clock_expiry.replace(fact);
@@ -943,6 +974,11 @@ mod tests {
         let fact = |secs: i64| ClockExpiry {
             frontier_block: secs as u64,
             frontier_timestamp: time(secs),
+            provisional: false,
+        };
+        let pfact = |secs: i64| ClockExpiry {
+            provisional: true,
+            ..fact(secs)
         };
         let source = |deadline: i64, state: OpInteropEventState| {
             let mut leg = with_state(source_leg(MESSAGE_0_HASH, 1, 1), state);
@@ -995,6 +1031,59 @@ mod tests {
         assert!(message.prove_clock_expiry(fact(21)));
         assert_eq!(message.clock_expiry, Some(fact(21)));
         assert_eq!(message.status(), Some(MessageStatus::Expired));
+
+        // A provisional fact that proves expiry is stored, and is replaced by
+        // a later proving provisional one only while the entry is not expired.
+        let mut message = Message::default();
+        message.apply_source(source(10, OpInteropEventState::Confirmed));
+        assert!(!message.prove_clock_expiry(pfact(10)), "proves nothing");
+        assert_eq!(message.clock_expiry, None);
+        assert!(message.prove_clock_expiry(pfact(11)));
+        assert_eq!(message.clock_expiry, Some(pfact(11)));
+        assert_eq!(message.status(), Some(MessageStatus::Expired));
+        assert!(!message.expiry_is_final());
+        // A second provisional fact: unchanged.
+        assert!(!message.prove_clock_expiry(pfact(12)));
+        assert_eq!(message.clock_expiry, Some(pfact(11)));
+        // A confirmed fact that does not prove yet: unchanged.
+        assert!(!message.prove_clock_expiry(fact(10)));
+        assert_eq!(message.clock_expiry, Some(pfact(11)));
+        // A confirmed fact that proves: the upgrade.
+        assert!(message.prove_clock_expiry(fact(12)));
+        assert_eq!(message.clock_expiry, Some(fact(12)));
+        assert!(message.expiry_is_final());
+        // A confirmed fact is never replaced, by either kind.
+        assert!(!message.prove_clock_expiry(pfact(13)));
+        assert!(!message.prove_clock_expiry(fact(13)));
+        assert_eq!(message.clock_expiry, Some(fact(12)));
+
+        // A provisional fact replaces a held one that no longer proves.
+        let mut message = Message::default();
+        message.apply_source(source(20, OpInteropEventState::Confirmed));
+        message.clock_expiry = Some(fact(11));
+        assert!(message.prove_clock_expiry(pfact(21)));
+        assert_eq!(message.clock_expiry, Some(pfact(21)));
+    }
+
+    #[test]
+    fn test_clock_expiry_payload_without_provisional_is_confirmed() {
+        let raw = r#"{"clock_expiry": {"frontier_block": 7, "frontier_timestamp": "2026-11-16T10:00:00"}}"#;
+        let message: Message = serde_json::from_str(raw).expect("old-form payload deserializes");
+        let fact = message.clock_expiry.expect("fact present");
+        assert!(!fact.provisional);
+        assert_eq!(fact.frontier_block, 7);
+
+        let provisional = Message {
+            clock_expiry: Some(ClockExpiry {
+                provisional: true,
+                ..fact
+            }),
+            ..Message::default()
+        };
+        let json = serde_json::to_string(&provisional).expect("serializes");
+        let back: Message = serde_json::from_str(&json).expect("round-trips");
+        assert_eq!(back.clock_expiry, provisional.clock_expiry);
+        assert!(back.clock_expiry.is_some_and(|fact| fact.provisional));
     }
 
     #[test]

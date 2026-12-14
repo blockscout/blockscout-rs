@@ -52,7 +52,7 @@ fetch_interval = 1
 # pull_interval_ms = 1000
 # batch_size = 500
 # expiry_window_secs = 604800         # the protocol's EXPIRY_WINDOW, 7 days
-# expiry_check_interval_secs = 60
+# expiry_check_interval_secs = 60  # slow cadence; the expiry job ticks every pull_interval_ms
 
 [database.connect_options]
 min_connections = 10

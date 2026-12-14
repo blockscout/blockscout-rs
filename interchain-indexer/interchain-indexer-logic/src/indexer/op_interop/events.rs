@@ -29,6 +29,7 @@ use crate::{message_buffer::MessageBuffer, protocol_metadata::OpInteropEventStat
 use super::{
     abi::{ContractKind, LogResolution, OpInteropRegistry, v1},
     eth_transfer::{EthPayload, EthTransfer, classify},
+    expiry_queue::ExpiryQueue,
     metrics,
     types::{
         DestinationLeg, ExecutingLeg, ExpiryFact, ExportedEvent, LegOutcome, LifecycleEvent,
@@ -567,6 +568,7 @@ pub(super) struct EventContext<'a> {
     /// The chains of this bridge; what the skip rules test.
     pub(super) configured_chains: &'a HashSet<ChainId>,
     pub(super) buffer: &'a Arc<MessageBuffer<Message>>,
+    pub(super) expiry: &'a ExpiryQueue,
     pub(super) mode: ReadMode,
 }
 
@@ -652,17 +654,16 @@ async fn apply_action(ctx: &EventContext<'_>, action: TxAction) -> Result<()> {
             TxAction::Expire(fact) => message.apply_expiry(fact),
             TxAction::Refund(fact) => message.apply_refund(fact),
         });
-        Ok(())
     };
     // Only a confirmed observation records its block: an overlay block must
     // never hold `realtime_cursor` (ADR-022).
     let altered = match ctx.mode {
         ReadMode::Confirmed => {
-            ctx.buffer
-                .alter(key, ctx.chain_id, log.block_number, mutator)
+            ctx.expiry
+                .alter(ctx.buffer, key, ctx.chain_id, log.block_number, mutator)
                 .await
         }
-        ReadMode::Overlay => ctx.buffer.alter_unrecorded(key, mutator).await,
+        ReadMode::Overlay => ctx.expiry.alter_unrecorded(ctx.buffer, key, mutator).await,
     };
     altered.map_err(|err| anyhow!(err)).with_context(|| {
         format!(

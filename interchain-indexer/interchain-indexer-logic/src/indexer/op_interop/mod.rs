@@ -19,6 +19,7 @@ mod consolidation;
 mod eth_transfer;
 mod events;
 mod expiry;
+mod expiry_queue;
 pub mod indexer;
 mod lifecycle;
 pub(crate) mod metrics;

@@ -124,8 +124,10 @@ lazy_static! {
     )
     .unwrap();
 
-    /// Messages the expiry job moved to `expired` (ADR-023); `chain_id` is
-    /// the destination.
+    /// OP interop rows `expired` after the expiry job proved them (ADR-023),
+    /// counted at the first flush, which may be provisional; `chain_id` is
+    /// the destination. A re-proven leftover of an already `expired` message
+    /// may count again.
     pub static ref OP_INTEROP_MESSAGES_EXPIRED_TOTAL: IntCounterVec = register_int_counter_vec!(
         "interchain_indexer_op_interop_messages_expired_total",
         "OP interop messages the expiry job moved to expired",
@@ -133,12 +135,71 @@ lazy_static! {
     )
     .unwrap();
 
-    /// Failures of the expiry job. `stage` is a closed set: `gate`, `head`,
-    /// `select`, `alter`, `flush`, `missing_entry`.
+    /// A provisional OP interop `expired` overturned by a valid relay (one at
+    /// or before the deadline) read after it: the named rare cases of a replaced
+    /// unsafe destination block, a pool node on another fork, or an endpoint
+    /// that clamps `eth_getLogs`. `chain_id` is the destination. Counted by the
+    /// completing consolidation, so a maintenance commit that fails and is
+    /// retried counts it again. Zero is the expected value.
+    pub static ref OP_INTEROP_EXPIRY_REVOKED_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "interchain_indexer_op_interop_expiry_revoked_total",
+        "OP interop provisional expiries overturned by a valid relay",
+        &["bridge_id", "chain_id"],
+    )
+    .unwrap();
+
+    /// Failures of the expiry job. `stage` is a closed set: `load` (its
+    /// `chain_id` is empty: the load is per bridge), `gate`, `head`, `alter`,
+    /// `confirm`, `flush`, `missing_entry`.
     pub static ref OP_INTEROP_EXPIRY_ERRORS_TOTAL: IntCounterVec = register_int_counter_vec!(
         "interchain_indexer_op_interop_expiry_errors_total",
         "OP interop expiry job failures, by stage",
         &["bridge_id", "chain_id", "stage"],
+    )
+    .unwrap();
+
+    /// Open (`initiated`) messages the expiry job tracks, per destination.
+    /// Grows with unrelayed messages, about 100 B of memory each.
+    pub static ref OP_INTEROP_EXPIRY_QUEUE_ITEMS: IntGaugeVec = register_int_gauge_vec!(
+        "interchain_indexer_op_interop_expiry_queue_items",
+        "OP interop open messages the expiry job tracks, per destination",
+        &["bridge_id", "chain_id"],
+    )
+    .unwrap();
+
+    /// Provisional expiries waiting for the confirmed frontier, plus
+    /// missing-entry rows parked for it.
+    pub static ref OP_INTEROP_EXPIRY_HELD_ITEMS: IntGaugeVec = register_int_gauge_vec!(
+        "interchain_indexer_op_interop_expiry_held_items",
+        "OP interop provisional expiries waiting for the confirmed frontier",
+        &["bridge_id", "chain_id"],
+    )
+    .unwrap();
+
+    /// Due items checked, by `outcome`: `expired`, `rescheduled`, `dropped`,
+    /// `missing_entry`.
+    pub static ref OP_INTEROP_EXPIRY_CHECKS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "interchain_indexer_op_interop_expiry_checks_total",
+        "OP interop due expiry items checked, by outcome",
+        &["bridge_id", "chain_id", "outcome"],
+    )
+    .unwrap();
+
+    /// Held entries confirmed final.
+    pub static ref OP_INTEROP_EXPIRY_CONFIRMED_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "interchain_indexer_op_interop_expiry_confirmed_total",
+        "OP interop held provisional expiries confirmed final",
+        &["bridge_id", "chain_id"],
+    )
+    .unwrap();
+
+    /// The clock block the last expiry check selected by, `U` or `F'` after
+    /// its refresh; a tick skipped by a backoff or with no clock keeps the
+    /// last value. Compare with `sweep_frontier`.
+    pub static ref OP_INTEROP_EXPIRY_CLOCK_BLOCK: IntGaugeVec = register_int_gauge_vec!(
+        "interchain_indexer_op_interop_expiry_clock_block",
+        "OP interop expiry job clock block of the last check, per destination",
+        &["bridge_id", "chain_id"],
     )
     .unwrap();
 }

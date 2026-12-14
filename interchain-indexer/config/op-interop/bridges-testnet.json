@@ -1,7 +1,7 @@
 [
   {
     "bridge_id": 1004,
-    "name": "OP Interop (OP Sepolia/Unichain Sepolia)",
+    "name": "OP Interop (testnet)",
     "type": "op_interop",
     "indexer_type": "op_interop",
     "enabled": true,

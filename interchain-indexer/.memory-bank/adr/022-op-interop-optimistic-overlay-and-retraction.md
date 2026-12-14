@@ -118,6 +118,13 @@ The runtime (overlay loop, frontier, setting) is described below.
   5. `process_batch(Overlay)` under the reach lock.
 
   No persisted cursor; each height is read once per process lifetime.
+
+  *Amended 2026-12-14:*
+  - Step 2 resolves the `latest` **header** with
+    `eth_getBlockByNumber("latest", false)`, for the number and its block
+    time. The call count is the same (`resolve_latest_header`).
+  - Step 5 records the overlay's coverage run (`ChainProgress.overlay_run`,
+    `after_tick`) under the reach lock, after `process_batch` returns.
 - **Two progress values:** `confirmed_reach` (raised under its lock before a
   realtime batch writes) and `sweep_frontier` (raised by `range_processed`,
   after failures are recorded, also for empty ranges via
@@ -125,8 +132,16 @@ The runtime (overlay loop, frontier, setting) is described below.
   `reach ≥ frontier`. Why both: a sweep to the reach would retract in-flight
   legs, and an overlay apply below the reach could recreate an evicted
   message's entry.
+
+  *Amended 2026-12-14:* three values. The third is the overlay's coverage run
+  (`overlay_run`, from `start` to `end` with the block time of `end`), written
+  only by the chain's overlay under the reach lock and read by the expiry job.
+  It starts above the reach read under that lock.
 - **The overlay is not a scanner of record:** no checkpoint, no
   `indexer_failures`, errors counted and dropped.
+  *Amended 2026-12-14:* this holds for data. Its contiguous coverage now also
+  feeds the provisional expiry clock (ADR-023 decision 3). A process failure,
+  a log without a block number, or a start cuts the run.
 - **The setting:** `optimistic_overlay` (default `false`), the rollout lever
   for the frontend and the stats service.
   *Amended 2026-12-03:* removed; the overlay always runs, and a config that

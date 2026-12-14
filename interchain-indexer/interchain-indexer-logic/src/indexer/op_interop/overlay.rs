@@ -5,11 +5,16 @@
 //! runs the confirmation sweep. It is not a scanner of record: it writes no
 //! checkpoint and no failure row, and its errors are counted, never retried.
 
-use alloy::rpc::types::Log;
+use alloy::{
+    network::Ethereum,
+    providers::{DynProvider, Provider},
+    rpc::types::Log,
+};
+use anyhow::Context;
 
 use crate::{
     indexer::metrics::LOG_STREAM_HEAD_BLOCK,
-    log_stream::{HeadBlockTag, fetch_logs, is_get_logs_error_silent, resolve_head_block},
+    log_stream::{fetch_logs, is_get_logs_error_silent, resolve_head_block},
     secret::sanitize_transport_error,
 };
 
@@ -20,6 +25,91 @@ use super::{
     metrics::OP_INTEROP_OVERLAY_ERRORS_TOTAL,
     sweep::{SweepOutcome, sweep},
 };
+
+/// The overlay's current run of contiguous applied blocks (ADR-022, ADR-023).
+/// Every block in `start..=end` was applied by `process_batch(Overlay)`
+/// returning `Ok`; logs at or below the confirmed reach were left to the
+/// confirmed stream, and the run starts above that reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OverlayRun {
+    pub(super) start: u64,
+    pub(super) end: u64,
+    /// `ts(end)`, known only when `end` was the `latest` head of the tick that extended it.
+    pub(super) end_time: Option<chrono::NaiveDateTime>,
+}
+
+/// What step 6 of one tick applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AppliedTick {
+    /// `max(from, reach + 1)`, with the reach read under the lock in step 6.
+    pub(super) applied_from: u64,
+    pub(super) to: u64,
+    /// `Some(ts(head))` when `to == head`, else `None`.
+    pub(super) end_time: Option<chrono::NaiveDateTime>,
+    /// `process_batch` returned `Ok` (or there were no logs) and no fetched
+    /// log lacked a block number.
+    pub(super) clean: bool,
+}
+
+pub(super) fn after_tick(run: Option<OverlayRun>, tick: AppliedTick) -> Option<OverlayRun> {
+    if !tick.clean || tick.applied_from > tick.to {
+        return None; // a cut; the next good tick starts a new run above `to`
+    }
+    match run {
+        Some(run) if run.end.checked_add(1) == Some(tick.applied_from) => Some(OverlayRun {
+            start: run.start,
+            end: tick.to,
+            end_time: tick.end_time,
+        }),
+        _ => Some(OverlayRun {
+            start: tick.applied_from,
+            end: tick.to,
+            end_time: tick.end_time,
+        }),
+    }
+}
+
+/// `U` and `ts(U)` when the run joins the confirmed frontier: no block lies
+/// between `frontier` and the run, the run reaches above `frontier`, and
+/// `ts(run.end)` is known. `None` means "use the frontier".
+pub(super) fn coverage_clock(
+    frontier: u64,
+    run: Option<OverlayRun>,
+) -> Option<(u64, chrono::NaiveDateTime)> {
+    let run = run?;
+    (run.start <= frontier.saturating_add(1) && run.end > frontier)
+        .then_some(run.end)
+        .zip(run.end_time)
+}
+
+/// The minimal decode of a block, as `log_stream`'s `HeadBlock` does: a
+/// Lagoon block carries a transaction type alloy's types do not decode.
+#[derive(Debug, serde::Deserialize)]
+struct LatestHeader {
+    number: alloy::primitives::U64,
+    timestamp: alloy::primitives::U64,
+}
+
+/// `eth_getBlockByNumber("latest", false)`: the head number and its block time
+/// (naive UTC). `None` when the node answers `null`.
+async fn resolve_latest_header(
+    provider: &DynProvider<Ethereum>,
+) -> anyhow::Result<Option<(u64, chrono::NaiveDateTime)>> {
+    let block: Option<LatestHeader> = provider
+        .raw_request("eth_getBlockByNumber".into(), ("latest", false))
+        .await
+        .context("failed to fetch the latest block")?;
+    block
+        .map(|block| {
+            let secs = i64::try_from(block.timestamp.to::<u64>())
+                .context("latest block timestamp does not fit i64")?;
+            let time = chrono::DateTime::from_timestamp(secs, 0)
+                .with_context(|| format!("latest block timestamp {secs} is out of range"))?
+                .naive_utc();
+            Ok((block.number.to::<u64>(), time))
+        })
+        .transpose()
+}
 
 /// What survives between ticks of one chain's overlay. Not persisted: after
 /// a restart the first tick starts above the confirmation tag head.
@@ -89,12 +179,12 @@ pub(super) async fn tick(ctx: &RunContext, chain_id: i64, state: &mut OverlaySta
     }
 
     // 2. Latest.
-    let head = match resolve_head_block(provider, HeadBlockTag::Latest).await {
-        Ok(Some(head)) => {
+    let (head, head_time) = match resolve_latest_header(provider).await {
+        Ok(Some((head, head_time))) => {
             LOG_STREAM_HEAD_BLOCK
                 .with_label_values(&[&bridge_id.to_string(), &chain_id.to_string(), "latest"])
                 .set(head as f64);
-            head
+            (head, head_time)
         }
         Ok(None) => {
             tracing::debug!(bridge_id, chain_id, "the latest block is not available yet");
@@ -214,27 +304,45 @@ pub(super) async fn tick(ctx: &RunContext, chain_id: i64, state: &mut OverlaySta
 
     // 6. Process, under the reach lock: the confirmed stream raises the reach
     // before it writes, so a log at or below it is its own.
+    let missing_block = logs.iter().any(|log| log.block_number.is_none());
     {
         let reach = progress.confirmed_reach.lock().await;
+        let applied_from = from.max(reach.saturating_add(1));
         let logs: Vec<Log> = logs
             .into_iter()
             .filter(|log| log.block_number.is_some_and(|number| number > *reach))
             .collect();
         report.processed_logs = logs.len();
-        if !logs.is_empty()
-            && let Err(err) =
-                OpInteropIndexer::process_batch(ctx, chain_id, &logs, ReadMode::Overlay).await
-        {
-            tracing::warn!(
-                err = ?err.error,
-                bridge_id,
-                chain_id,
-                from,
-                to,
-                "overlay failed to process logs"
-            );
-            count_error(ctx, chain_id, "process");
-        }
+        let ok = if logs.is_empty() {
+            true
+        } else {
+            match OpInteropIndexer::process_batch(ctx, chain_id, &logs, ReadMode::Overlay).await {
+                Ok(_) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        err = ?err.error,
+                        bridge_id,
+                        chain_id,
+                        from,
+                        to,
+                        "overlay failed to process logs"
+                    );
+                    count_error(ctx, chain_id, "process");
+                    false
+                }
+            }
+        };
+        progress.update_overlay_run(|run| {
+            after_tick(
+                run,
+                AppliedTick {
+                    applied_from,
+                    to,
+                    end_time: (to == head).then_some(head_time),
+                    clean: ok && !missing_block,
+                },
+            )
+        });
     }
 
     // 7.
@@ -291,6 +399,13 @@ mod tests {
         mock.calls().iter().filter(|(m, _)| m == method).count()
     }
 
+    fn count_params(mock: &HeadMockService, method: &str, first_param: &str) -> usize {
+        mock.calls()
+            .iter()
+            .filter(|(m, params)| m == method && params[0] == first_param)
+            .count()
+    }
+
     fn empty() -> ScriptedLogs {
         ScriptedLogs::Logs(vec![])
     }
@@ -318,10 +433,12 @@ mod tests {
         let tag_calls: Vec<_> = mock
             .calls()
             .into_iter()
-            .filter(|(method, _)| method == "eth_getBlockByNumber")
+            .filter(|(method, params)| method == "eth_getBlockByNumber" && params[0] == "safe")
             .collect();
         assert_eq!(tag_calls.len(), 1);
         assert_eq!(tag_calls[0].1, json!(["safe", false]));
+        assert_eq!(count_params(&mock, "eth_getBlockByNumber", "latest"), 1);
+        assert_eq!(count(&mock, "eth_blockNumber"), 0);
         assert_eq!(report.read, Some((895_651, 895_750)));
         all_rows_have_state(&db, "provisional").await;
         assert!(
@@ -383,7 +500,7 @@ mod tests {
 
         assert_eq!(report.read, Some((895_761, 895_860)));
         assert_eq!(
-            count(&mock, "eth_getBlockByNumber"),
+            count_params(&mock, "eth_getBlockByNumber", "safe"),
             1,
             "the tag head is resolved once per start"
         );
@@ -437,6 +554,189 @@ mod tests {
                 .all(|row: &op_interop_events::Model| row.block_number != 895_701)
         );
         assert_eq!(state.next_from, Some(895_790));
+        assert_eq!(
+            ctx.progress[&DESTINATION]
+                .overlay_run()
+                .map(|run| (run.start, run.end)),
+            Some((895_702, 895_789)),
+            "the run starts above the reach raised during the fetch"
+        );
+    }
+
+    fn at(secs: i64) -> chrono::NaiveDateTime {
+        chrono::DateTime::from_timestamp(secs, 0)
+            .unwrap()
+            .naive_utc()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_overlay_records_the_head_time_only_at_the_head() {
+        let (_guard, db) = setup("op_overlay_run_head_time").await;
+        let mock = HeadMockService::new(895_800, vec![]).with_logs(vec![empty(), empty()]);
+        mock.set_block_timestamp(895_800, 1_700_000_000);
+        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock).await;
+        let mut state = OverlayState {
+            next_from: Some(895_690),
+        };
+
+        tick(&ctx, DESTINATION, &mut state).await;
+        assert_eq!(
+            ctx.progress[&DESTINATION].overlay_run(),
+            Some(OverlayRun {
+                start: 895_690,
+                end: 895_789,
+                end_time: None
+            })
+        );
+
+        tick(&ctx, DESTINATION, &mut state).await;
+        assert_eq!(
+            ctx.progress[&DESTINATION].overlay_run(),
+            Some(OverlayRun {
+                start: 895_690,
+                end: 895_800,
+                end_time: Some(at(1_700_000_000))
+            })
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_overlay_process_error_cuts_the_run() {
+        let (_guard, db) = setup("op_overlay_run_process_error").await;
+        // The second tick's script is exhausted: the mock's default dummy log
+        // has no transaction hash, so `process_batch` rejects it.
+        let mock = HeadMockService::new(895_800, vec![]).with_logs(vec![empty()]);
+        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock).await;
+        let mut state = OverlayState {
+            next_from: Some(895_690),
+        };
+
+        tick(&ctx, DESTINATION, &mut state).await;
+        assert!(ctx.progress[&DESTINATION].overlay_run().is_some());
+
+        tick(&ctx, DESTINATION, &mut state).await;
+        assert_eq!(ctx.progress[&DESTINATION].overlay_run(), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_overlay_log_without_block_number_cuts_the_run() {
+        let (_guard, db) = setup("op_overlay_run_missing_block").await;
+        let mut logs = relay_logs();
+        logs[0].block_number = None;
+        let mock = HeadMockService::new(895_800, vec![])
+            .with_logs(vec![empty(), ScriptedLogs::Logs(logs)]);
+        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock).await;
+        let mut state = OverlayState {
+            next_from: Some(895_690),
+        };
+
+        tick(&ctx, DESTINATION, &mut state).await;
+        assert!(ctx.progress[&DESTINATION].overlay_run().is_some());
+
+        tick(&ctx, DESTINATION, &mut state).await;
+        assert_eq!(ctx.progress[&DESTINATION].overlay_run(), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_overlay_head_error_leaves_the_run_unchanged() {
+        let (_guard, db) = setup("op_overlay_run_head_error").await;
+        let mock = HeadMockService::new(895_800, vec![]).with_logs(vec![empty()]);
+        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock).await;
+        let mut state = OverlayState {
+            next_from: Some(895_690),
+        };
+
+        tick(&ctx, DESTINATION, &mut state).await;
+        let before = ctx.progress[&DESTINATION].overlay_run();
+        assert!(before.is_some());
+
+        mock.set_latest_error(true);
+        let report = tick(&ctx, DESTINATION, &mut state).await;
+
+        assert_eq!(report.read, None);
+        assert_eq!(ctx.progress[&DESTINATION].overlay_run(), before);
+    }
+
+    fn run(start: u64, end: u64, end_time: Option<chrono::NaiveDateTime>) -> OverlayRun {
+        OverlayRun {
+            start,
+            end,
+            end_time,
+        }
+    }
+
+    #[test]
+    fn test_overlay_run_after_tick_table() {
+        let t = |applied_from, to, end_time, clean| AppliedTick {
+            applied_from,
+            to,
+            end_time,
+            clean,
+        };
+        // A first tick gives a new run.
+        assert_eq!(
+            after_tick(None, t(10, 20, None, true)),
+            Some(run(10, 20, None))
+        );
+        // A contiguous tick extends it, taking the tick's end time.
+        assert_eq!(
+            after_tick(Some(run(10, 20, None)), t(21, 30, Some(at(5)), true)),
+            Some(run(10, 30, Some(at(5))))
+        );
+        // The extension drops a stale end time when the tick has none.
+        assert_eq!(
+            after_tick(Some(run(10, 20, Some(at(1))),), t(21, 30, None, true)),
+            Some(run(10, 30, None))
+        );
+        // A gap starts a new run.
+        assert_eq!(
+            after_tick(Some(run(10, 20, None)), t(25, 30, None, true)),
+            Some(run(25, 30, None))
+        );
+        // Nothing applied: a cut.
+        assert_eq!(
+            after_tick(Some(run(10, 20, None)), t(31, 30, None, true)),
+            None
+        );
+        // Not clean: a cut.
+        assert_eq!(
+            after_tick(Some(run(10, 20, None)), t(21, 30, None, false)),
+            None
+        );
+        assert_eq!(after_tick(None, t(10, 20, None, false)), None);
+        // No overflow at the top of the range.
+        assert_eq!(
+            after_tick(
+                Some(run(10, u64::MAX, None)),
+                t(u64::MAX, u64::MAX, None, true)
+            ),
+            Some(run(u64::MAX, u64::MAX, None))
+        );
+    }
+
+    #[test]
+    fn test_overlay_coverage_clock_cases() {
+        let time = Some(at(7));
+        assert_eq!(
+            coverage_clock(100, Some(run(101, 150, time))),
+            Some((150, at(7)))
+        );
+        assert_eq!(
+            coverage_clock(100, Some(run(90, 150, time))),
+            Some((150, at(7)))
+        );
+        assert_eq!(coverage_clock(100, Some(run(102, 150, time))), None);
+        assert_eq!(coverage_clock(100, Some(run(90, 100, time))), None);
+        assert_eq!(coverage_clock(100, Some(run(90, 150, None))), None);
+        assert_eq!(coverage_clock(100, None), None);
+        assert_eq!(
+            coverage_clock(u64::MAX, Some(run(90, u64::MAX, time))),
+            None
+        );
     }
 
     #[tokio::test]

@@ -17,11 +17,11 @@ Every block below stands alone. Copy a chain block to add that chain, a bridge b
 | --- | --- | --- | --- |
 | `1001` | AMB/Omnibridge | `amb` / `amb` | 4 |
 | `1003` | xDai Bridge (testnet) | `xdai` / `xdai` | 3 |
-| `1004` | OP Interop (OP Sepolia/Unichain Sepolia) | `op_interop` / `op_interop` | 8 |
+| `1004` | OP Interop (testnet) | `op_interop` / `op_interop` | 8 |
 
 | Cluster | `home_chain_id` | `bridge_ids` | Defined in |
 | --- | --- | --- | --- |
-| `sepolia` | `11155111` | all | `clusters.json` |
+| `sepolia` | `11155111` | `1001`, `1003` | `clusters.json` |
 | `chiado` | `10200` | `1001`, `1003` | `clusters.json` |
 | `op-sepolia` | `11155420` | `1004` | `clusters.json` |
 | `unichain-sepolia` | `1301` | `1004` | `clusters.json` |
@@ -286,7 +286,7 @@ INTERCHAIN_INDEXER_BRIDGES__1003__CONTRACTS__10200__0xccA0Dc2A058884e62082312F09
 
 </details>
 
-### Bridge `1004` — OP Interop (OP Sepolia/Unichain Sepolia)
+### Bridge `1004` — OP Interop (testnet)
 
 OP Stack native interop between OP Sepolia and Unichain Sepolia, read from the
 `0x42…` predeploys; the events are pinned in code, so there is no `ABI`
@@ -301,7 +301,7 @@ the field-by-field contract blocks below rather than re-supplying the whole
 bridge as JSON.
 
 ```bash
-INTERCHAIN_INDEXER_BRIDGES__1004__NAME='OP Interop (OP Sepolia/Unichain Sepolia)'
+INTERCHAIN_INDEXER_BRIDGES__1004__NAME='OP Interop (testnet)'
 INTERCHAIN_INDEXER_BRIDGES__1004__TYPE=op_interop
 INTERCHAIN_INDEXER_BRIDGES__1004__INDEXER_TYPE=op_interop
 INTERCHAIN_INDEXER_BRIDGES__1004__ENABLED=true
@@ -368,16 +368,21 @@ startup checks: [`config/ENVs.md`](../ENVs.md#clusters). No cluster below sets
 
 ### Cluster `sepolia`
 
+Limited to bridges `1001` and `1003`, like `chiado`. Without `bridge_ids` its
+bridge and chain directories would also list bridge `1004`, OP Sepolia and
+Unichain Sepolia, although no message of that bridge touches Sepolia.
+
 One variable:
 
 ```bash
-INTERCHAIN_INDEXER_CLUSTERS__SEPOLIA='{"home_chain_id":11155111}'
+INTERCHAIN_INDEXER_CLUSTERS__SEPOLIA='{"home_chain_id":11155111,"bridge_ids":[1001,1003]}'
 ```
 
 Field by field:
 
 ```bash
 INTERCHAIN_INDEXER_CLUSTERS__SEPOLIA__HOME_CHAIN_ID=11155111
+INTERCHAIN_INDEXER_CLUSTERS__SEPOLIA__BRIDGE_IDS='[1001,1003]'
 ```
 
 ### Cluster `chiado`
@@ -414,12 +419,6 @@ One variable per cluster (no shell):
 INTERCHAIN_INDEXER_CLUSTERS__OP-SEPOLIA='{"home_chain_id":11155420,"bridge_ids":[1004]}'
 INTERCHAIN_INDEXER_CLUSTERS__UNICHAIN-SEPOLIA='{"home_chain_id":1301,"bridge_ids":[1004]}'
 ```
-
-The `sepolia` cluster sets no `bridge_ids`, so its bridge and chain
-directories also list bridge `1004`, OP Sepolia and Unichain Sepolia, although
-no message of that bridge touches Sepolia (its message lists stay filtered by
-`home_chain_id`). The `ethereum` cluster of `config/full-mainnet` lists
-Avalanche ICTT the same way.
 
 ### Cluster `multichain`
 

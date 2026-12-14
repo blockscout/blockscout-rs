@@ -68,6 +68,9 @@ still sets it fails at startup (`deny_unknown_fields`). Why:
 The overlay read above the tag is no longer optional either: it always runs
 (ADR-022, amendment 2026-12-03).
 
+*Amended 2026-12-14:* the overlay's coverage also drives a provisional
+`expired`, which the confirmed frontier confirms (ADR-023 decision 3).
+
 ### 2. Fetch logs only
 
 No receipts and no block headers. Block hash and block timestamp come from the

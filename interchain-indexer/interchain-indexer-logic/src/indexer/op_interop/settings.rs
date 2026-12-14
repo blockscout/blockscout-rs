@@ -24,7 +24,15 @@ pub struct OpInteropIndexerSettings {
     #[serde(default = "default_expiry_window")]
     #[serde_as(as = "serde_with::DurationSeconds<u64>")]
     pub expiry_window_secs: Duration,
-    /// How often the expiry job runs.
+    /// The expiry job's slow cadence. The job ticks every `pull_interval_ms`.
+    /// This interval is:
+    /// - the longest it reuses the destination's confirmed-frontier block
+    ///   time while it needs it;
+    /// - its backoff after a failed step;
+    /// - how far, in chain time, it pushes back a message that cannot expire
+    ///   yet for a reason other than the clock.
+    ///
+    /// A closed catch-up gate is re-checked after 5 ticks.
     #[serde(default = "default_expiry_check_interval")]
     #[serde_as(as = "serde_with::DurationSeconds<u64>")]
     pub expiry_check_interval_secs: Duration,
