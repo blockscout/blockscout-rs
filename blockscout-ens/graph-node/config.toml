@@ -32,12 +32,6 @@ provider = [
 ]
 shard = "primary"
 
-[chains.mode-sepolia]
-provider = [
-    { label = "mode-sepolia", url = "https://sepolia.mode.network", features = [] }
-]
-shard = "primary"
-
 [chains.shibarium]
 provider = [
     { label = "shibarium", url = "https://www.shibrpc.com", features = [] }
@@ -80,11 +74,6 @@ provider = [
 ]
 shard = "primary"
 
-[chains.mint-mainnet]
-provider = [
-    { label = "mint-mainnet", url = "https://rpc.mintchain.io", features = [] }
-]
-shard = "primary"
 [chains.morph-mainnet]
 provider = [
     { label = "morph-mainnet", url = "https://rpc.morphl2.io", features = [] }

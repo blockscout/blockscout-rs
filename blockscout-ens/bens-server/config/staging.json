@@ -7,7 +7,7 @@
           "url": "https://eth-sepolia.k8s-dev.blockscout.com"
         },
         "use_protocols": [
-          "ens", "genome", "mode"
+          "ens", "genome"
         ]
       },
       "11155420": {
@@ -21,11 +21,6 @@
       "10200": {
         "blockscout": {
           "url": "https://gnosis-chiado.blockscout.com"
-        }
-      },
-      "919": {
-        "blockscout": {
-          "url": "https://sepolia.explorer.mode.network"
         }
       }
     },
@@ -66,24 +61,6 @@
           "description": "GNO Domains Connecting gnosis chain",
           "icon_url": "https://i.imgur.com/xlDoPfF.png",
           "docs_url": "https://genomedomains.com/"
-        }
-      },
-      "mode": {
-        "tld_list": ["mode"],
-        "network_id": 919,
-        "subgraph_name": "mode-subgraph",
-        "address_resolve_technique": "reverse_registry",
-        "specific": {
-          "type": "ens_like",
-          "native_token_contract": "0xCa3a57e014937C29526De98e4A8A334a7D04792b",
-          "empty_label_hash": "0xea1eb1136f380e6643b69866632ce3b493100790c9c84416f2769d996a1c38b1"
-        },
-        "meta": {
-          "short_name": "MNS",
-          "title": "Mode Name Service",
-          "description": "Mode Name Service (MNS) is a decentralized naming service, which allows users to have a readable domain name for their addresses.",
-          "icon_url": "https://i.imgur.com/6QXp70g.png",
-          "docs_url": "https://docs.modedomains.xyz/"
         }
       }
     }
