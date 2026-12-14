@@ -9,7 +9,7 @@ use crate::{
         self,
         offchain::{
             offchain_resolution_to_resolve_result, reader_from_protocol,
-            DomainInfoFromOffchainResolution, Reader, ResolveResult,
+            DomainInfoFromOffchainResolution, OffchainResolution, Reader, ResolveResult,
         },
         ResolverInSubgraph,
     },
@@ -23,12 +23,16 @@ pub async fn maybe_offchain_resolution(
     name: &DomainNameOnProtocol<'_>,
     d3: &D3ConnectProtocol,
     address_resolve_technique: &AddressResolveTechnique,
-) -> Option<ResolveResult> {
+) -> OffchainResolution {
     metrics::D3_OFFCHAIN_RESOLVE_ATTEMPTS.inc();
+    // D3 has no confirmed negative: a zero address is saved as the answer.
+    // Its saved rows are never dropped, because graph-node indexes D3
+    // addresses straight into `domain`, so they cannot be restored from
+    // the resolver.
     match resolve_d3_name(db, name, d3, address_resolve_technique).await {
         Ok(result) => {
             metrics::D3_OFFCHAIN_RESOLVE_SUCCESS.inc();
-            Some(result)
+            OffchainResolution::Resolved(Box::new(result))
         }
         Err(err) => {
             tracing::error!(
@@ -36,7 +40,7 @@ pub async fn maybe_offchain_resolution(
                 error = err.to_string(),
                 "failed to resolve d3 name"
             );
-            None
+            OffchainResolution::Unknown
         }
     }
 }
@@ -51,20 +55,15 @@ async fn resolve_d3_name(
 
     let default_resolver = d3.resolver_contract;
 
-    let (resolver_address, maybe_existing_domain_vid) =
-        match subgraph::sql::get_domain(db, name, true).await? {
-            Some(detailed_domain) => {
-                let domain = Domain::from(detailed_domain);
-                let resolver = domain
-                    .resolver
-                    .as_ref()
-                    .and_then(|r| ResolverInSubgraph::from_str(r).ok())
-                    .map(|r| r.resolver_address)
-                    .unwrap_or(default_resolver);
-                (resolver, Some(domain.vid))
-            }
-            None => (default_resolver, None),
-        };
+    let resolver_address = match subgraph::sql::get_domain(db, name, true).await? {
+        Some(detailed_domain) => Domain::from(detailed_domain)
+            .resolver
+            .as_ref()
+            .and_then(|r| ResolverInSubgraph::from_str(r).ok())
+            .map(|r| r.resolver_address)
+            .unwrap_or(default_resolver),
+        None => default_resolver,
+    };
 
     let offchain_resolution = get_offchain_resolution(
         &reader,
@@ -75,9 +74,10 @@ async fn resolve_d3_name(
     )
     .await?;
     tracing::debug!(data =? offchain_resolution, "fetched offchain resolution");
-    let creation_domain =
-        offchain_resolution_to_resolve_result(name, offchain_resolution, maybe_existing_domain_vid);
-    Ok(creation_domain)
+    Ok(offchain_resolution_to_resolve_result(
+        name,
+        offchain_resolution,
+    ))
 }
 
 async fn get_offchain_resolution(

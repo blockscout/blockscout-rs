@@ -20,6 +20,19 @@ pub struct DomainInfoFromOffchainResolution {
     pub addr_to_name: Option<String>,
 }
 
+/// Outcome of one offchain resolution of a name.
+#[derive(Debug, Clone)]
+pub enum OffchainResolution {
+    /// The name resolves: save the answer.
+    Resolved(Box<ResolveResult>),
+    /// Confirmed negative: no resolver serves the name, or its resolver
+    /// returns no address. An answer saved earlier is dropped.
+    NotFound,
+    /// Nothing is confirmed: the resolution failed (RPC, gateway or database
+    /// error) or the protocol has none. An answer saved earlier stays.
+    Unknown,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ResolveResult {
     pub domain: CreationDomain,
@@ -29,7 +42,6 @@ pub struct ResolveResult {
 pub fn offchain_resolution_to_resolve_result(
     from_user: &DomainNameOnProtocol<'_>,
     ccip_read_info: DomainInfoFromOffchainResolution,
-    maybe_existing_domain_vid: Option<i64>,
 ) -> ResolveResult {
     let parent = from_user.inner.iter_parents_with_self().nth(1);
     let resolver =
@@ -39,7 +51,6 @@ pub fn offchain_resolution_to_resolve_result(
     let resolved_address =
         non_zero_address(ccip_read_info.addr).map(|a| a.to_string().to_lowercase());
     let domain = CreationDomain {
-        vid: maybe_existing_domain_vid,
         id: ccip_read_info.id.clone(),
         name: Some(ccip_read_info.name.clone()),
         label_name: Some(from_user.inner.label_name().to_string()),
