@@ -138,8 +138,9 @@ lazy_static! {
     /// A provisional OP interop `expired` overturned by a valid relay (one at
     /// or before the deadline) read after it: the named rare cases of a replaced
     /// unsafe destination block, a pool node on another fork, or an endpoint
-    /// that clamps `eth_getLogs`. `chain_id` is the destination. Counted once,
-    /// by the completing consolidation. Zero is the expected value.
+    /// that clamps `eth_getLogs`. `chain_id` is the destination. Counted by the
+    /// completing consolidation, so a maintenance commit that fails and is
+    /// retried counts it again. Zero is the expected value.
     pub static ref OP_INTEROP_EXPIRY_REVOKED_TOTAL: IntCounterVec = register_int_counter_vec!(
         "interchain_indexer_op_interop_expiry_revoked_total",
         "OP interop provisional expiries overturned by a valid relay",
@@ -192,8 +193,9 @@ lazy_static! {
     )
     .unwrap();
 
-    /// The clock block of the last expiry check, `U` or `F'`. Compare with
-    /// `sweep_frontier`.
+    /// The clock block the last expiry check selected by, `U` or `F'` after
+    /// its refresh; a tick skipped by a backoff or with no clock keeps the
+    /// last value. Compare with `sweep_frontier`.
     pub static ref OP_INTEROP_EXPIRY_CLOCK_BLOCK: IntGaugeVec = register_int_gauge_vec!(
         "interchain_indexer_op_interop_expiry_clock_block",
         "OP interop expiry job clock block of the last check, per destination",

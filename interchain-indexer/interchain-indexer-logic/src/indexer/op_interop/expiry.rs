@@ -548,14 +548,6 @@ pub(super) async fn check_destination(
     OP_INTEROP_EXPIRY_HELD_ITEMS
         .with_label_values(&label_refs)
         .set(i64::try_from(held_count).unwrap_or(i64::MAX));
-    if let Some(block) = coverage
-        .map(|(block, _)| block)
-        .or(state.frontier.map(|cached| cached.block))
-    {
-        OP_INTEROP_EXPIRY_CLOCK_BLOCK
-            .with_label_values(&label_refs)
-            .set(i64::try_from(block).unwrap_or(i64::MAX));
-    }
     if frontier == 0 || state.backoff_until.is_some_and(|until| until > now) {
         return Ok(DestinationOutcome::Gated);
     }
@@ -616,6 +608,11 @@ pub(super) async fn check_destination(
             );
         }
     };
+    // The clock this check selects by, after the `F'` refresh: a tick skipped
+    // by a backoff or with no clock keeps the last value.
+    OP_INTEROP_EXPIRY_CLOCK_BLOCK
+        .with_label_values(&label_refs)
+        .set(i64::try_from(clock_block).unwrap_or(i64::MAX));
     let due = ctx.expiry.take(d, Slot::Due, clock_time, batch);
     let held = state.frontier.map_or_else(Vec::new, |cached| {
         ctx.expiry.take(d, Slot::Held, cached.time, batch)
