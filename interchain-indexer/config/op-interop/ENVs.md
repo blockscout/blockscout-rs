@@ -466,7 +466,7 @@ INTERCHAIN_INDEXER_BRIDGES__2006__CONTRACTS__420130024__0x4200000000000000000000
 
 | Bridge | Name | `type` / `indexer_type` | Contracts |
 | --- | --- | --- | --- |
-| `1004` | OP Interop (OP Sepolia/Unichain Sepolia) | `op_interop` / `op_interop` | 8 |
+| `1004` | OP Interop (testnet) | `op_interop` / `op_interop` | 8 |
 
 The superchain-registry (`superchain/configs/sepolia/op.toml`,
 `unichain.toml`) gives both chains `lagoon_time` `1796918401` (2026-12-10
@@ -566,13 +566,13 @@ INTERCHAIN_INDEXER_CHAINS__1301__RPCS__PUBLIC__MAX_RPS=5
 
 ### Bridges
 
-#### Bridge `1004` — OP Interop (OP Sepolia/Unichain Sepolia)
+#### Bridge `1004` — OP Interop (testnet)
 
 As for bridge `2004`, prefer the field-by-field contract blocks for a pinpoint
 change once the bridge exists.
 
 ```bash
-INTERCHAIN_INDEXER_BRIDGES__1004__NAME='OP Interop (OP Sepolia/Unichain Sepolia)'
+INTERCHAIN_INDEXER_BRIDGES__1004__NAME='OP Interop (testnet)'
 INTERCHAIN_INDEXER_BRIDGES__1004__TYPE=op_interop
 INTERCHAIN_INDEXER_BRIDGES__1004__INDEXER_TYPE=op_interop
 INTERCHAIN_INDEXER_BRIDGES__1004__ENABLED=true

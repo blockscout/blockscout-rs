@@ -7,11 +7,11 @@ This file doubles as the shared reference for the whole `config/` tree: grammar,
 | Set | Contents | Document |
 | --- | --- | --- |
 | `config/full-mainnet` | AMB/Omnibridge + Avalanche ICTT on C-Chain, mainnet (subnets added per deployment); clusters `ethereum`, `gnosis`, `multichain` | [ENVs.md](full-mainnet/ENVs.md) |
-| `config/full-testnet` | AMB/Omnibridge + xDai bridge, testnet; clusters `sepolia`, `chiado`, `multichain` | [ENVs.md](full-testnet/ENVs.md) |
+| `config/full-testnet` | AMB/Omnibridge + xDai bridge + OP interop (OP Sepolia / Unichain Sepolia), testnet; clusters `sepolia`, `chiado`, `op-sepolia`, `unichain-sepolia`, `multichain` | [ENVs.md](full-testnet/ENVs.md) |
 | `config/omnibridge` | AMB/Omnibridge only, mainnet + testnet | [ENVs.md](omnibridge/ENVs.md) |
 | `config/avalanche` | Avalanche ICM/ICTT only: C-Chain, NUMINE, Henesys | [ENVs.md](avalanche/ENVs.md) |
 | `config/xdai` | xDai bridge only, mainnet + testnet | [ENVs.md](xdai/ENVs.md) |
-| `config/op-interop` | OP Stack native interop only: OP Labs `sepolia-devnet-4` / `sepolia-devnet-5`, `interop-demo-0` / `interop-demo-1` and staging `op-int-0` / `uni-int-0` | [ENVs.md](op-interop/ENVs.md) |
+| `config/op-interop` | OP Stack native interop only: OP Labs `sepolia-devnet-4` / `sepolia-devnet-5`, `interop-demo-0` / `interop-demo-1`, staging `op-int-0` / `uni-int-0` and testnet OP Sepolia / Unichain Sepolia | [ENVs.md](op-interop/ENVs.md) |
 
 ## Prefixes and grammar
 
