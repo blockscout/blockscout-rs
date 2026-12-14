@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n    select\n        s.name as \"subgraph_name!\",\n        ds.name as \"schema_name!\",\n        c.net_version::BIGINT as \"net_version!\"\n    from subgraphs.subgraph s\n    join subgraphs.subgraph_version sv on sv.subgraph = s.id\n    join public.deployment_schemas ds on sv.deployment = ds.subgraph\n    join public.chains c on ds.network = c.name\n    order by ds.created_at\n    ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "subgraph_name!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "schema_name!",
+        "type_info": "Varchar"
+      },
+      {
+        "ordinal": 2,
+        "name": "net_version!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "d5aeea5b1af84b890fd91b2169ba79851d22af5d04f8e0967fe70c7f3c451a41"
+}

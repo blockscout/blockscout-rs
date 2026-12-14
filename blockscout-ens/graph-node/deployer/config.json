@@ -97,7 +97,7 @@
     },
     "arb": {
       "subgraph_path": "../subgraphs/arb-subgraph",
-      "subgraph_name": "arb-subgraph",
+      "subgraph_name": "arb-subgraph-v2",
       "network": "arb-mainnet"
     },
     "taiko": {
