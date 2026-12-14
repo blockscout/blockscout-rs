@@ -85,6 +85,16 @@ Events are skipped when they fail either filter:
 
 **Mitigation:** If a chain/bridge pair is known to produce only filtered events, consider removing it from the bridge's contract config rather than relying on runtime filtering to discard everything.
 
+**It also closes the OP interop expiry gate.** The expiry job acts for a
+destination only when its `catchup_complete` is true (ADR-023 decision 3).
+`CatchupProgress` reads `false` while the stored `realtime_cursor` is below
+`start_block`. A destination that has recorded no indexed event since
+`start_block` keeps `realtime_cursor = 0`, so no message to it expires, however
+far its realtime stream has read. That chain needs no outgoing send or relay of
+its own. A fresh local stand (supersim) shows this; a chain with live traffic
+does not. One event on the destination opens the gate for good; the overdue
+messages then expire on the next tick.
+
 ---
 
 ## AMB Source and Destination Events Can Arrive Out of Order
