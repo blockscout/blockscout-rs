@@ -57,14 +57,6 @@
         ],
         "rpc_url": "https://puppynet.shibrpc.com"
       },
-      "185": {
-        "blockscout": {
-          "url": "https://explorer.mintchain.io/"
-        },
-        "use_protocols": [
-          "mint"
-        ]
-      },
       "690": {
         "blockscout": {
           "url": "https://explorer.redstone.xyz/"
@@ -139,28 +131,12 @@
         ],
         "rpc_url": "https://rpc.apechain.com"
       },
-      "34443": {
-        "blockscout": {
-          "url": "https://explorer.mode.network"
-        },
-        "use_protocols": [
-          "mode"
-        ]
-      },
-      "919": {
-        "blockscout": {
-          "url": "https://sepolia.explorer.mode.network"
-        },
-        "use_protocols": [
-          "mode-sepolia"
-        ]
-      },
       "1890": {
         "blockscout": {
           "url": "https://phoenix.lightlink.io"
         },
         "use_protocols": [
-          "lightlink"
+          "ens"
         ]
       },
       "11155420": {
@@ -411,64 +387,6 @@
           "docs_url": "https://dev.rootstock.io/rif/rns/"
         }
       },
-      "mode": {
-        "tld_list": [
-          "mode"
-        ],
-        "network_id": 34443,
-        "subgraph_name": "mode-subgraph",
-        "address_resolve_technique": "reverse_registry",
-        "specific": {
-          "type": "ens_like",
-          "native_token_contract": "0x2ad86eeec513ac16804bb05310214c3fd496835b",
-          "empty_label_hash": "0x2fd69f9e5bec9de9ebf3468dafc549eca0bc7d17dfbc09869c2cfc3997d5d038"
-        },
-        "meta": {
-          "short_name": "MNS",
-          "title": "Mode Name Service",
-          "description": "Mode Name Service (MNS) is a decentralized naming service, which allows users to have a readable domain name for their addresses.",
-          "icon_url": "https://i.imgur.com/6QXp70g.png",
-          "docs_url": "https://docs.modedomains.xyz/"
-        }
-      },
-      "mode-sepolia": {
-        "tld_list": ["mode"],
-        "network_id": 919,
-        "subgraph_name": "mode-sepolia-subgraph",
-        "address_resolve_technique": "reverse_registry",
-        "specific": {
-          "type": "ens_like",
-          "native_token_contract": "0xCa3a57e014937C29526De98e4A8A334a7D04792b",
-          "empty_label_hash": "0xea1eb1136f380e6643b69866632ce3b493100790c9c84416f2769d996a1c38b1"
-        },
-        "meta": {
-          "short_name": "MNS (Testnet)",
-          "title": "Mode Name Service (Testnet)",
-          "description": "Mode Name Service (MNS) is a decentralized naming service, which allows users to have a readable domain name for their addresses.",
-          "icon_url": "https://i.imgur.com/6QXp70g.png",
-          "docs_url": "https://docs.modedomains.xyz/"
-        }
-      },
-      "lightlink": {
-        "tld_list": [
-          "ll"
-        ],
-        "network_id": 1890,
-        "subgraph_name": "lightlink-subgraph",
-        "address_resolve_technique": "reverse_registry",
-        "specific": {
-          "type": "ens_like",
-          "native_token_contract": "0x5183ba1dee9770760360533cf00b9d8e26495927",
-          "empty_label_hash": "0xd00bb4a08bb99b28b4c1d80951b62b654e4d2688242da2d2c7f98ed6c9caaaad"
-        },
-        "meta": {
-          "short_name": "LNS",
-          "title": "LightLink Name Service",
-          "description": "LightLink Name Service (LNS) is a decentralized naming service, which allows users to have a readable domain name for their addresses.",
-          "icon_url": "https://i.imgur.com/GvsaOIH.png",
-          "docs_url": "https://space.id/tld/9"
-        }
-      },
       "d3-connect-shib": {
         "tld_list": ["shib"],
         "network_id": 109,
@@ -593,17 +511,6 @@
           "description": "SPACE ID is a universal domain name and identity platform",
           "icon_url": "https://i.imgur.com/yYc2C6V.png",
           "docs_url": "https://docs.space.id/"
-        }
-      },
-      "mint": {
-        "tld_list": ["mint"],
-        "network_id": 185,
-        "subgraph_name": "mint-subgraph",
-        "address_resolve_technique": "reverse_registry",
-        "specific": {
-          "type": "ens_like",
-          "native_token_contract": "0x5c6cb93b1fc4e0a1274d07852cbd7ebd201b6593",
-          "empty_label_hash": "0x3f3fcc15032dacacd8a3864982ab4207e1f7bc7a882d8a98b48f9ac6dd2084cb"
         }
       },
       "morph": {

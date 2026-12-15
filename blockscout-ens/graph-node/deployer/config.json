@@ -30,21 +30,6 @@
         "subgraph_name": "rns-testnet-subgraph",
         "network": "rootstock-testnet"
     },
-    "mode": {
-        "subgraph_path": "../subgraphs/mode-subgraph",
-        "subgraph_name": "mode-subgraph",
-        "network": "mode-mainnet"
-    },
-    "mode-sepolia": {
-        "subgraph_path": "../subgraphs/mode-subgraph",
-        "subgraph_name": "mode-sepolia-subgraph",
-        "network": "mode-sepolia"
-    },
-    "lightlink": {
-        "subgraph_path": "../subgraphs/lightlink-subgraph",
-        "subgraph_name": "lightlink-subgraph",
-        "network": "lightlink-phoenix"
-    },
     "d3-connect-shib": {
         "subgraph_path": "../subgraphs/d3-connect-subgraph",
         "subgraph_name": "d3-connect-shib-subgraph",
@@ -79,11 +64,6 @@
       "subgraph_path": "../subgraphs/zeta-subgraph",
       "subgraph_name": "zeta-subgraph",
       "network": "zeta-mainnet"
-    },
-    "mint": {
-      "subgraph_path": "../subgraphs/mint-subgraph",
-      "subgraph_name": "mint-subgraph",
-      "network": "mint-mainnet"
     },
     "morph": {
       "subgraph_path": "../subgraphs/morph-subgraph",
