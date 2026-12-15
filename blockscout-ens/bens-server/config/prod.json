@@ -131,14 +131,6 @@
         ],
         "rpc_url": "https://rpc.apechain.com"
       },
-      "1890": {
-        "blockscout": {
-          "url": "https://phoenix.lightlink.io"
-        },
-        "use_protocols": [
-          "lightlink"
-        ]
-      },
       "11155420": {
         "blockscout": {
           "url": "https://optimism-sepolia.blockscout.com/"
@@ -385,26 +377,6 @@
           "description": "Rootstock Name Service (RNS) is a decentralized naming service, which allows users to have a readable domain name for their addresses.",
           "icon_url": "https://i.imgur.com/o0MATMs.png",
           "docs_url": "https://dev.rootstock.io/rif/rns/"
-        }
-      },
-      "lightlink": {
-        "tld_list": [
-          "ll"
-        ],
-        "network_id": 1890,
-        "subgraph_name": "lightlink-subgraph",
-        "address_resolve_technique": "reverse_registry",
-        "specific": {
-          "type": "ens_like",
-          "native_token_contract": "0x5183ba1dee9770760360533cf00b9d8e26495927",
-          "empty_label_hash": "0xd00bb4a08bb99b28b4c1d80951b62b654e4d2688242da2d2c7f98ed6c9caaaad"
-        },
-        "meta": {
-          "short_name": "LNS",
-          "title": "LightLink Name Service",
-          "description": "LightLink Name Service (LNS) is a decentralized naming service, which allows users to have a readable domain name for their addresses.",
-          "icon_url": "https://i.imgur.com/GvsaOIH.png",
-          "docs_url": "https://space.id/tld/9"
         }
       },
       "d3-connect-shib": {
