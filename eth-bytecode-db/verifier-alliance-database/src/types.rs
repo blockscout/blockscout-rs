@@ -118,6 +118,8 @@ impl RetrieveContractDeployment {
 pub enum CompiledContractCompiler {
     Solc,
     Vyper,
+    /// [Solar](https://github.com/paradigmxyz/solar), an alternative Solidity compiler.
+    Solar,
 }
 
 #[derive(Clone, Debug, strum::Display, strum::EnumString, PartialEq, Eq, Hash)]
@@ -172,4 +174,22 @@ pub struct RetrievedVerifiedContract {
     pub updated_at: DateTimeWithTimeZone,
     pub created_by: String,
     pub updated_by: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn compiled_contract_compiler_round_trips() {
+        for (compiler, name) in [
+            (CompiledContractCompiler::Solc, "solc"),
+            (CompiledContractCompiler::Vyper, "vyper"),
+            (CompiledContractCompiler::Solar, "solar"),
+        ] {
+            assert_eq!(compiler.to_string(), name);
+            assert_eq!(CompiledContractCompiler::from_str(name).unwrap(), compiler);
+        }
+    }
 }

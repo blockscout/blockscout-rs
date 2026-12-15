@@ -337,7 +337,7 @@ impl TryFrom<DatabaseReadySource> for verifier_alliance_database::CompiledContra
     fn try_from(source: DatabaseReadySource) -> Result<Self, Self::Error> {
         let (compiler, language) = match source.source_type {
             SourceType::Solidity => (
-                CompiledContractCompiler::Solc,
+                solidity_compiler(&source.compiler_version),
                 CompiledContractLanguage::Solidity,
             ),
             SourceType::Vyper => (
@@ -345,7 +345,7 @@ impl TryFrom<DatabaseReadySource> for verifier_alliance_database::CompiledContra
                 CompiledContractLanguage::Vyper,
             ),
             SourceType::Yul => (
-                CompiledContractCompiler::Solc,
+                solidity_compiler(&source.compiler_version),
                 CompiledContractLanguage::Yul,
             ),
             SourceType::Geas => unreachable!("we don't store geas contracts inside database"),
@@ -380,6 +380,17 @@ impl TryFrom<DatabaseReadySource> for verifier_alliance_database::CompiledContra
             runtime_code_artifacts: serde_json::from_value(runtime_code_artifacts)
                 .context("deserializing runtime_code_artifacts")?,
         })
+    }
+}
+
+/// The verifier verifies Solar contracts as Solidity ones and identifies them by the version,
+/// which it always returns in the solc-compatible form Solar writes into metadata:
+/// `v0.8.38+commit.e7a91fc7.solar.0.3.0`.
+fn solidity_compiler(compiler_version: &str) -> CompiledContractCompiler {
+    if compiler_version.contains(".solar.") {
+        CompiledContractCompiler::Solar
+    } else {
+        CompiledContractCompiler::Solc
     }
 }
 
@@ -857,5 +868,30 @@ impl From<VerificationType> for sea_orm_active_enums::VerificationType {
             }
             VerificationType::StandardJson => sea_orm_active_enums::VerificationType::StandardJson,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solidity_compiler_detects_solar() {
+        assert_eq!(
+            solidity_compiler("v0.8.38+commit.e7a91fc7.solar.0.3.0"),
+            CompiledContractCompiler::Solar
+        );
+        assert_eq!(
+            solidity_compiler("v0.8.38+commit.e7a91fc7.solar.0.4.0-rc.1"),
+            CompiledContractCompiler::Solar
+        );
+        assert_eq!(
+            solidity_compiler("v0.8.30+commit.73712a01"),
+            CompiledContractCompiler::Solc
+        );
+        assert_eq!(
+            solidity_compiler("v0.8.31-nightly.2025.11.12+commit.1b8a8f0e"),
+            CompiledContractCompiler::Solc
+        );
     }
 }
