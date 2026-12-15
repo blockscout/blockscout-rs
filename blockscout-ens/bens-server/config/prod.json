@@ -131,6 +131,14 @@
         ],
         "rpc_url": "https://rpc.apechain.com"
       },
+      "1890": {
+        "blockscout": {
+          "url": "https://phoenix.lightlink.io"
+        },
+        "use_protocols": [
+          "ens"
+        ]
+      },
       "11155420": {
         "blockscout": {
           "url": "https://optimism-sepolia.blockscout.com/"
