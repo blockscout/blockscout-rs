@@ -3518,6 +3518,45 @@ On the Lagoon devnets the `finalized` tag stalled for more than a day. With the
 overlay, every relayed message there stays `pending_finality` until the tag
 (`safe` since 2026-12-03) passes its block. That is correct, not a bug.
 
+## A Drop Of The OP `safe` Tag Does Not Mean A Reorg
+
+On op-supernode, the EL `safe` of every chain in the dependency set moves
+back in several ways. Seen on a local devnet, 2026-12-16/17:
+- **During each invalidation,** it drops to the finalized head for 2–4 s,
+  then comes back with the same hashes. No block changed.
+- **During an L1 reorg,** it first steps back one block at a time, on blocks
+  that are replaced later. At the supernode's reset it drops to the
+  finalized head for 11–16 s (genesis on a young chain, so `safe` reads 0).
+  After the reset it can step back one block and return to the same block.
+
+`finalized` itself never moved back, even while the devnet's L1 `finalized`
+did: the supernode ignores a lower L1 signal. The confirmed stream reads a
+head behind its cursor as "wait" (ADR-018), which is what keeps all of this
+harmless. Anything that reacts to `safe` going back, such as a rewind or a
+reorg alarm, must compare block hashes at the cursor, not head numbers: by
+number, a dip, a one-block flicker and a real rollback look the same.
+
+## An L1 Reorg Below `safe` Leaves A Silent False `completed`
+
+A deep enough L1 reorg rewrites L2 blocks the OP indexer has already
+confirmed. On a local op-supernode devnet (2026-12-16, rerun 2026-12-17):
+- **The chains.** The send was re-included one or two blocks lower, and the
+  relay vanished.
+- **The indexer** kept the message `completed` and counted, with its ledger
+  rows `confirmed` on orphaned hashes. It never read the re-included send:
+  the confirmed stream resumes above its cursor, and the overlay never
+  re-reads a height it has passed.
+- **Nothing reports it.** There is no WARN and no `indexer_failures` row. A
+  restart resumes from the stored cursor, which is above the leg.
+
+The only trace is a ledger `block_hash` that is no longer canonical at its
+height. A reindex from an empty database would read the canonical chain (not
+tried), but it loses the ledger observations ("OP Ledger Observations Cannot
+Be Rebuilt By A Reindex").
+
+Not closed: a confirmed row cannot be retracted and stats cannot be
+decremented (ADR-022). See ADR-018.
+
 ## The External Stats Service Counts Provisional Relays And `invalidated` Rows
 
 It counts a provisional relay as received (`dst_tx_hash IS NOT NULL`) until its
