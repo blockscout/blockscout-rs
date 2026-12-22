@@ -7,7 +7,7 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use chrono::{TimeDelta, Utc};
 use interchain_indexer_entity::sea_orm_active_enums::MessageStatus;
 use sea_orm::{DbErr, TransactionTrait};
@@ -281,6 +281,15 @@ impl<T: Consolidate + Default> MaintenancePlan<T> {
     }
 }
 
+/// Which entries a maintenance cycle offloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaintenanceMode {
+    /// Entries older than `hot_ttl`.
+    Normal,
+    /// Every entry.
+    Drain,
+}
+
 impl<T: Consolidate + Default> MessageBuffer<T> {
     /// Run maintenance: offload stale entries, flush ready entries, update
     /// cursors.
@@ -315,9 +324,33 @@ impl<T: Consolidate + Default> MessageBuffer<T> {
     /// aggressive offloading strategy
     pub async fn run(&self) -> Result<()> {
         let _guard = self.maintenance_lock.write().await;
+        self.run_locked(MaintenanceMode::Normal).await
+    }
+
+    /// The last cycle of an instance: flushes the complete entries, offloads
+    /// every other one and moves the cursors over all their blocks.
+    ///
+    /// Call only after every task that mutates the buffer has ended: `alter`
+    /// takes no lock, so the maintenance lock does not exclude it. And only
+    /// after they ended at a unit boundary: with no entry left in memory
+    /// nothing holds the cursors back, so the unapplied rest of a half-applied
+    /// batch would never be scanned again.
+    pub async fn drain(&self) -> Result<()> {
+        let _guard = self.maintenance_lock.write().await;
+        self.run_locked(MaintenanceMode::Drain).await?;
+        ensure!(
+            self.inner.is_empty(),
+            "{} message buffer entries left after the drain",
+            self.inner.len()
+        );
+        Ok(())
+    }
+
+    /// One cycle; the caller holds the maintenance lock.
+    async fn run_locked(&self, mode: MaintenanceMode) -> Result<()> {
         let maintenance_start = Instant::now();
 
-        let mut plan = self.plan_maintenance()?;
+        let mut plan = self.plan_maintenance(mode)?;
 
         let resolved_keys = self.commit_maintenance(&plan).await?;
         self.mark_flushed_versions(&plan.keys_to_mark_flushed);
@@ -343,7 +376,7 @@ impl<T: Consolidate + Default> MessageBuffer<T> {
         Ok(())
     }
 
-    fn plan_maintenance(&self) -> Result<MaintenancePlan<T>> {
+    fn plan_maintenance(&self, mode: MaintenanceMode) -> Result<MaintenancePlan<T>> {
         let now = Utc::now().naive_utc();
         let mut plan = MaintenancePlan::new();
         for item in self.inner.iter() {
@@ -353,7 +386,7 @@ impl<T: Consolidate + Default> MessageBuffer<T> {
                 .signed_duration_since(value.hot_since)
                 .max(TimeDelta::zero())
                 .to_std()?;
-            let is_stale = age >= self.config.hot_ttl;
+            let is_stale = mode == MaintenanceMode::Drain || age >= self.config.hot_ttl;
             let outcome = classify_item(key, value)?;
 
             // Same dirty gate as `classify_item`'s own `is_dirty()` check:
@@ -1692,5 +1725,122 @@ mod tests {
 
         assert_eq!(plan.stale_entries.len(), 1, "offloaded once");
         assert!(plan.persisted_entries.is_empty(), "not persisted twice");
+    }
+
+    /// Consolidates to a partial or a final canonical row.
+    #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+    struct DrainDummyMessage {
+        is_final: bool,
+    }
+
+    impl Consolidate for DrainDummyMessage {
+        fn consolidate(&self, key: &Key) -> anyhow::Result<Option<ConsolidatedMessage>> {
+            Ok(Some(ConsolidatedMessage {
+                is_final: self.is_final,
+                replace_existing: false,
+                message: crosschain_messages::ActiveModel {
+                    id: ActiveValue::Set(key.message_id),
+                    bridge_id: ActiveValue::Set(key.bridge_id as i32),
+                    status: ActiveValue::Set(if self.is_final {
+                        MessageStatus::Completed
+                    } else {
+                        MessageStatus::Initiated
+                    }),
+                    init_timestamp: ActiveValue::Set(Utc::now().naive_utc()),
+                    src_chain_id: ActiveValue::Set(1),
+                    dst_chain_id: ActiveValue::Set(Some(100)),
+                    stats_processed: ActiveValue::Set(0),
+                    ..Default::default()
+                },
+                transfers: vec![],
+                amb_confirmations: vec![],
+                amb_anomalies: vec![],
+                op_interop_events: vec![],
+                unsettled: false,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database to run"]
+    async fn test_stop_does_not_cut_a_maintenance_cycle() {
+        use sea_orm::{ConnectionTrait, TransactionTrait};
+        use tokio_util::sync::CancellationToken;
+
+        let test_db = init_db("maintenance_stop_mid_cycle").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_bridge_one_and_chains(&db).await;
+        let settings = MessageBufferSettings {
+            hot_ttl: Duration::ZERO,
+            maintenance_interval: Duration::from_millis(5),
+        };
+        let buffer = MessageBuffer::<DrainDummyMessage>::new(db.clone(), settings);
+        let key = Key::new(1, 1);
+        buffer.alter(key, 1, 10, |_| Ok(())).await.unwrap();
+        let client = test_db.client();
+        let lock = client.begin().await.unwrap();
+        lock.execute_unprepared("LOCK TABLE pending_messages IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+
+        let stop = CancellationToken::new();
+        let maintenance = tokio::spawn(buffer.clone().maintenance_loop(stop.clone()));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stop.cancel();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !maintenance.is_finished(),
+            "the cycle in progress is not cut"
+        );
+        lock.commit().await.unwrap();
+        maintenance.await.unwrap();
+
+        assert!(pending_row_exists(&db, key).await);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database to run"]
+    async fn test_drain_empties_the_hot_tier_and_moves_the_cursor() {
+        let test_db = init_db("maintenance_drain").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_bridge_one_and_chains(&db).await;
+        let buffer = MessageBuffer::<DrainDummyMessage>::new(db.clone(), test_buffer_settings());
+        let (unchanged, partial, complete) = (Key::new(1, 1), Key::new(2, 1), Key::new(3, 1));
+
+        buffer.alter(unchanged, 1, 10, |_| Ok(())).await.unwrap();
+        buffer.run().await.unwrap();
+        buffer.alter(partial, 1, 20, |_| Ok(())).await.unwrap();
+        buffer
+            .alter(complete, 1, 30, |message| {
+                message.is_final = true;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        buffer.drain().await.unwrap();
+
+        assert!(buffer.inner.is_empty());
+        assert!(pending_row_exists(&db, unchanged).await);
+        assert!(pending_row_exists(&db, partial).await);
+        assert!(!pending_row_exists(&db, complete).await);
+        assert!(
+            crosschain_messages::Entity::find_by_id((complete.message_id, 1))
+                .one(db.db.as_ref())
+                .await
+                .unwrap()
+                .is_some(),
+            "the complete entry is flushed"
+        );
+        let checkpoint = db.get_checkpoint(1, 1).await.unwrap().unwrap();
+        assert!(checkpoint.realtime_cursor >= 30, "{checkpoint:?}");
+        assert!(checkpoint.catchup_max_cursor <= 10, "{checkpoint:?}");
+
+        // A new instance restores what was offloaded, on demand.
+        let next = MessageBuffer::<DrainDummyMessage>::new(db.clone(), test_buffer_settings());
+        for key in [unchanged, partial] {
+            next.alter(key, 1, 40, |_| Ok(())).await.unwrap();
+            assert_eq!(next.inner.get(&key).unwrap().version, 2, "restored");
+        }
     }
 }

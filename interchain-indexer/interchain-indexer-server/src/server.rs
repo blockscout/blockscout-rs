@@ -33,7 +33,7 @@ use chrono::NaiveDateTime;
 use interchain_indexer_entity::{bridge_contracts, bridges, chains};
 use interchain_indexer_logic::{
     ChainInfoService, IndexedChains, InterchainDatabase, OverlapTransition, StatsReadSettings,
-    StatsService, TokenInfoService,
+    StatsService, StopMode, TokenInfoService,
     indexer::metrics::{
         FAILED_BLOCKS, INDEXER_CATCHUP_BLOCKS_REMAINING, INDEXER_CATCHUP_PROGRESS,
         OLDEST_OPEN_HOLE_AGE_SECONDS,
@@ -52,6 +52,8 @@ const SERVICE_NAME: &str = "interchain_indexer";
 /// setting: there is no operational decision behind it and a setting would
 /// grow the ENV surface.
 const PROGRESS_METRICS_REFRESH: Duration = Duration::from_secs(60);
+/// How long the indexers have to stop and drain on shutdown.
+const INDEXER_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Spawns a Tokio task that recomputes both `stats_chains` and
 /// `stats_chains_by_bridge` on a fixed interval.
@@ -591,9 +593,19 @@ pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
 
     let launch_result = launcher::launch(launch_settings, http_router, grpc_router).await;
 
-    for indexer in indexers {
-        indexer.stop().await;
-    }
+    let deadline = tokio::time::Instant::now() + INDEXER_STOP_TIMEOUT;
+    futures::future::join_all(indexers.iter().map(|indexer| async move {
+        let lifecycle = indexer.lifecycle();
+        let report = lifecycle.stop(StopMode::Graceful { deadline }).await;
+        tracing::info!(
+            bridge_id = lifecycle.bridge_id(),
+            graceful = report.graceful,
+            drained = report.drained,
+            reason = ?report.ended,
+            "indexer stopped"
+        );
+    }))
+    .await;
 
     //example.stop_indexing().await;
 

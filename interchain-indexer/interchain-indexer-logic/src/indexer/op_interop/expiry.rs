@@ -440,11 +440,14 @@ pub(super) struct LoadReport {
     pub(super) skipped: u64,
 }
 
-/// The job of one bridge, forever. Loads the queue until it succeeds, then
-/// ticks every `pull_interval_ms` (`MissedTickBehavior::Delay`). Never
-/// returns; dropped with the indexer's driver.
+/// The job of one bridge. Loads the queue until it succeeds, then ticks every
+/// `pull_interval_ms` (`MissedTickBehavior::Delay`) until the stop, at which
+/// it returns.
 pub(super) async fn run(ctx: RunContext) {
     loop {
+        if ctx.stop.is_cancelled() {
+            return;
+        }
         match load(&ctx).await {
             Ok(_) => break,
             Err(err) => {
@@ -454,7 +457,10 @@ pub(super) async fn run(ctx: RunContext) {
                     "OP interop expiry queue load failed"
                 );
                 count_error(&ctx, None, "load");
-                tokio::time::sleep(ctx.settings.expiry_check_interval_secs).await;
+                let wait = tokio::time::sleep(ctx.settings.expiry_check_interval_secs);
+                if ctx.stop.run_until_cancelled(wait).await.is_none() {
+                    return;
+                }
             }
         }
     }
@@ -462,7 +468,14 @@ pub(super) async fn run(ctx: RunContext) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut states: HashMap<i64, DestinationState> = HashMap::new();
     loop {
-        interval.tick().await;
+        if ctx
+            .stop
+            .run_until_cancelled(interval.tick())
+            .await
+            .is_none()
+        {
+            return;
+        }
         tick(&ctx, &mut states, Instant::now()).await;
     }
 }
@@ -476,6 +489,9 @@ pub(super) async fn tick(
 ) -> ExpiryReport {
     let mut report = ExpiryReport::default();
     for chain in &ctx.chains {
+        if ctx.stop.is_cancelled() {
+            break;
+        }
         let chain_id = chain.chain_id;
         let state = states.entry(chain_id).or_default();
         match check_destination(ctx, state, chain_id, EXPIRY_BATCH, now).await {
@@ -563,7 +579,11 @@ pub(super) async fn check_destination(
         ctx.expiry.has(d, Slot::Due),
     ) {
         state.last_frontier_attempt = Some(now);
-        match block_time(ctx, d, frontier).await {
+        let time = block_time(ctx, d, frontier);
+        let Some(time) = ctx.stop.run_until_cancelled(time).await else {
+            return Ok(DestinationOutcome::Gated);
+        };
+        match time {
             Ok(Some(time)) => {
                 state.frontier = Some(FrontierTime {
                     block: frontier,
@@ -640,7 +660,11 @@ pub(super) async fn check_destination(
     }
 
     // 5. The scan floor.
-    let floor = match floor_time(ctx, d, progress).await {
+    let floor = floor_time(ctx, d, progress);
+    let Some(floor) = ctx.stop.run_until_cancelled(floor).await else {
+        return Ok(DestinationOutcome::Gated);
+    };
+    let floor = match floor {
         Err(err) => {
             set_backoff(ctx, state, now, BackoffReason::StepFailed);
             Err(at("head")(err))?

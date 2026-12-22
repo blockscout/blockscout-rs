@@ -10,10 +10,14 @@ use chrono::NaiveDateTime;
 use serde_json::Value;
 use tonic::async_trait;
 
+use super::lifecycle::InstanceLifecycle;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CrosschainIndexerState {
-    Idle,           // indexer is alive, but not indexing at the moment (not started yet or stopped)
+    Idle,           // indexer is alive, but not started yet
     Running,        // indexer is in operation state
+    Stopping,       // a graceful stop is in progress
+    Stopped,        // indexer was stopped on request
     Failed(String), // indexer has stopped due to an unrecoverable error
 }
 
@@ -22,6 +26,8 @@ impl Display for CrosschainIndexerState {
         match self {
             CrosschainIndexerState::Idle => write!(f, "idle"),
             CrosschainIndexerState::Running => write!(f, "running"),
+            CrosschainIndexerState::Stopping => write!(f, "stopping"),
+            CrosschainIndexerState::Stopped => write!(f, "stopped"),
             CrosschainIndexerState::Failed(e) => write!(f, "failed: {}", e),
         }
     }
@@ -70,17 +76,21 @@ pub trait CrosschainIndexer: Send + Sync {
     // The implementation should perform the necessary initialization,
     // spawn the required tasks, and return from this method as soon as possible.
     // Do not await the completion of any indexing loops or similar operations in this method.
+    // One-shot: an instance that was started or stopped cannot be started
+    // again, build a new one.
     // Return values:
     //   Ok(()) - the indexer has switched to the Running state
     //   Err(e) - the indexer has failed to start
     async fn start(&self) -> Result<(), Error>;
 
-    // The implementation should gracefully stop the indexing loop with any necessary cleanup.
-    // If a graceful stop is not possible, the implementation should forcibly abort it anyway.
-    async fn stop(&self);
+    // The instance's lifecycle, which `start` hands its tasks to. Stopping goes
+    // through it, so an indexer cannot bring its own `stop`.
+    fn lifecycle(&self) -> &InstanceLifecycle;
 
     // Get the current state of the indexer
-    fn get_state(&self) -> CrosschainIndexerState;
+    fn get_state(&self) -> CrosschainIndexerState {
+        self.lifecycle().state()
+    }
     // Get the current status of the indexer
     fn get_status(&self) -> CrosschainIndexerStatus;
 }

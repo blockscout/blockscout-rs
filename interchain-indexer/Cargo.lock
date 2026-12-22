@@ -3794,6 +3794,7 @@ dependencies = [
  "strum_macros",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-util",
  "tonic",
  "tower 0.4.13",
  "tracing",

@@ -82,6 +82,7 @@ strum_macros = { version = "0.27" }
 tempfile = { version = "3" }
 thiserror = { version = "2.0.10" }
 tokio = { version = "1.47", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 tonic = { version = "0.14" }
 tonic-prost = { version = "0.14" }
 tonic-prost-build = { version = "0.14" }

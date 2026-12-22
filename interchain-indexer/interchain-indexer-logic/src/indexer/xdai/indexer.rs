@@ -1,10 +1,4 @@
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
-};
+use std::{collections::HashMap, sync::Arc};
 
 use alloy::{
     network::Ethereum,
@@ -14,22 +8,22 @@ use alloy::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use dashmap::DashMap;
+use futures::FutureExt;
 use interchain_indexer_entity::{sea_orm_active_enums::TokenType, tokens};
 use sea_orm::ActiveValue;
 use serde_json::Value;
-use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tonic::async_trait;
 
 use crate::{
-    CrosschainIndexer, CrosschainIndexerState, CrosschainIndexerStatus, InterchainDatabase,
-    MessageBufferSettings, StatsService,
+    CrosschainIndexer, CrosschainIndexerStatus, InstanceLifecycle, InstanceTasks,
+    InterchainDatabase, MessageBufferSettings, StatsService,
     indexer::{
         failure_ledger::{BlockRange, FailureLedger},
         range_driver::{BatchError, RangeDriver, RangeProcessor},
     },
     log_stream::LogBatch,
     message_buffer::{Key, MessageBuffer},
-    secret::redact_urls,
 };
 
 use super::{
@@ -82,12 +76,8 @@ pub struct XDaiIndexer {
     pending_message_hash_events: Arc<DashMap<B256, PendingMessageHashEvents>>,
     settings: XDaiIndexerSettings,
     buffer: Arc<MessageBuffer<Message>>,
-    buffer_handle: Arc<parking_lot::RwLock<Option<JoinHandle<()>>>>,
-    is_running: Arc<AtomicBool>,
-    indexing_handle: Arc<parking_lot::RwLock<Option<JoinHandle<()>>>>,
-    state: Arc<parking_lot::RwLock<CrosschainIndexerState>>,
     init_timestamp: chrono::NaiveDateTime,
-    error_count: Arc<AtomicU64>,
+    lifecycle: InstanceLifecycle,
 }
 
 struct RunContext {
@@ -137,12 +127,8 @@ impl XDaiIndexer {
             pending_message_hash_events: Arc::new(DashMap::new()),
             settings: settings.clone(),
             buffer,
-            buffer_handle: Arc::new(parking_lot::RwLock::new(None)),
-            is_running: Arc::new(AtomicBool::new(false)),
-            indexing_handle: Arc::new(parking_lot::RwLock::new(None)),
-            state: Arc::new(parking_lot::RwLock::new(CrosschainIndexerState::Idle)),
             init_timestamp: chrono::Utc::now().naive_utc(),
-            error_count: Arc::new(AtomicU64::new(0)),
+            lifecycle: InstanceLifecycle::new(bridge_id),
         })
     }
 
@@ -176,14 +162,20 @@ impl XDaiIndexer {
         seed_native_sentinel_token_into(&self.db, self.bridge_id, self.home_chain_id).await;
     }
 
-    async fn run(ctx: RunContext) -> Result<()> {
+    async fn run(ctx: RunContext, stop: CancellationToken) -> Result<()> {
         tracing::info!(
             bridge_id = ctx.bridge_id,
             chain_count = ctx.chains.len(),
             "starting xDai indexer"
         );
 
-        check_source_asset_matches_latest(ctx.bridge_id, &ctx.chains, &ctx.abi_registry).await;
+        // Only sets a metric: a stop drops it, and returns below.
+        stop.run_until_cancelled(check_source_asset_matches_latest(
+            ctx.bridge_id,
+            &ctx.chains,
+            &ctx.abi_registry,
+        ))
+        .await;
 
         let mut streams = Vec::with_capacity(ctx.chains.len());
         for chain in &ctx.chains {
@@ -198,15 +190,21 @@ impl XDaiIndexer {
                 &ctx.db,
                 ctx.settings.pull_interval_ms,
                 ctx.settings.batch_size,
+                &stop,
             )
             .await?;
             streams.push((chain_id, stream));
+        }
+
+        if stop.is_cancelled() {
+            return Ok(());
         }
 
         let ledger = Arc::new(FailureLedger::new(ctx.db.clone()));
         let failure_retry_settings = ctx.settings.failure_retry.clone();
 
         RangeDriver::new(ctx, ledger, failure_retry_settings)
+            .with_stop_token(stop)
             .run(streams)
             .await
     }
@@ -507,74 +505,21 @@ impl CrosschainIndexer for XDaiIndexer {
     }
 
     async fn start(&self) -> Result<()> {
-        if self
-            .is_running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            tracing::debug!(bridge_id = self.bridge_id, "xDai indexer already running");
-            return Ok(());
-        }
-
-        *self.state.write() = CrosschainIndexerState::Running;
-
         self.seed_native_sentinel_token().await;
 
-        let buffer_handle = match self.buffer.clone().start().await {
-            Ok(handle) => handle,
-            Err(err) => {
-                self.is_running.store(false, Ordering::Release);
-                *self.state.write() = CrosschainIndexerState::Idle;
-                return Err(err);
-            }
-        };
-        *self.buffer_handle.write() = Some(buffer_handle);
-
-        let run_ctx = self.run_context();
-        let guard = crate::indexer::cleanup_guard::CleanupGuard {
-            is_running: self.is_running.clone(),
-            state: self.state.clone(),
-            buffer_handle: self.buffer_handle.clone(),
-            indexing_handle: self.indexing_handle.clone(),
-            bridge_id: self.bridge_id,
-        };
-        let state = self.state.clone();
-        let error_count = self.error_count.clone();
-        let bridge_id = self.bridge_id;
-        let is_running = self.is_running.clone();
-
-        let handle = tokio::spawn(async move {
-            let _guard = guard;
-
-            if !is_running.load(Ordering::Acquire) {
-                return;
-            }
-
-            if let Err(err) = Self::run(run_ctx).await {
-                error_count.fetch_add(1, Ordering::Relaxed);
-                let redacted = redact_urls(&format!("{err:#}"));
-                tracing::error!(err = %redacted, bridge_id, "xDai indexer task stopped with error");
-                *state.write() = CrosschainIndexerState::Failed(redacted);
-            }
-        });
-
-        *self.indexing_handle.write() = Some(handle);
-        Ok(())
+        let stop = self.lifecycle.stop_token();
+        self.lifecycle.start(InstanceTasks {
+            indexing: Self::run(self.run_context(), stop.clone()).boxed(),
+            maintenance: self.buffer.clone().maintenance_loop(stop).boxed(),
+            drain: {
+                let buffer = self.buffer.clone();
+                async move { buffer.drain().await }.boxed()
+            },
+        })
     }
 
-    async fn stop(&self) {
-        self.is_running.store(false, Ordering::Release);
-        if let Some(handle) = self.indexing_handle.write().take() {
-            handle.abort();
-        }
-        if let Some(handle) = self.buffer_handle.write().take() {
-            handle.abort();
-        }
-        *self.state.write() = CrosschainIndexerState::Idle;
-    }
-
-    fn get_state(&self) -> CrosschainIndexerState {
-        self.state.read().clone()
+    fn lifecycle(&self) -> &InstanceLifecycle {
+        &self.lifecycle
     }
 
     fn get_status(&self) -> CrosschainIndexerStatus {
@@ -598,7 +543,7 @@ impl CrosschainIndexer for XDaiIndexer {
         ]);
 
         CrosschainIndexerStatus {
-            state: self.state.read().clone(),
+            state: self.lifecycle.state(),
             init_timestamp: self.init_timestamp,
             extra_info,
         }
