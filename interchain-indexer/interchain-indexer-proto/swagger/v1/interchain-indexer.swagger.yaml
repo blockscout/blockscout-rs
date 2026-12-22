@@ -30,7 +30,8 @@ paths:
         NULL-ing, no stats recount). Requests may not touch open failed ranges, the
         unscanned catch-up interval, or blocks at/after the realtime cursor. Use
         `dry_run` first. The estimate is approximate: the replay budget is shared
-        with real failed ranges of the bridge.
+        with real failed ranges of the bridge. `409` while another operation runs on
+        one of the bridges or the service is shutting down.
       operationId: InterchainAdminService_RescanBlockRanges
       responses:
         "200":
@@ -47,6 +48,63 @@ paths:
           required: true
           schema:
             $ref: '#/definitions/v1RescanBlockRangesRequest'
+      tags:
+        - Admin
+      security:
+        - ApiKeyAuth: []
+  /api/v1/admin/indexing:startBridge:
+    post:
+      summary: |-
+        Starts a fresh indexer for a stopped or failed bridge. `409` while another
+        operation runs on the bridge, the service is shutting down, or database
+        sessions of the previous indexer are still open; a retry ends them.
+      operationId: InterchainAdminService_StartBridgeIndexer
+      responses:
+        "200":
+          description: A successful response.
+          schema:
+            $ref: '#/definitions/v1BridgeLifecycleResponse'
+        default:
+          description: An unexpected error response.
+          schema:
+            $ref: '#/definitions/rpcStatus'
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            $ref: '#/definitions/v1StartBridgeIndexerRequest'
+      tags:
+        - Admin
+      security:
+        - ApiKeyAuth: []
+  /api/v1/admin/indexing:stopBridge:
+    post:
+      summary: |-
+        Stops the indexer of one bridge; the service and the other bridges go on.
+        The message buffer is written first, unless that takes longer than the drain
+        budget: then the indexer is stopped by force. On AMB and xDai bridges,
+        validator confirmations of messages in flight can be missing afterwards, as
+        after a restart of the service. The stop is kept in memory only: a restart
+        of the service starts the bridge again. `409` while another operation runs on
+        the bridge, the service is shutting down, or database sessions of the
+        stopped indexer are still open; a retry ends them.
+      operationId: InterchainAdminService_StopBridgeIndexer
+      responses:
+        "200":
+          description: A successful response.
+          schema:
+            $ref: '#/definitions/v1BridgeLifecycleResponse'
+        default:
+          description: An unexpected error response.
+          schema:
+            $ref: '#/definitions/rpcStatus'
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            $ref: '#/definitions/v1StopBridgeIndexerRequest'
       tags:
         - Admin
       security:
@@ -1999,6 +2057,25 @@ definitions:
         type: integer
         format: int64
         description: Bridge id usable in bridge_ids filters.
+  v1BridgeLifecycleResponse:
+    type: object
+    properties:
+      audit_id:
+        type: string
+        format: int64
+        description: Audit-log row id; `null` when nothing had to change.
+      state_before:
+        type: string
+        description: '`running`, `stopped` or `failed: <reason>`.'
+      state_after:
+        type: string
+      changed:
+        type: boolean
+      drained:
+        type: boolean
+        description: |-
+          Stop only: `true` when the message buffer was written before the stop.
+          `null` for a start, and when no indexer was running.
   v1BridgedTokensSort:
     type: string
     enum:
@@ -2455,6 +2532,15 @@ definitions:
       - ASC
     default: DESC
     description: Shared ascending/descending order for statistics list endpoints.
+  v1StartBridgeIndexerRequest:
+    type: object
+    properties:
+      bridge_id:
+        type: integer
+        format: int32
+      reason:
+        type: string
+        description: Why the indexer is started (1..1000 characters), e.g. a ticket link.
   v1StatsBridgedTokenItem:
     type: object
     properties:
@@ -2518,6 +2604,15 @@ definitions:
     enum:
       - UNIQUE_TRANSFER_USERS_COUNT
     default: UNIQUE_TRANSFER_USERS_COUNT
+  v1StopBridgeIndexerRequest:
+    type: object
+    properties:
+      bridge_id:
+        type: integer
+        format: int32
+      reason:
+        type: string
+        description: Why the indexer is stopped (1..1000 characters), e.g. a ticket link.
   v1TokenInfo:
     type: object
     properties:

@@ -18,6 +18,8 @@ use sha2::{Digest, Sha256};
 const ROUTE: &str = "/api/v1/admin/stats/assets:setIcon";
 const TOKEN_ROUTE: &str = "/api/v1/admin/tokens:setIcon";
 const RESCAN_ROUTE: &str = "/api/v1/admin/indexing:rescanBlockRanges";
+const STOP_ROUTE: &str = "/api/v1/admin/indexing:stopBridge";
+const START_ROUTE: &str = "/api/v1/admin/indexing:startBridge";
 const KEY: &str = "test-key";
 
 #[tokio::test]
@@ -150,6 +152,34 @@ async fn write_api_http_smoke() {
             .is_some_and(|message| message.contains("below the scan floor")),
         "{body}"
     );
+
+    // The lifecycle methods. Bridge 1 is in the configuration, so stopping it
+    // applies whether or not its offline indexer started; starting an unknown
+    // bridge is refused by the handler.
+    let lifecycle = |route: &str, bridge_id: i32| {
+        let request = client
+            .post(base.join(route).unwrap())
+            .header("x-api-key", KEY)
+            .header("content-type", "application/json")
+            .body(json!({"bridge_id": bridge_id, "reason": "smoke"}).to_string());
+        async move {
+            let response = request.send().await.expect("request failed");
+            let status = response.status();
+            let body: Value = response.json().await.expect("body is not JSON");
+            (status, body)
+        }
+    };
+    let (status, body) = lifecycle(STOP_ROUTE, 1).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state_after"], json!("stopped"), "{body}");
+    assert_eq!(body["changed"], json!(true), "{body}");
+    assert!(
+        body["audit_id"].is_string(),
+        "int64 is a JSON string: {body}"
+    );
+    let (status, body) = lifecycle(START_ROUTE, 999).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], json!(3), "{body}");
 
     // int64 as a JSON number is rejected before the handler.
     let (status, body) = post(

@@ -3,8 +3,9 @@
 // Pins the JSON shape of the admin messages. The HTTP route (de)serializes them
 // through serde, so these tests describe what a client must send and receive.
 use interchain_indexer_proto::blockscout::interchain_indexer::v1::{
-    RescanBlockRange, RescanBlockRangesRequest, RescanBlockRangesResponse, RescanBridgeEstimate,
-    SetStatsAssetIconRequest, SetStatsAssetIconResponse, SetTokenIconRequest, SetTokenIconResponse,
+    BridgeLifecycleResponse, RescanBlockRange, RescanBlockRangesRequest, RescanBlockRangesResponse,
+    RescanBridgeEstimate, SetStatsAssetIconRequest, SetStatsAssetIconResponse, SetTokenIconRequest,
+    SetTokenIconResponse, StartBridgeIndexerRequest, StopBridgeIndexerRequest,
 };
 use serde_json::json;
 
@@ -279,4 +280,52 @@ fn admin_json_rescan_dry_run_response_has_null_audit_id() {
         ..dry_run
     };
     assert_eq!(serde_json::to_value(&applied).unwrap()["audit_id"], "7");
+}
+
+#[test]
+fn admin_json_bridge_lifecycle_requests_need_a_reason() {
+    let stop: StopBridgeIndexerRequest =
+        serde_json::from_value(json!({"bridge_id": 1, "reason": "TICKET-1"}))
+            .expect("an int32 is a JSON number");
+    assert_eq!(stop.bridge_id, 1);
+    let start: StartBridgeIndexerRequest =
+        serde_json::from_value(json!({"bridge_id": 2, "reason": "TICKET-2"})).unwrap();
+    assert_eq!((start.bridge_id, start.reason.as_str()), (2, "TICKET-2"));
+
+    serde_json::from_value::<StopBridgeIndexerRequest>(json!({"bridge_id": 1}))
+        .expect_err("`reason` is required");
+    serde_json::from_value::<StartBridgeIndexerRequest>(json!({"bridge_id": 1}))
+        .expect_err("`reason` is required");
+}
+
+#[test]
+fn admin_json_bridge_lifecycle_response_keeps_null_fields() {
+    let unchanged = BridgeLifecycleResponse {
+        audit_id: None,
+        state_before: "stopped".to_string(),
+        state_after: "stopped".to_string(),
+        changed: false,
+        drained: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&unchanged).unwrap(),
+        json!({
+            "audit_id": null,
+            "state_before": "stopped",
+            "state_after": "stopped",
+            "changed": false,
+            "drained": null,
+        })
+    );
+
+    let stopped = BridgeLifecycleResponse {
+        audit_id: Some(7),
+        state_before: "running".to_string(),
+        changed: true,
+        drained: Some(true),
+        ..unchanged
+    };
+    let json = serde_json::to_value(&stopped).unwrap();
+    assert_eq!(json["audit_id"], "7");
+    assert_eq!(json["drained"], true);
 }

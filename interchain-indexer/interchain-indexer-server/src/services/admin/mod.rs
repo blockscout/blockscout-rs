@@ -5,6 +5,7 @@
 
 mod audit;
 mod error;
+mod lifecycle;
 mod rescan;
 mod validation;
 
@@ -12,11 +13,13 @@ use crate::{
     auth::{Actor, WriteApiAuth},
     indexers::IndexingTarget,
     proto::{
-        RescanBlockRange, RescanBlockRangesRequest, RescanBlockRangesResponse,
-        RescanBridgeEstimate, SetStatsAssetIconRequest, SetStatsAssetIconResponse,
-        SetTokenIconRequest, SetTokenIconResponse,
+        BridgeLifecycleResponse, RescanBlockRange, RescanBlockRangesRequest,
+        RescanBlockRangesResponse, RescanBridgeEstimate, SetStatsAssetIconRequest,
+        SetStatsAssetIconResponse, SetTokenIconRequest, SetTokenIconResponse,
+        StartBridgeIndexerRequest, StopBridgeIndexerRequest,
         interchain_admin_service_server::InterchainAdminService,
     },
+    supervisor::BridgeSupervisor,
 };
 use anyhow::Context;
 use audit::AuditedTx;
@@ -27,6 +30,7 @@ use interchain_indexer_logic::{
     indexer::failure_ledger::BlockRange,
     write_api::{self, StatsAssetIconChange},
 };
+use lifecycle::Requested;
 use rescan::{RescanContext, RescanPlan, ledger_reason, plan_rescan, validate_rescan_input};
 use sea_orm::ActiveEnum;
 use serde_json::json;
@@ -58,6 +62,8 @@ pub(crate) struct InterchainAdminServiceImpl {
     targets: Arc<Vec<IndexingTarget>>,
     /// How each bridge's indexer replays failed ranges, from the configuration.
     replay_profiles: Arc<BTreeMap<i32, ReplayProfile>>,
+    /// Runs the operations that must not overlap on a bridge.
+    supervisor: Arc<BridgeSupervisor>,
 }
 
 impl InterchainAdminServiceImpl {
@@ -67,6 +73,7 @@ impl InterchainAdminServiceImpl {
         token_info: Arc<TokenInfoService>,
         targets: Arc<Vec<IndexingTarget>>,
         replay_profiles: Arc<BTreeMap<i32, ReplayProfile>>,
+        supervisor: Arc<BridgeSupervisor>,
     ) -> Self {
         Self {
             auth,
@@ -74,6 +81,7 @@ impl InterchainAdminServiceImpl {
             token_info,
             targets,
             replay_profiles,
+            supervisor,
         }
     }
 
@@ -253,7 +261,7 @@ impl InterchainAdminServiceImpl {
 
     async fn apply_rescan_block_ranges(
         &self,
-        actor: &Actor,
+        actor: Arc<Actor>,
         request: RescanBlockRangesRequest,
     ) -> Result<RescanBlockRangesResponse, AdminError> {
         let reason = validate_reason(&request.reason)?;
@@ -263,35 +271,9 @@ impl InterchainAdminServiceImpl {
         };
         let folded = validate_rescan_input(&request.ranges, &ctx)?;
 
-        // A read-only snapshot, taken outside any transaction. Checkpoint
-        // cursors only move forward and `resolve` only narrows rows, so a stale
-        // snapshot makes the checks stricter than needed, never looser. A failed
-        // range the indexer records after it merges into the queued rows with
-        // the ledger's own union, and no block is lost.
-        let pairs: Vec<(i32, i64)> = folded
-            .iter()
-            .map(|(bridge_id, chain_id, _)| (*bridge_id, *chain_id))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let checkpoints: HashMap<_, _> = self
-            .db
-            .list_indexer_checkpoints(None, None)
-            .await
-            .context("failed to read the indexer checkpoints")?
-            .into_iter()
-            .filter(|checkpoint| pairs.contains(&(checkpoint.bridge_id, checkpoint.chain_id)))
-            .map(|checkpoint| ((checkpoint.bridge_id, checkpoint.chain_id), checkpoint))
-            .collect();
-        let open = self
-            .db
-            .open_indexer_failures(&pairs)
-            .await
-            .context("failed to read the open failed ranges")?;
-
-        let plan = plan_rescan(&folded, &ctx, &checkpoints, &open)?;
-
+        // A dry run writes nothing, so it takes no lock.
         if request.dry_run == Some(true) {
+            let plan = read_rescan_plan(&self.db, &ctx, &folded).await?;
             tracing::info!(
                 method = RESCAN_BLOCK_RANGES,
                 actor = %actor,
@@ -303,72 +285,127 @@ impl InterchainAdminServiceImpl {
             return Ok(rescan_response(None, &plan));
         }
 
-        // What was asked, sorted: not the folded form, which `result` records.
-        let mut asked: Vec<&RescanBlockRange> = request.ranges.iter().collect();
-        asked.sort_by_key(|range| {
-            (
+        // From the checkpoint read to the commit under the locks of the bridges,
+        // in a task of its own: a dropped request must not release them while
+        // the `COMMIT` may still be on its way.
+        let bridge_ids = folded.iter().map(|(bridge_id, _, _)| *bridge_id).collect();
+        let db = self.db.clone();
+        let targets = self.targets.clone();
+        let profiles = self.replay_profiles.clone();
+        let operation = self
+            .supervisor
+            .exclusive(&bridge_ids, move |_guards| async move {
+                let ctx = RescanContext {
+                    targets: &targets,
+                    profiles: &profiles,
+                };
+                let plan = read_rescan_plan(&db, &ctx, &folded).await?;
+                queue_rescan(&db, &actor, reason, &request.ranges, &plan).await
+            })?;
+        operation.await.context("the rescan task failed")?
+    }
+}
+
+/// Plans the rescan against the current checkpoints and open failed ranges.
+async fn read_rescan_plan(
+    db: &InterchainDatabase,
+    ctx: &RescanContext<'_>,
+    folded: &[(i32, i64, BlockRange)],
+) -> Result<RescanPlan, AdminError> {
+    // A read-only snapshot, taken outside any transaction. Checkpoint cursors
+    // only move forward and `resolve` only narrows rows, so a stale snapshot
+    // makes the checks stricter than needed, never looser. A failed range the
+    // indexer records after it merges into the queued rows with the ledger's
+    // own union, and no block is lost.
+    let pairs: Vec<(i32, i64)> = folded
+        .iter()
+        .map(|(bridge_id, chain_id, _)| (*bridge_id, *chain_id))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let checkpoints: HashMap<_, _> = db
+        .list_indexer_checkpoints(None, None)
+        .await
+        .context("failed to read the indexer checkpoints")?
+        .into_iter()
+        .filter(|checkpoint| pairs.contains(&(checkpoint.bridge_id, checkpoint.chain_id)))
+        .map(|checkpoint| ((checkpoint.bridge_id, checkpoint.chain_id), checkpoint))
+        .collect();
+    let open = db
+        .open_indexer_failures(&pairs)
+        .await
+        .context("failed to read the open failed ranges")?;
+
+    plan_rescan(folded, ctx, &checkpoints, &open)
+}
+
+/// Queues the planned ranges together with their audit row.
+async fn queue_rescan(
+    db: &InterchainDatabase,
+    actor: &Actor,
+    reason: String,
+    ranges: &[RescanBlockRange],
+    plan: &RescanPlan,
+) -> Result<RescanBlockRangesResponse, AdminError> {
+    // What was asked, sorted: not the folded form, which `result` records.
+    let mut asked: Vec<&RescanBlockRange> = ranges.iter().collect();
+    asked.sort_by_key(|range| {
+        (
+            range.bridge_id,
+            range.chain_id,
+            range.from_block,
+            range.to_block,
+        )
+    });
+    let asked_json: Vec<_> = asked
+        .into_iter()
+        .map(|range| {
+            range_json(
                 range.bridge_id,
                 range.chain_id,
                 range.from_block,
                 range.to_block,
             )
-        });
-        let asked_json: Vec<_> = asked
-            .into_iter()
-            .map(|range| {
-                range_json(
-                    range.bridge_id,
-                    range.chain_id,
-                    range.from_block,
-                    range.to_block,
-                )
-            })
-            .collect();
-        let request_json = json!({ "ranges": asked_json });
-        let audited = AuditedTx::begin(
-            &self.db,
-            actor,
-            RESCAN_BLOCK_RANGES,
-            reason.clone(),
-            request_json,
-        )
+        })
+        .collect();
+    let request_json = json!({ "ranges": asked_json });
+    let audited = AuditedTx::begin(db, actor, RESCAN_BLOCK_RANGES, reason.clone(), request_json)
         .await
         .context("failed to begin the rescan transaction")?;
 
-        // Every pair goes through the ledger's own union, in the plan's order,
-        // inside the audit transaction: all of them, or none.
-        let queued_reason = ledger_reason(actor, &reason);
-        for &(bridge_id, chain_id, range) in &plan.scheduled {
-            InterchainDatabase::record_indexer_failures_tx(
-                audited.tx(),
-                bridge_id,
-                chain_id,
-                &[(range, queued_reason.clone())],
-            )
-            .await
-            .map_err(|err| {
-                anyhow::Error::new(err).context(format!(
-                    "failed to queue blocks {}..{} of bridge {bridge_id}, chain {chain_id}",
-                    range.from, range.to
-                ))
-            })?;
-        }
-
-        let audit_id = audited
-            .commit(rescan_result_json(&plan))
-            .await
-            .context("failed to commit the rescan")?;
-
-        tracing::info!(
-            method = RESCAN_BLOCK_RANGES,
-            actor = %actor,
-            audit_id,
-            ranges = plan.scheduled.len(),
-            blocks = plan.requested_blocks,
-            "write api change applied"
-        );
-        Ok(rescan_response(Some(audit_id), &plan))
+    // Every pair goes through the ledger's own union, in the plan's order,
+    // inside the audit transaction: all of them, or none.
+    let queued_reason = ledger_reason(actor, &reason);
+    for &(bridge_id, chain_id, range) in &plan.scheduled {
+        InterchainDatabase::record_indexer_failures_tx(
+            audited.tx(),
+            bridge_id,
+            chain_id,
+            &[(range, queued_reason.clone())],
+        )
+        .await
+        .map_err(|err| {
+            anyhow::Error::new(err).context(format!(
+                "failed to queue blocks {}..{} of bridge {bridge_id}, chain {chain_id}",
+                range.from, range.to
+            ))
+        })?;
     }
+
+    let audit_id = audited
+        .commit(rescan_result_json(plan))
+        .await
+        .context("failed to commit the rescan")?;
+
+    tracing::info!(
+        method = RESCAN_BLOCK_RANGES,
+        actor = %actor,
+        audit_id,
+        ranges = plan.scheduled.len(),
+        blocks = plan.requested_blocks,
+        "write api change applied"
+    );
+    Ok(rescan_response(Some(audit_id), plan))
 }
 
 fn range_json(bridge_id: i32, chain_id: i64, from_block: u64, to_block: u64) -> serde_json::Value {
@@ -499,18 +536,59 @@ impl InterchainAdminService for InterchainAdminServiceImpl {
     ) -> Result<tonic::Response<RescanBlockRangesResponse>, tonic::Status> {
         // Authenticated before anything else, a dry run included: it reads the
         // ledger and the checkpoints.
-        let actor = self.auth.authenticate(RESCAN_BLOCK_RANGES, &request)?;
+        let actor = Arc::new(self.auth.authenticate(RESCAN_BLOCK_RANGES, &request)?);
         let result = self
-            .apply_rescan_block_ranges(&actor, request.into_inner())
+            .apply_rescan_block_ranges(actor.clone(), request.into_inner())
             .await;
         finish(RESCAN_BLOCK_RANGES, &actor, result).map(tonic::Response::new)
+    }
+
+    async fn stop_bridge_indexer(
+        &self,
+        request: tonic::Request<StopBridgeIndexerRequest>,
+    ) -> Result<tonic::Response<BridgeLifecycleResponse>, tonic::Status> {
+        let method = Requested::Stopped.method();
+        let actor = Arc::new(self.auth.authenticate(method, &request)?);
+        let request = request.into_inner();
+        let result = self
+            .apply_lifecycle(
+                actor.clone(),
+                Requested::Stopped,
+                request.bridge_id,
+                &request.reason,
+            )
+            .await;
+        finish(method, &actor, result).map(tonic::Response::new)
+    }
+
+    async fn start_bridge_indexer(
+        &self,
+        request: tonic::Request<StartBridgeIndexerRequest>,
+    ) -> Result<tonic::Response<BridgeLifecycleResponse>, tonic::Status> {
+        let method = Requested::Running.method();
+        let actor = Arc::new(self.auth.authenticate(method, &request)?);
+        let request = request.into_inner();
+        let result = self
+            .apply_lifecycle(
+                actor.clone(),
+                Requested::Running,
+                request.bridge_id,
+                &request.reason,
+            )
+            .await;
+        finish(method, &actor, result).map(tonic::Response::new)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::test_support::{auth_with_key, request_with_key};
+    use crate::{
+        auth::test_support::{auth_with_key, request_with_key},
+        supervisor::tests::{
+            Harness, blocked_session, eventually, harness, healthy, without_bridges,
+        },
+    };
     use blockscout_service_launcher::test_database::TestDbGuard;
     use interchain_indexer_entity::{
         bridges, chains, indexer_failures, stats_asset_tokens, stats_assets, tokens,
@@ -543,6 +621,7 @@ mod tests {
             token_info,
             Arc::new(Vec::new()),
             Arc::new(BTreeMap::new()),
+            without_bridges(),
         )
     }
 
@@ -1391,6 +1470,7 @@ mod tests {
     /// Bridge 1 on chain 1: scanned (catch-up done) up to block 99 999, scan
     /// floor 1000, replay enabled with explicit timings.
     struct RescanFixture {
+        supervisor: Arc<BridgeSupervisor>,
         guard: TestDbGuard,
         db: Arc<InterchainDatabase>,
         service: InterchainAdminServiceImpl,
@@ -1399,7 +1479,12 @@ mod tests {
     }
 
     async fn rescan_fixture(name: &str) -> RescanFixture {
-        let guard = TestDbGuard::new::<migration::Migrator>(name).await;
+        // A slot for bridge 1, so that a rescan takes its lock.
+        let Harness {
+            db: guard,
+            supervisor,
+            ..
+        } = harness(name, vec![(1, healthy())]).await;
         let db = Arc::new(InterchainDatabase::new(guard.client()));
         db.upsert_bridges(vec![bridges::ActiveModel {
             id: Set(1),
@@ -1437,8 +1522,15 @@ mod tests {
                 },
             },
         )]));
-        let service = rescan_service(auth_with_key("tester", KEY), &db, &targets, &profiles);
+        let service = rescan_service(
+            auth_with_key("tester", KEY),
+            &db,
+            &targets,
+            &profiles,
+            &supervisor,
+        );
         RescanFixture {
+            supervisor,
             guard,
             db,
             service,
@@ -1452,6 +1544,7 @@ mod tests {
         db: &Arc<InterchainDatabase>,
         targets: &Arc<Vec<IndexingTarget>>,
         profiles: &Arc<BTreeMap<i32, ReplayProfile>>,
+        supervisor: &Arc<BridgeSupervisor>,
     ) -> InterchainAdminServiceImpl {
         InterchainAdminServiceImpl::new(
             Arc::new(auth),
@@ -1459,6 +1552,7 @@ mod tests {
             token_info_service(db),
             targets.clone(),
             profiles.clone(),
+            supervisor.clone(),
         )
     }
 
@@ -1529,6 +1623,7 @@ mod tests {
             &fx.db,
             &fx.targets,
             &fx.profiles,
+            &fx.supervisor,
         );
 
         for dry_run in [None, Some(true)] {
@@ -1788,5 +1883,104 @@ mod tests {
             "the rows and the audit row share one transaction"
         );
         assert_eq!(fx.audit_log().await.len(), 0);
+    }
+
+    async fn stop_bridge(service: &InterchainAdminServiceImpl) -> Result<(), tonic::Status> {
+        let request = StopBridgeIndexerRequest {
+            bridge_id: 1,
+            reason: "TICKET-9".to_string(),
+        };
+        service
+            .stop_bridge_indexer(request_with_key(request, KEY))
+            .await
+            .map(drop)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs database"]
+    async fn admin_handler_rescan_and_bridge_operations_exclude_each_other() {
+        let fx = rescan_fixture("admin_handler_rescan_exclusive").await;
+        let RescanFixture {
+            guard,
+            db,
+            supervisor,
+            targets,
+            profiles,
+            service,
+        } = fx;
+        let service = Arc::new(service);
+        let request = || rescan_request(vec![rescan_range(2000, 2100)], None);
+        let rescan = |service: Arc<InterchainAdminServiceImpl>| async move {
+            service
+                .rescan_block_ranges(request_with_key(request(), KEY))
+                .await
+        };
+
+        // Readers wait too: the rescan parks between its two reads, so the
+        // reads are proved to be under the lock, not only the write.
+        let client = guard.client();
+        let table_lock = client.begin().await.unwrap();
+        table_lock
+            .execute_unprepared("LOCK TABLE indexer_failures IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let caller = tokio::spawn(rescan(service.clone()));
+        blocked_session(&guard).await;
+
+        let status = stop_bridge(&service).await.expect_err("the rescan runs");
+        assert_eq!(status.code(), Code::Aborted, "{status:?}");
+        let status = rescan(service.clone()).await.expect_err("a second rescan");
+        assert_eq!(status.code(), Code::Aborted, "{status:?}");
+
+        // The request goes away: the rescan goes on, and keeps the lock.
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        let status = stop_bridge(&service).await.expect_err("still running");
+        assert_eq!(status.code(), Code::Aborted, "{status:?}");
+        table_lock.commit().await.unwrap();
+        eventually("the lock", async || {
+            supervisor
+                .exclusive(&BTreeSet::from([1]), |_| async {})
+                .is_ok()
+        })
+        .await;
+        let fx = RescanFixture {
+            service: rescan_service(
+                auth_with_key("tester", KEY),
+                &db,
+                &targets,
+                &profiles,
+                &supervisor,
+            ),
+            guard,
+            db,
+            supervisor,
+            targets,
+            profiles,
+        };
+        assert_eq!(fx.failure_bounds().await, vec![(2000, 2100)]);
+        assert_eq!(fx.audit_log().await.len(), 1);
+
+        // The other way round: another operation holds the bridge.
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let holder = fx
+            .supervisor
+            .exclusive(&BTreeSet::from([1]), |_guards| async move {
+                released.await.ok();
+            })
+            .unwrap();
+        let status = fx
+            .rescan(rescan_request(vec![rescan_range(5000, 5100)], None))
+            .await
+            .expect_err("the bridge is busy");
+        assert_eq!(status.code(), Code::Aborted, "{status:?}");
+        assert!(status.message().contains("retry"), "{}", status.message());
+        // A dry run takes no lock.
+        fx.rescan(rescan_request(vec![rescan_range(5000, 5100)], Some(true)))
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+        holder.await.unwrap();
+        assert_eq!(fx.failure_bounds().await, vec![(2000, 2100)]);
     }
 }

@@ -134,10 +134,16 @@ impl BridgeGuard {
         self.lock.clone()
     }
 
-    // Read by the operator API, which gets several guards at once.
-    #[allow(dead_code)]
     pub(crate) fn bridge_id(&self) -> i32 {
         self.slot.bridge.bridge_id
+    }
+
+    pub(crate) fn phase(&self) -> BridgePhase {
+        self.slot.state().phase.clone()
+    }
+
+    pub(crate) fn operator_stopped(&self) -> bool {
+        self.slot.state().operator_stopped
     }
 }
 

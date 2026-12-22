@@ -11,7 +11,7 @@
 mod instance_db;
 mod slot;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -32,6 +32,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tracing::Instrument;
 
 pub(crate) use self::slot::{BridgeGuard, BridgePhase, BridgeSnapshot};
 use self::{
@@ -65,8 +66,6 @@ impl SupervisorDeps {
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-// Returned to the operator API.
-#[allow(dead_code)]
 pub(crate) enum ExclusiveError {
     #[error("the service is shutting down")]
     ShuttingDown,
@@ -78,8 +77,6 @@ pub(crate) struct BridgeSupervisor {
     slots: BTreeMap<i32, Arc<BridgeSlot>>,
     deps: Arc<SupervisorDeps>,
     /// The operations in progress.
-    // Used by `exclusive`, which only the operator API calls.
-    #[allow(dead_code)]
     tasks: TaskTracker,
     /// Cancelled once the shutdown began: no instance is started after that.
     closing: CancellationToken,
@@ -141,8 +138,6 @@ impl BridgeSupervisor {
     /// every bridge of `bridge_ids` that has a slot. Never waits for a lock.
     /// The locks are held until the operation ends, also when it drops its
     /// guards early or never takes them into its future.
-    // The entry point of the operator API.
-    #[allow(dead_code)]
     pub(crate) fn exclusive<F, Fut, T>(
         self: &Arc<Self>,
         bridge_ids: &BTreeSet<i32>,
@@ -176,7 +171,19 @@ impl BridgeSupervisor {
             let _locks = locks;
             operation(guards).await
         };
+        // The span carries the id of the request into the log of the operation.
+        let task = task.in_current_span();
         Ok(self.tasks.spawn_on(task, &self.deps.runtime))
+    }
+
+    /// Whether the bridge is one the supervisor runs operations on.
+    pub(crate) fn has_slot(&self, bridge_id: i32) -> bool {
+        self.slots.contains_key(&bridge_id)
+    }
+
+    /// The budgets of a stop and of a fence.
+    pub(crate) fn lifecycle_settings(&self) -> &IndexerLifecycleSettings {
+        &self.deps.lifecycle
     }
 
     fn ensure_open(&self) -> Result<(), ExclusiveError> {
@@ -204,8 +211,6 @@ impl BridgeSupervisor {
 
     /// Builds and starts a fresh instance. Nothing to do when one is live. The
     /// error is redacted.
-    // Called by the operator API; `launch` starts the first instance.
-    #[allow(dead_code)]
     pub(crate) async fn start(&self, guard: &BridgeGuard) -> anyhow::Result<()> {
         self.settle(guard, self.deps.fence_deadline()).await?;
         if matches!(guard.slot.state().occupant, Occupant::Live { .. }) {

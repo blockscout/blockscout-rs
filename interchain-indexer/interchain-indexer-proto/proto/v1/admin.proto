@@ -41,8 +41,38 @@ service InterchainAdminService {
   // NULL-ing, no stats recount). Requests may not touch open failed ranges, the
   // unscanned catch-up interval, or blocks at/after the realtime cursor. Use
   // `dry_run` first. The estimate is approximate: the replay budget is shared
-  // with real failed ranges of the bridge.
+  // with real failed ranges of the bridge. `409` while another operation runs on
+  // one of the bridges or the service is shutting down.
   rpc RescanBlockRanges(RescanBlockRangesRequest) returns (RescanBlockRangesResponse) {
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      security: {
+        security_requirement: {key: "ApiKeyAuth"}
+      }
+      tags: "Admin"
+    };
+  }
+
+  // Stops the indexer of one bridge; the service and the other bridges go on.
+  // The message buffer is written first, unless that takes longer than the drain
+  // budget: then the indexer is stopped by force. On AMB and xDai bridges,
+  // validator confirmations of messages in flight can be missing afterwards, as
+  // after a restart of the service. The stop is kept in memory only: a restart
+  // of the service starts the bridge again. `409` while another operation runs on
+  // the bridge, the service is shutting down, or database sessions of the
+  // stopped indexer are still open; a retry ends them.
+  rpc StopBridgeIndexer(StopBridgeIndexerRequest) returns (BridgeLifecycleResponse) {
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      security: {
+        security_requirement: {key: "ApiKeyAuth"}
+      }
+      tags: "Admin"
+    };
+  }
+
+  // Starts a fresh indexer for a stopped or failed bridge. `409` while another
+  // operation runs on the bridge, the service is shutting down, or database
+  // sessions of the previous indexer are still open; a retry ends them.
+  rpc StartBridgeIndexer(StartBridgeIndexerRequest) returns (BridgeLifecycleResponse) {
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       security: {
         security_requirement: {key: "ApiKeyAuth"}
@@ -131,4 +161,28 @@ message RescanBlockRangesResponse {
   // Total blocks in `scheduled_ranges`.
   uint64 requested_blocks = 3;
   repeated RescanBridgeEstimate estimates = 4;
+}
+
+message StopBridgeIndexerRequest {
+  int32 bridge_id = 1;
+  // Why the indexer is stopped (1..1000 characters), e.g. a ticket link.
+  string reason = 2;
+}
+
+message StartBridgeIndexerRequest {
+  int32 bridge_id = 1;
+  // Why the indexer is started (1..1000 characters), e.g. a ticket link.
+  string reason = 2;
+}
+
+message BridgeLifecycleResponse {
+  // Audit-log row id; `null` when nothing had to change.
+  optional int64 audit_id = 1;
+  // `running`, `stopped` or `failed: <reason>`.
+  string state_before = 2;
+  string state_after = 3;
+  bool changed = 4;
+  // Stop only: `true` when the message buffer was written before the stop.
+  // `null` for a start, and when no indexer was running.
+  optional bool drained = 5;
 }

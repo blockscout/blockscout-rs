@@ -45,7 +45,7 @@ use crate::{
 };
 
 /// The indexing task of a fake instance.
-type Work = Arc<
+pub(crate) type Work = Arc<
     dyn Fn(CancellationToken, InterchainDatabase) -> BoxFuture<'static, anyhow::Result<()>>
         + Send
         + Sync,
@@ -100,7 +100,7 @@ async fn query(db: &InterchainDatabase, sql: &str) -> anyhow::Result<()> {
 }
 
 /// Opens a session, then waits for the stop and takes `stop_time` to leave.
-fn healthy_stopping_in(stop_time: Duration) -> Work {
+pub(crate) fn healthy_stopping_in(stop_time: Duration) -> Work {
     Arc::new(move |stop, db| {
         async move {
             query(&db, "SELECT 1").await?;
@@ -112,12 +112,12 @@ fn healthy_stopping_in(stop_time: Duration) -> Work {
     })
 }
 
-fn healthy() -> Work {
+pub(crate) fn healthy() -> Work {
     healthy_stopping_in(Duration::ZERO)
 }
 
 /// Ignores the stop signal.
-fn stuck() -> Work {
+pub(crate) fn stuck() -> Work {
     Arc::new(|_, db| {
         async move {
             query(&db, "SELECT 1").await?;
@@ -128,7 +128,7 @@ fn stuck() -> Work {
 }
 
 /// Fails once `die` is notified, with a statement in flight.
-fn dying(die: Arc<Notify>) -> Work {
+pub(crate) fn dying(die: Arc<Notify>) -> Work {
     Arc::new(move |_, db| {
         let die = die.clone();
         async move {
@@ -158,16 +158,16 @@ fn ticking(ticks: Arc<AtomicUsize>) -> Work {
 }
 
 #[derive(Clone)]
-enum FakeStart {
+pub(crate) enum FakeStart {
     Works,
     Fails(&'static str),
     /// Never returns; notifies on entry.
     Hangs(Arc<Notify>),
 }
 
-struct Fake {
-    work: Work,
-    start: FakeStart,
+pub(crate) struct Fake {
+    pub(crate) work: Work,
+    pub(crate) start: FakeStart,
 }
 
 impl From<Work> for Fake {
@@ -179,7 +179,7 @@ impl From<Work> for Fake {
     }
 }
 
-fn bridge(bridge_id: i32) -> BridgeConfig {
+pub(crate) fn bridge(bridge_id: i32) -> BridgeConfig {
     BridgeConfig {
         bridge_id,
         name: format!("bridge-{bridge_id}"),
@@ -221,13 +221,41 @@ fn supervisor_deps(
     }
 }
 
-struct Harness {
-    db: TestDbGuard,
-    supervisor: Arc<BridgeSupervisor>,
+/// A supervisor of no bridge, for tests of what sits above it. It opens no
+/// connection.
+pub(crate) fn without_bridges() -> Arc<BridgeSupervisor> {
+    let database = DatabaseSettings {
+        connect: DatabaseConnectSettings::Url("postgres://unused:unused@localhost/unused".into()),
+        connect_options: Default::default(),
+        create_database: false,
+        run_migrations: false,
+    };
+    let factory: IndexerFactory = Arc::new(|_, _| Ok(None));
+    BridgeSupervisor::launch(
+        SupervisorDeps {
+            database,
+            lifecycle: Default::default(),
+            token_info: None,
+            read_settings: StatsReadSettings::default(),
+            indexed_chains: IndexedChains::from_bridges([]),
+            factory,
+            runtime: Handle::current(),
+        },
+        &[],
+        CancellationToken::new(),
+    )
+    .now_or_never()
+    .expect("nothing to wait for")
+    .unwrap()
+}
+
+pub(crate) struct Harness {
+    pub(crate) db: TestDbGuard,
+    pub(crate) supervisor: Arc<BridgeSupervisor>,
     builds: Arc<AtomicUsize>,
 }
 
-async fn harness_with(
+pub(crate) async fn harness_with(
     name: &str,
     lifecycle: IndexerLifecycleSettings,
     fakes: Vec<(i32, Fake)>,
@@ -269,7 +297,7 @@ async fn launch_fakes(
     }
 }
 
-async fn harness(name: &str, fakes: Vec<(i32, Work)>) -> Harness {
+pub(crate) async fn harness(name: &str, fakes: Vec<(i32, Work)>) -> Harness {
     harness_with(
         name,
         Default::default(),
@@ -282,7 +310,12 @@ async fn harness(name: &str, fakes: Vec<(i32, Work)>) -> Harness {
 }
 
 impl Harness {
-    fn builds(&self) -> usize {
+    /// What a termination signal does first.
+    pub(crate) fn begin_closing(&self) {
+        self.supervisor.closing.cancel();
+    }
+
+    pub(crate) fn builds(&self) -> usize {
         self.builds.load(Ordering::SeqCst)
     }
 
@@ -319,18 +352,18 @@ impl Harness {
         .await
     }
 
-    fn phase(&self, bridge_id: i32) -> BridgePhase {
+    pub(crate) fn phase(&self, bridge_id: i32) -> BridgePhase {
         self.supervisor.slots[&bridge_id].state().phase.clone()
     }
 
-    fn pool_name(&self, bridge_id: i32) -> Option<String> {
+    pub(crate) fn pool_name(&self, bridge_id: i32) -> Option<String> {
         match &self.supervisor.slots[&bridge_id].state().occupant {
             Occupant::Live { db, .. } | Occupant::Unfenced(db) => Some(db.name().to_string()),
             Occupant::Empty => None,
         }
     }
 
-    async fn sessions(&self, bridge_id: i32) -> i64 {
+    pub(crate) async fn sessions(&self, bridge_id: i32) -> i64 {
         sessions(&self.db, &bridge_session_prefix(bridge_id)).await
     }
 }
@@ -347,7 +380,7 @@ async fn sessions(db: &TestDbGuard, prefix: &str) -> i64 {
     .await
 }
 
-async fn count(db: &TestDbGuard, sql: &str) -> i64 {
+pub(crate) async fn count(db: &TestDbGuard, sql: &str) -> i64 {
     db.client()
         .query_one(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
@@ -360,7 +393,17 @@ async fn count(db: &TestDbGuard, sql: &str) -> i64 {
         .unwrap()
 }
 
-async fn eventually(what: &str, mut condition: impl AsyncFnMut() -> bool) {
+/// Waits until one session of the database is blocked on a lock.
+pub(crate) async fn blocked_session(db: &TestDbGuard) {
+    let sql = "SELECT count(*) AS n FROM pg_stat_activity \
+               WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    eventually("a session blocked on a lock", async || {
+        count(db, sql).await == 1
+    })
+    .await;
+}
+
+pub(crate) async fn eventually(what: &str, mut condition: impl AsyncFnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !condition().await {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");

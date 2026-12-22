@@ -593,7 +593,7 @@ pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
         cluster_registry.clone(),
     ));
     let status_service = Arc::new(StatusServiceImpl::new(
-        supervisor,
+        supervisor.clone(),
         db.clone(),
         targets.clone(),
     ));
@@ -603,6 +603,7 @@ pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
         token_info_service.clone(),
         targets.clone(),
         replay_profiles,
+        supervisor,
     ));
     let router = Router {
         health,
