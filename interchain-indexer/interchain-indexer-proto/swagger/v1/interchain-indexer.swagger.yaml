@@ -2177,6 +2177,19 @@ definitions:
         type: string
       extra_info:
         type: object
+      bridge_id:
+        type: integer
+        format: int32
+      bridge_name:
+        type: string
+      operator_stopped:
+        type: boolean
+        description: |-
+          `true` when an operator stopped the bridge. Lasts until it is started or the
+          service restarts.
+      state_since:
+        type: string
+        description: When the current state began.
   v1InterchainMessage:
     type: object
     properties:

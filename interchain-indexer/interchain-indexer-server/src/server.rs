@@ -4,7 +4,10 @@ use crate::{
     auth::WriteApiAuth,
     config::{load_clusters_from_file, validate_clusters},
     create_provider_pools_from_chains,
-    indexers::{IndexingTarget, enumerate_indexing_targets, reconcile_catchup_floors},
+    indexers::{
+        IndexerDeps, IndexingTarget, build_indexer, enumerate_indexing_targets,
+        reconcile_catchup_floors,
+    },
     load_bridges_from_file, load_chains_from_file, logging,
     proto::{
         health_actix::route_health, health_server::HealthServer,
@@ -25,15 +28,19 @@ use crate::{
         collect_indexing_progress,
     },
     settings::Settings,
-    spawn_configured_indexers,
+    supervisor::{BridgeSupervisor, SupervisorDeps, run_shutdown, termination_signal},
 };
+use anyhow::Context;
 use blockscout_endpoint_swagger::route_swagger;
-use blockscout_service_launcher::{database, launcher, launcher::LaunchSettings};
+use blockscout_service_launcher::{
+    database, launcher,
+    launcher::{GracefulShutdownHandler, LaunchSettings},
+};
 use chrono::NaiveDateTime;
 use interchain_indexer_entity::{bridge_contracts, bridges, chains};
 use interchain_indexer_logic::{
     ChainInfoService, IndexedChains, InterchainDatabase, OverlapTransition, StatsReadSettings,
-    StatsService, StopMode, TokenInfoService,
+    StatsService, TokenInfoService,
     indexer::metrics::{
         FAILED_BLOCKS, INDEXER_CATCHUP_BLOCKS_REMAINING, INDEXER_CATCHUP_PROGRESS,
         OLDEST_OPEN_HOLE_AGE_SECONDS,
@@ -46,14 +53,15 @@ use interchain_indexer_proto::blockscout::interchain_indexer::v1::{
 };
 use migration::Migrator;
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
 const SERVICE_NAME: &str = "interchain_indexer";
 
 /// Refresh interval for the indexing-progress gauges. A module constant, not a
 /// setting: there is no operational decision behind it and a setting would
 /// grow the ENV surface.
 const PROGRESS_METRICS_REFRESH: Duration = Duration::from_secs(60);
-/// How long the indexers have to stop and drain on shutdown.
-const INDEXER_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Spawns a Tokio task that recomputes both `stats_chains` and
 /// `stats_chains_by_bridge` on a fixed interval.
@@ -335,6 +343,12 @@ pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
     // Before any heavy initialization, so a malformed key catalogue fails fast.
     let write_api_auth = Arc::new(WriteApiAuth::from_settings(&settings.write_api)?);
 
+    let lifecycle_settings = settings.indexer_lifecycle.clone();
+    anyhow::ensure!(
+        lifecycle_settings.db_max_connections_per_bridge >= 1,
+        "indexer_lifecycle.db_max_connections_per_bridge must be at least 1"
+    );
+
     let health = Arc::new(HealthService::default());
 
     let db_connection =
@@ -521,14 +535,36 @@ pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
         settings.chain_info.clone(),
     ));
 
-    let indexers = spawn_configured_indexers(
-        stats.clone(),
-        &bridges,
-        &chains,
-        &chain_providers,
-        &settings,
-    )
-    .await?;
+    let indexer_deps = IndexerDeps::new(&chains, chain_providers.clone(), settings.clone());
+    let supervisor_deps = SupervisorDeps {
+        database: settings.database.clone(),
+        lifecycle: lifecycle_settings.clone(),
+        token_info: Some(token_info_service.clone()),
+        read_settings: StatsReadSettings {
+            include_zero_chains: settings.stats.include_zero_chains,
+        },
+        indexed_chains: (*indexed_chains).clone(),
+        factory: Arc::new(move |bridge, stats| build_indexer(bridge, &indexer_deps, stats)),
+        runtime: tokio::runtime::Handle::current(),
+    };
+
+    // From here on SIGTERM and SIGINT no longer end the process by themselves:
+    // nothing long may run between the registration and the shutdown task.
+    let signal = termination_signal()?;
+    let graceful_shutdown = GracefulShutdownHandler::new();
+    let closing = CancellationToken::new();
+    let (supervisor_tx, supervisor_rx) = oneshot::channel();
+    let shutdown_task = tokio::spawn(run_shutdown(
+        signal,
+        graceful_shutdown.shutdown_token.clone(),
+        closing.clone(),
+        supervisor_rx,
+        lifecycle_settings,
+    ));
+
+    let supervisor = BridgeSupervisor::launch(supervisor_deps, &bridges, closing).await?;
+    // Fails only when the shutdown task is gone.
+    let _ = supervisor_tx.send(supervisor.clone());
 
     // let example = ExampleIndexer::new(
     //     db.clone(),
@@ -557,7 +593,7 @@ pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
         cluster_registry.clone(),
     ));
     let status_service = Arc::new(StatusServiceImpl::new(
-        indexers.clone(),
+        supervisor,
         db.clone(),
         targets.clone(),
     ));
@@ -588,24 +624,15 @@ pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
         service_name: SERVICE_NAME.to_string(),
         server: settings.server,
         metrics: settings.metrics,
-        graceful_shutdown: Default::default(),
+        graceful_shutdown: graceful_shutdown.clone(),
     };
 
     let launch_result = launcher::launch(launch_settings, http_router, grpc_router).await;
 
-    let deadline = tokio::time::Instant::now() + INDEXER_STOP_TIMEOUT;
-    futures::future::join_all(indexers.iter().map(|indexer| async move {
-        let lifecycle = indexer.lifecycle();
-        let report = lifecycle.stop(StopMode::Graceful { deadline }).await;
-        tracing::info!(
-            bridge_id = lifecycle.bridge_id(),
-            graceful = report.graceful,
-            drained = report.drained,
-            reason = ?report.ended,
-            "indexer stopped"
-        );
-    }))
-    .await;
+    // The launcher cancels the token itself; this keeps the wait below finite
+    // however it returned.
+    graceful_shutdown.shutdown_token.cancel();
+    shutdown_task.await.context("the shutdown task failed")?;
 
     //example.stop_indexing().await;
 

@@ -24,6 +24,13 @@ message IndexerStatus {
   string state = 3;
   string init_timestamp = 4;
   optional google.protobuf.Struct extra_info = 5;
+  optional int32 bridge_id = 6;
+  optional string bridge_name = 7;
+  // `true` when an operator stopped the bridge. Lasts until it is started or the
+  // service restarts.
+  optional bool operator_stopped = 8;
+  // When the current state began.
+  optional string state_since = 9;
 }
 
 message FullStatus {

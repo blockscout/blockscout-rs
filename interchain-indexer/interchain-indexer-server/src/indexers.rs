@@ -15,271 +15,211 @@ use interchain_indexer_logic::{
 };
 use std::{collections::HashMap, sync::Arc};
 
-pub async fn spawn_configured_indexers(
-    stats: Arc<StatsService>,
-    bridges: &[BridgeConfig],
-    chains: &[ChainConfig],
-    chain_providers: &HashMap<i64, DynProvider<Ethereum>>,
-    settings: &Settings,
-) -> Result<Vec<Arc<dyn CrosschainIndexer>>> {
-    let chain_lookup: HashMap<i64, ChainConfig> = chains
-        .iter()
-        .cloned()
-        .map(|chain| (chain.chain_id, chain))
-        .collect();
+/// What an indexer is built from, apart from its database. It holds no database
+/// handle: an indexer can only write through the `stats` it is given.
+pub(crate) struct IndexerDeps {
+    chain_lookup: HashMap<i64, ChainConfig>,
+    chain_providers: HashMap<i64, DynProvider<Ethereum>>,
+    settings: Settings,
+}
 
-    let mut indexers: Vec<Arc<dyn CrosschainIndexer>> = Vec::new();
-
-    for bridge in bridges {
-        if !bridge.enabled {
-            tracing::info!(bridge_id = bridge.bridge_id, "Skipping disabled bridge");
-            continue;
-        }
-
-        match bridge.bridge_type {
-            BridgeType::AvalancheNative => {
-                let configs = build_avalanche_chain_configs(bridge, &chain_lookup, chain_providers);
-
-                if configs.is_empty() {
-                    tracing::warn!(
-                        bridge_id = bridge.bridge_id,
-                        "No viable chain configurations for Avalanche indexer, skipping"
-                    );
-                    continue;
-                }
-
-                let indexer: Arc<dyn CrosschainIndexer> = match bridge.indexer_type {
-                    IndexerType::IcmIctt => {
-                        let indexer = AvalancheIndexer::new(
-                            stats.clone(),
-                            bridge.bridge_id,
-                            configs,
-                            bridge.home_chain_id,
-                            bridge.process_unknown_chains,
-                            bridge.reconstruct_incoming_ictt_transfers,
-                            &settings.avalanche_indexer,
-                            &settings.buffer_settings,
-                        )
-                        .with_context(|| {
-                            format!(
-                                "failed to spawn Avalanche indexer for bridge {}",
-                                bridge.bridge_id
-                            )
-                        })?;
-
-                        Arc::new(indexer)
-                    }
-                    _ => {
-                        tracing::error!(
-                            bridge_id = bridge.bridge_id,
-                            indexer_type =? bridge.indexer_type,
-                            "Unsupported indexer type for Avalanche indexer"
-                        );
-                        continue;
-                    }
-                };
-
-                // Start indexer asynchronously.
-                // NOTE: CrosschainIndexer::start is responsible for spawning internal tasks.
-                // We intentionally don't keep JoinHandles here.
-                // If start fails, we treat it as fatal for this indexer instance and skip it.
-                if let Err(err) = indexer.start().await.with_context(|| {
-                    format!(
-                        "failed to start Avalanche indexer for bridge {}",
-                        bridge.bridge_id
-                    )
-                }) {
-                    tracing::error!(
-                        bridge_id = bridge.bridge_id,
-                        err = ?err,
-                        "Failed to start Avalanche indexer"
-                    );
-                    continue;
-                }
-
-                tracing::info!(bridge_id = bridge.bridge_id, "Started Avalanche indexer");
-                indexers.push(indexer);
-            }
-            BridgeType::Amb => {
-                log_amb_floor_divergence(bridge);
-                let configs = build_amb_chain_configs(bridge, &chain_lookup, chain_providers);
-
-                if configs.is_empty() {
-                    tracing::warn!(
-                        bridge_id = bridge.bridge_id,
-                        "No viable chain configurations for AMB indexer, skipping"
-                    );
-                    continue;
-                }
-
-                let indexer: Arc<dyn CrosschainIndexer> = match bridge.indexer_type {
-                    IndexerType::AMB => {
-                        let indexer = AmbIndexer::new(
-                            stats.clone(),
-                            bridge.bridge_id,
-                            configs,
-                            &settings.amb_indexer,
-                            &settings.buffer_settings,
-                        )
-                        .with_context(|| {
-                            format!(
-                                "failed to spawn AMB indexer for bridge {}",
-                                bridge.bridge_id
-                            )
-                        })?;
-
-                        Arc::new(indexer)
-                    }
-                    _ => {
-                        tracing::error!(
-                            bridge_id = bridge.bridge_id,
-                            indexer_type =? bridge.indexer_type,
-                            "Unsupported indexer type for AMB bridge"
-                        );
-                        continue;
-                    }
-                };
-
-                if let Err(err) = indexer.start().await.with_context(|| {
-                    format!(
-                        "failed to start AMB indexer for bridge {}",
-                        bridge.bridge_id
-                    )
-                }) {
-                    tracing::error!(
-                        bridge_id = bridge.bridge_id,
-                        err = ?err,
-                        "Failed to start AMB indexer"
-                    );
-                    continue;
-                }
-
-                tracing::info!(bridge_id = bridge.bridge_id, "Started AMB indexer");
-                indexers.push(indexer);
-            }
-            BridgeType::Xdai => {
-                let configs = build_xdai_chain_configs(bridge, &chain_lookup, chain_providers);
-
-                if configs.is_empty() {
-                    tracing::warn!(
-                        bridge_id = bridge.bridge_id,
-                        "No viable chain configurations for xDai indexer, skipping"
-                    );
-                    continue;
-                }
-
-                let indexer: Arc<dyn CrosschainIndexer> = match bridge.indexer_type {
-                    IndexerType::XDai => {
-                        let indexer = XDaiIndexer::new(
-                            stats.clone(),
-                            bridge.bridge_id,
-                            configs,
-                            &settings.xdai_indexer,
-                            &settings.buffer_settings,
-                        )
-                        .with_context(|| {
-                            format!(
-                                "failed to spawn xDai indexer for bridge {}",
-                                bridge.bridge_id
-                            )
-                        })?;
-
-                        Arc::new(indexer)
-                    }
-                    _ => {
-                        tracing::error!(
-                            bridge_id = bridge.bridge_id,
-                            indexer_type =? bridge.indexer_type,
-                            "Unsupported indexer type for xDai bridge"
-                        );
-                        continue;
-                    }
-                };
-
-                if let Err(err) = indexer.start().await.with_context(|| {
-                    format!(
-                        "failed to start xDai indexer for bridge {}",
-                        bridge.bridge_id
-                    )
-                }) {
-                    tracing::error!(
-                        bridge_id = bridge.bridge_id,
-                        err = ?err,
-                        "Failed to start xDai indexer"
-                    );
-                    continue;
-                }
-
-                tracing::info!(bridge_id = bridge.bridge_id, "Started xDai indexer");
-                indexers.push(indexer);
-            }
-            BridgeType::OpInterop => {
-                let configs =
-                    build_op_interop_chain_configs(bridge, &chain_lookup, chain_providers);
-
-                if configs.is_empty() {
-                    tracing::warn!(
-                        bridge_id = bridge.bridge_id,
-                        "No viable chain configurations for OP interop indexer, skipping"
-                    );
-                    continue;
-                }
-
-                let indexer: Arc<dyn CrosschainIndexer> = match bridge.indexer_type {
-                    IndexerType::OpInterop => {
-                        let indexer = OpInteropIndexer::new(
-                            stats.clone(),
-                            bridge.bridge_id,
-                            configs,
-                            &settings.op_interop_indexer,
-                            &settings.buffer_settings,
-                        )
-                        .with_context(|| {
-                            format!(
-                                "failed to spawn OP interop indexer for bridge {}",
-                                bridge.bridge_id
-                            )
-                        })?;
-
-                        Arc::new(indexer)
-                    }
-                    _ => {
-                        tracing::error!(
-                            bridge_id = bridge.bridge_id,
-                            indexer_type =? bridge.indexer_type,
-                            "Unsupported indexer type for OP interop bridge"
-                        );
-                        continue;
-                    }
-                };
-
-                if let Err(err) = indexer.start().await.with_context(|| {
-                    format!(
-                        "failed to start OP interop indexer for bridge {}",
-                        bridge.bridge_id
-                    )
-                }) {
-                    tracing::error!(
-                        bridge_id = bridge.bridge_id,
-                        err = ?err,
-                        "Failed to start OP interop indexer"
-                    );
-                    continue;
-                }
-
-                tracing::info!(bridge_id = bridge.bridge_id, "Started OP interop indexer");
-                indexers.push(indexer);
-            }
-            _ => {
-                tracing::warn!(
-                    bridge_id = bridge.bridge_id,
-                    bridge_type =? bridge.bridge_type,
-                    "No indexer has been implemented for this bridge type yet."
-                );
-            }
+impl IndexerDeps {
+    pub(crate) fn new(
+        chains: &[ChainConfig],
+        chain_providers: HashMap<i64, DynProvider<Ethereum>>,
+        settings: Settings,
+    ) -> Self {
+        Self {
+            chain_lookup: chains
+                .iter()
+                .cloned()
+                .map(|chain| (chain.chain_id, chain))
+                .collect(),
+            chain_providers,
+            settings,
         }
     }
-    Ok(indexers)
+}
+
+/// Builds the indexer of one bridge, without starting it. `None` when this
+/// bridge cannot have one (no viable chains, a mismatched `indexer_type`, or a
+/// bridge type that is not implemented); the reason is logged.
+pub(crate) fn build_indexer(
+    bridge: &BridgeConfig,
+    deps: &IndexerDeps,
+    stats: Arc<StatsService>,
+) -> Result<Option<Arc<dyn CrosschainIndexer>>> {
+    let IndexerDeps {
+        chain_lookup,
+        chain_providers,
+        settings,
+    } = deps;
+
+    // No `_` arm: a new bridge type must not compile until it is handled here.
+    let indexer: Arc<dyn CrosschainIndexer> = match bridge.bridge_type {
+        BridgeType::AvalancheNative => {
+            let configs = build_avalanche_chain_configs(bridge, chain_lookup, chain_providers);
+
+            if configs.is_empty() {
+                tracing::warn!(
+                    bridge_id = bridge.bridge_id,
+                    "No viable chain configurations for Avalanche indexer, skipping"
+                );
+                return Ok(None);
+            }
+
+            match bridge.indexer_type {
+                IndexerType::IcmIctt => Arc::new(
+                    AvalancheIndexer::new(
+                        stats,
+                        bridge.bridge_id,
+                        configs,
+                        bridge.home_chain_id,
+                        bridge.process_unknown_chains,
+                        bridge.reconstruct_incoming_ictt_transfers,
+                        &settings.avalanche_indexer,
+                        &settings.buffer_settings,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "failed to spawn Avalanche indexer for bridge {}",
+                            bridge.bridge_id
+                        )
+                    })?,
+                ),
+                _ => {
+                    tracing::error!(
+                        bridge_id = bridge.bridge_id,
+                        indexer_type =? bridge.indexer_type,
+                        "Unsupported indexer type for Avalanche indexer"
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+        BridgeType::Amb => {
+            log_amb_floor_divergence(bridge);
+            let configs = build_amb_chain_configs(bridge, chain_lookup, chain_providers);
+
+            if configs.is_empty() {
+                tracing::warn!(
+                    bridge_id = bridge.bridge_id,
+                    "No viable chain configurations for AMB indexer, skipping"
+                );
+                return Ok(None);
+            }
+
+            match bridge.indexer_type {
+                IndexerType::AMB => Arc::new(
+                    AmbIndexer::new(
+                        stats,
+                        bridge.bridge_id,
+                        configs,
+                        &settings.amb_indexer,
+                        &settings.buffer_settings,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "failed to spawn AMB indexer for bridge {}",
+                            bridge.bridge_id
+                        )
+                    })?,
+                ),
+                _ => {
+                    tracing::error!(
+                        bridge_id = bridge.bridge_id,
+                        indexer_type =? bridge.indexer_type,
+                        "Unsupported indexer type for AMB bridge"
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+        BridgeType::Xdai => {
+            let configs = build_xdai_chain_configs(bridge, chain_lookup, chain_providers);
+
+            if configs.is_empty() {
+                tracing::warn!(
+                    bridge_id = bridge.bridge_id,
+                    "No viable chain configurations for xDai indexer, skipping"
+                );
+                return Ok(None);
+            }
+
+            match bridge.indexer_type {
+                IndexerType::XDai => Arc::new(
+                    XDaiIndexer::new(
+                        stats,
+                        bridge.bridge_id,
+                        configs,
+                        &settings.xdai_indexer,
+                        &settings.buffer_settings,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "failed to spawn xDai indexer for bridge {}",
+                            bridge.bridge_id
+                        )
+                    })?,
+                ),
+                _ => {
+                    tracing::error!(
+                        bridge_id = bridge.bridge_id,
+                        indexer_type =? bridge.indexer_type,
+                        "Unsupported indexer type for xDai bridge"
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+        BridgeType::OpInterop => {
+            let configs = build_op_interop_chain_configs(bridge, chain_lookup, chain_providers);
+
+            if configs.is_empty() {
+                tracing::warn!(
+                    bridge_id = bridge.bridge_id,
+                    "No viable chain configurations for OP interop indexer, skipping"
+                );
+                return Ok(None);
+            }
+
+            match bridge.indexer_type {
+                IndexerType::OpInterop => Arc::new(
+                    OpInteropIndexer::new(
+                        stats,
+                        bridge.bridge_id,
+                        configs,
+                        &settings.op_interop_indexer,
+                        &settings.buffer_settings,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "failed to spawn OP interop indexer for bridge {}",
+                            bridge.bridge_id
+                        )
+                    })?,
+                ),
+                _ => {
+                    tracing::error!(
+                        bridge_id = bridge.bridge_id,
+                        indexer_type =? bridge.indexer_type,
+                        "Unsupported indexer type for OP interop bridge"
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+        BridgeType::Lockmint => {
+            tracing::warn!(
+                bridge_id = bridge.bridge_id,
+                bridge_type =? bridge.bridge_type,
+                "No indexer has been implemented for this bridge type yet."
+            );
+            return Ok(None);
+        }
+    };
+
+    Ok(Some(indexer))
 }
 
 fn build_amb_chain_configs(
@@ -786,7 +726,7 @@ pub(crate) fn plan_bridge(bridge: &BridgeConfig) -> Vec<ChainPlan<'_>> {
 /// with no transfer contract configured — accepted by design (AMB-only
 /// operation is supported), but the operator should know the range.
 ///
-/// Startup-only: called once per running AMB bridge, not from `plan_bridge`.
+/// Called each time an AMB indexer is built, not from `plan_bridge`.
 fn log_amb_floor_divergence(bridge: &BridgeConfig) {
     for plan in plan_bridge(bridge) {
         let Some(proxy_floor) = plan.start_block() else {

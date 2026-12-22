@@ -4,7 +4,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use interchain_indexer_entity::indexer_checkpoints;
 use interchain_indexer_logic::{
-    CrosschainIndexer, InterchainDatabase,
+    InterchainDatabase,
     indexer::progress::{CatchupProgress, CheckpointCursors},
 };
 
@@ -15,22 +15,23 @@ use crate::{
         GetIndexingProgressResponse, GetStatusRequest, IndexerStatus, status_service_server::*,
     },
     services::utils::{db_datetime_to_string, map_db_error, sort_json_value},
+    supervisor::{BridgeSnapshot, BridgeSupervisor},
 };
 
 pub struct StatusServiceImpl {
-    pub indexers: Vec<Arc<dyn CrosschainIndexer>>,
+    supervisor: Arc<BridgeSupervisor>,
     db: Arc<InterchainDatabase>,
     targets: Arc<Vec<IndexingTarget>>,
 }
 
 impl StatusServiceImpl {
-    pub fn new(
-        indexers: Vec<Arc<dyn CrosschainIndexer>>,
+    pub(crate) fn new(
+        supervisor: Arc<BridgeSupervisor>,
         db: Arc<InterchainDatabase>,
         targets: Arc<Vec<IndexingTarget>>,
     ) -> Self {
         Self {
-            indexers,
+            supervisor,
             db,
             targets,
         }
@@ -44,7 +45,12 @@ impl StatusService for StatusServiceImpl {
         _request: tonic::Request<GetFullStatusRequest>,
     ) -> Result<tonic::Response<FullStatus>, tonic::Status> {
         Ok(tonic::Response::new(FullStatus {
-            indexers: self.indexers.iter().map(get_indexer_status).collect(),
+            indexers: self
+                .supervisor
+                .snapshot()
+                .into_iter()
+                .map(get_indexer_status)
+                .collect(),
         }))
     }
 
@@ -53,16 +59,17 @@ impl StatusService for StatusServiceImpl {
         request: tonic::Request<GetStatusRequest>,
     ) -> Result<tonic::Response<IndexerStatus>, tonic::Status> {
         let inner = request.into_inner();
-        let indexer = self
-            .indexers
-            .iter()
-            .find(|i| i.name() == inner.indexer_name)
+        let bridge = self
+            .supervisor
+            .snapshot()
+            .into_iter()
+            .find(|bridge| bridge.name == inner.indexer_name)
             .ok_or(tonic::Status::not_found(format!(
                 "Indexer not found: {}",
                 inner.indexer_name
             )))?;
 
-        Ok(tonic::Response::new(get_indexer_status(indexer)))
+        Ok(tonic::Response::new(get_indexer_status(bridge)))
     }
 
     async fn get_indexing_progress(
@@ -155,18 +162,24 @@ pub(crate) async fn collect_indexing_progress(
     Ok(items)
 }
 
-fn get_indexer_status(indexer: &Arc<dyn CrosschainIndexer>) -> IndexerStatus {
-    let status = indexer.get_status();
+fn get_indexer_status(bridge: BridgeSnapshot) -> IndexerStatus {
     IndexerStatus {
-        name: indexer.name(),
-        description: (!indexer.description().is_empty()).then_some(indexer.description()),
-        state: status.state.to_string(),
-        init_timestamp: db_datetime_to_string(status.init_timestamp),
+        name: bridge.name,
+        description: (!bridge.description.is_empty()).then_some(bridge.description),
+        state: bridge.phase.to_string(),
+        init_timestamp: bridge
+            .init_timestamp
+            .map(db_datetime_to_string)
+            .unwrap_or_default(),
         extra_info: {
-            let json = serde_json::Value::Object(status.extra_info.into_iter().collect());
+            let json = serde_json::Value::Object(bridge.extra_info.into_iter().collect());
             let json = sort_json_value(json);
             serde_json::from_value::<prost_wkt_types::Struct>(json).ok()
         },
+        bridge_id: Some(bridge.bridge_id),
+        bridge_name: Some(bridge.bridge_name),
+        operator_stopped: Some(bridge.operator_stopped),
+        state_since: Some(db_datetime_to_string(bridge.phase_since.naive_utc())),
     }
 }
 

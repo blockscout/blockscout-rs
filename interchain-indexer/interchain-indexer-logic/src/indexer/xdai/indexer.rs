@@ -379,7 +379,7 @@ async fn seed_native_sentinel_token_into(
 ///
 /// Deliberately **not** fatal, and the two artifacts disagreed on this until
 /// it was resolved in favour of non-fatal (see `implementation-plan-2.md`
-/// "Source-asset validation"): `spawn_configured_indexers` propagates a
+/// "Source-asset validation"): `build_indexer` propagates a
 /// construction error, so failing here would take the AMB and Avalanche
 /// indexers down too — a service-wide outage traded for a labelling error
 /// confined to one direction of one bridge, in a condition only reachable

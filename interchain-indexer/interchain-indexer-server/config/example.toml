@@ -15,6 +15,12 @@ url = "postgres://postgres:postgres@database:5433/blockscout"
 [example_indexer]
 fetch_interval = 1
 
+# Stopping indexer instances (all fields optional, these are the defaults)
+# [indexer_lifecycle]
+# drain_timeout_secs = 15              # budget of a graceful stop
+# fence_timeout_secs = 5               # budget of ending the stopped instance's database sessions
+# db_max_connections_per_bridge = 4    # pool size of one bridge instance, at least 1
+
 # Avalanche indexer settings (all fields optional, these are the defaults)
 # [avalanche_indexer]
 # pull_interval_ms = 10000
