@@ -112,7 +112,8 @@ statistics. **It cannot be undone.**
 - **The RPC nodes still serve the history** down to the configured
   `started_at_block` of every chain. What they do not serve is lost for good.
   The same is true for blocks below a `started_at_block` that was raised since
-  they were indexed.
+  they were indexed, and for a chain that was removed from the bridge in
+  `bridges.json`: the dry run warns about such a chain.
 - **The RPC of every chain of the bridge works now.** After a wipe there are no
   checkpoints, and without them the indexer needs the current head of every chain
   to start. One chain without a working RPC keeps the whole bridge `failed` and

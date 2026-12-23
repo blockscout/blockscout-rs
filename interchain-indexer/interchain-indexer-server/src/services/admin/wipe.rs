@@ -237,7 +237,19 @@ impl InterchainAdminServiceImpl {
             .collect();
         chains.sort_by_key(|chain| chain.chain_id);
 
-        let mut warnings = Vec::new();
+        // Its data goes too, and nothing indexes it again.
+        let mut warnings: Vec<_> = impact
+            .checkpoints
+            .iter()
+            .map(|checkpoint| checkpoint.chain_id)
+            .filter(|chain_id| chains.iter().all(|chain| chain.chain_id != *chain_id))
+            .map(|chain_id| {
+                format!(
+                    "chain {chain_id} was indexed but is no longer configured for this bridge: \
+                     its data will be deleted and not indexed again"
+                )
+            })
+            .collect();
         if bridge.bridge_type == BridgeType::OpInterop {
             warnings.push(
                 "OP interop provisional and retracted observations cannot be read again"
@@ -1315,18 +1327,25 @@ mod tests {
         assert_eq!(fx.harness.builds(), 2);
         assert!(fx.record().is_none());
 
-        // A stopped bridge without a checkpoint.
+        // A stopped bridge whose only checkpoint is of a chain that is not
+        // configured any more.
         fx.stop(true).await;
         execute(
             &fx.db(),
-            "DELETE FROM indexer_checkpoints WHERE bridge_id = 1",
+            "UPDATE indexer_checkpoints SET chain_id = 100 WHERE bridge_id = 1",
         )
         .await;
         let impact = fx.call(dry(1)).await.unwrap().impact.unwrap();
         assert!(!impact.will_start);
         assert_eq!(impact.state, "stopped");
+        assert_eq!(impact.chains.len(), 1);
         assert_eq!(impact.chains[0].realtime_cursor, None);
         assert_eq!(impact.chains[0].catchup_max_cursor, None);
+        assert!(
+            impact.warnings[0].starts_with("chain 100 was indexed but is no longer configured"),
+            "{:?}",
+            impact.warnings
+        );
         assert!(
             impact
                 .warnings
