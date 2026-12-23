@@ -67,9 +67,10 @@ paths:
         name. The token is valid for 10 minutes, for the key that asked for it, and
         for one reset: a committed reset of the bridge ends it, a failed one does
         not. The response is returned as soon as the reset is accepted; it runs in
-        the background, see `last_reset` of the bridge in
-        `GET /api/v1/status/indexers`. The deletion is one transaction: when it
-        fails, nothing is deleted and the indexer is started again. A bridge
+        the background. Meanwhile the `state` of the bridge in
+        `GET /api/v1/status/indexers` is `resetting`; another dry run tells how it
+        ended, see `last_reset`. The deletion is one transaction: when it fails,
+        nothing is deleted and the indexer is started again. A bridge
         stopped by an operator stays stopped. A restart or shutdown of the service
         during the deletion abandons the reset; request it again.
 
@@ -2323,6 +2324,7 @@ definitions:
         type: string
       state:
         type: string
+        description: '`running`, `stopping`, `stopped`, `resetting` or `failed: <reason>`.'
       init_timestamp:
         type: string
       extra_info:
@@ -2340,9 +2342,6 @@ definitions:
       state_since:
         type: string
         description: When the current state began.
-      last_reset:
-        $ref: '#/definitions/v1BridgeResetStatus'
-        description: The last `ResetBridge` of this bridge since the service started.
   v1InterchainMessage:
     type: object
     properties:
@@ -2625,8 +2624,13 @@ definitions:
       operation_id:
         type: string
         description: |-
-          Applied only: the reset runs in the background; see `last_reset` of the
-          bridge in `GET /api/v1/status/indexers`.
+          Applied only: the reset runs in the background. A later dry run shows it
+          as `last_reset`.
+      last_reset:
+        $ref: '#/definitions/v1BridgeResetStatus'
+        description: |-
+          Dry run only. The last reset of this bridge since the service started, also
+          one that is still running; `null` when there was none.
   v1ResetBridgeTableRows:
     type: object
     properties:

@@ -11,11 +11,11 @@ use super::{InterchainAdminServiceImpl, audit::AuditedTx, error::AdminError, val
 use crate::{
     auth::{Actor, WriteApiAuth},
     proto::{
-        ResetBridgeChain, ResetBridgeImpact, ResetBridgeRequest, ResetBridgeResponse,
-        ResetBridgeTableRows,
+        BridgeResetStatus, ResetBridgeChain, ResetBridgeImpact, ResetBridgeRequest,
+        ResetBridgeResponse, ResetBridgeTableRows,
     },
     services::utils::db_datetime_to_string,
-    supervisor::{BridgeGuard, BridgeSupervisor, InstanceDb, ResetPhase},
+    supervisor::{BridgeGuard, BridgeSupervisor, InstanceDb, ResetPhase, ResetRecord},
 };
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, Utc};
@@ -183,6 +183,7 @@ impl InterchainAdminServiceImpl {
             confirmation_token: None,
             token_expires_at: None,
             operation_id: Some(operation_id),
+            last_reset: None,
         })
     }
 
@@ -281,7 +282,22 @@ impl InterchainAdminServiceImpl {
             confirmation_token: Some(token),
             token_expires_at: Some(db_datetime_to_string(expires_at.naive_utc())),
             operation_id: None,
+            last_reset: bridge.last_reset.map(reset_status),
         })
+    }
+}
+
+fn reset_status(reset: ResetRecord) -> BridgeResetStatus {
+    BridgeResetStatus {
+        operation_id: reset.operation_id,
+        phase: reset.phase.to_string(),
+        actor: reset.actor,
+        started_at: db_datetime_to_string(reset.started_at.naive_utc()),
+        finished_at: reset
+            .finished_at
+            .map(|at| db_datetime_to_string(at.naive_utc())),
+        audit_id: reset.audit_id,
+        error: reset.error,
     }
 }
 
@@ -398,8 +414,8 @@ impl ResetJob {
                 );
             }
             Err(err) => {
-                // The status is public: it gets the summary, the causes from the
-                // database go into the log only.
+                // The dry run shows the summary; the causes from the database go
+                // into the log only.
                 let summary = err.to_string();
                 let err = redact_urls(&format!("{err:#}"));
                 tracing::error!(
@@ -588,7 +604,7 @@ mod tests {
         },
         services::StatusServiceImpl,
         supervisor::{
-            BridgePhase, ResetRecord,
+            BridgePhase,
             tests::{Fake, FakeStart, Harness, Work, count, eventually, harness, harness_with},
         },
     };
@@ -1016,6 +1032,7 @@ mod tests {
                 confirmation_token: None,
                 token_expires_at: None,
                 operation_id: Some(operation_id.clone()),
+                last_reset: None,
             }
         );
         let record = fx.finished(&operation_id).await;
@@ -1057,7 +1074,7 @@ mod tests {
 
         let status = fx.status().await;
         assert_eq!(status.state, "running");
-        let last = status.last_reset.unwrap();
+        let last = fx.call(dry(1)).await.unwrap().last_reset.unwrap();
         assert_eq!(
             (last.operation_id, last.phase.as_str(), last.audit_id),
             (operation_id, "done", record.audit_id)
@@ -1341,11 +1358,13 @@ mod tests {
         let record = fx.reset_with(&token).await;
 
         assert_eq!(record.phase, ResetPhase::Failed, "{record:?}");
-        assert_eq!(record.audit_id, None);
+        let last = fx.call(dry(1)).await.unwrap().last_reset.unwrap();
+        assert_eq!(last.phase, "failed");
+        assert_eq!(last.audit_id, None);
         assert_eq!(
-            record.error.unwrap(),
+            last.error.unwrap(),
             "failed to delete the rows of the bridge",
-            "the public text has no error of the database"
+            "no error of the database"
         );
         assert_eq!(of_bridge_1(&fx.db()).await, before);
         assert_eq!(fx.reset_audit_rows().await, 0);
@@ -1372,7 +1391,7 @@ mod tests {
 
         let status = fx.status().await;
         assert_eq!(status.state, "resetting");
-        let last = status.last_reset.unwrap();
+        let last = fx.call(dry(1)).await.unwrap().last_reset.unwrap();
         assert_eq!(last.phase, "deleting");
         assert_eq!(last.finished_at, None);
 

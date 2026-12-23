@@ -21,6 +21,7 @@ message GetStatusRequest {
 message IndexerStatus {
   string name = 1;
   optional string description = 2;
+  // `running`, `stopping`, `stopped`, `resetting` or `failed: <reason>`.
   string state = 3;
   string init_timestamp = 4;
   optional google.protobuf.Struct extra_info = 5;
@@ -31,24 +32,6 @@ message IndexerStatus {
   optional bool operator_stopped = 8;
   // When the current state began.
   optional string state_since = 9;
-  // The last `ResetBridge` of this bridge since the service started.
-  optional BridgeResetStatus last_reset = 10;
-}
-
-message BridgeResetStatus {
-  // As returned by `ResetBridge`.
-  string operation_id = 1;
-  // `stopping`, `deleting`, `starting`, `done` or `failed`. The `state` of the
-  // bridge is `resetting` until `done` or `failed`.
-  string phase = 2;
-  string actor = 3;
-  string started_at = 4;
-  optional string finished_at = 5;
-  // Audit-log row id. Set once the data is deleted, also when a later step
-  // failed; `null` when nothing was deleted or the outcome is unknown.
-  optional int64 audit_id = 6;
-  // What failed. The details are in the log, under the `operation_id`.
-  optional string error = 7;
 }
 
 message FullStatus {

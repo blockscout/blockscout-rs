@@ -436,7 +436,7 @@ async fn spawn_instance(
         Ok(Some(indexer)) => indexer,
         Ok(None) => return Ok(Spawned::NotBuildable),
         Err(err) => {
-            abandon(deps, slot, db, None, &err).await;
+            abandon(deps, slot, db, None).await;
             return Err(err);
         }
     };
@@ -448,7 +448,7 @@ async fn spawn_instance(
             err = %redact_urls(&format!("{err:#}")),
             "failed to start indexer"
         );
-        abandon(deps, slot, db, Some(indexer), &err).await;
+        abandon(deps, slot, db, Some(indexer)).await;
         return Ok(Spawned::StartFailed(err));
     }
 
@@ -535,7 +535,6 @@ async fn abandon(
     slot: &BridgeSlot,
     db: InstanceDb,
     indexer: Option<Arc<dyn CrosschainIndexer>>,
-    cause: &anyhow::Error,
 ) {
     {
         let mut state = slot.state();
@@ -543,7 +542,8 @@ async fn abandon(
             state.info = IndexerInfo::of(indexer.as_ref());
         }
         state.occupant = Occupant::Unfenced(db.clone());
-        state.set_phase(BridgePhase::Failed(redact_urls(&format!("{cause:#}"))));
+        // The phase is public: the cause goes to the caller and into the log.
+        state.set_phase(BridgePhase::Failed("the indexer did not start".to_string()));
     }
     if let Err(err) = fence_and_empty(deps, slot, &db, deps.fence_deadline()).await {
         tracing::error!(

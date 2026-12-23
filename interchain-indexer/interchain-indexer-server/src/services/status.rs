@@ -11,12 +11,11 @@ use interchain_indexer_logic::{
 use crate::{
     indexers::IndexingTarget,
     proto::{
-        BridgeResetStatus, ChainIndexingProgress, FullStatus, GetFullStatusRequest,
-        GetIndexingProgressRequest, GetIndexingProgressResponse, GetStatusRequest, IndexerStatus,
-        status_service_server::*,
+        ChainIndexingProgress, FullStatus, GetFullStatusRequest, GetIndexingProgressRequest,
+        GetIndexingProgressResponse, GetStatusRequest, IndexerStatus, status_service_server::*,
     },
     services::utils::{db_datetime_to_string, map_db_error, sort_json_value},
-    supervisor::{BridgeSnapshot, BridgeSupervisor, ResetRecord},
+    supervisor::{BridgeSnapshot, BridgeSupervisor},
 };
 
 pub struct StatusServiceImpl {
@@ -181,21 +180,6 @@ fn get_indexer_status(bridge: BridgeSnapshot) -> IndexerStatus {
         bridge_name: Some(bridge.bridge_name),
         operator_stopped: Some(bridge.operator_stopped),
         state_since: Some(db_datetime_to_string(bridge.phase_since.naive_utc())),
-        last_reset: bridge.last_reset.map(get_reset_status),
-    }
-}
-
-fn get_reset_status(reset: ResetRecord) -> BridgeResetStatus {
-    BridgeResetStatus {
-        operation_id: reset.operation_id,
-        phase: reset.phase.to_string(),
-        actor: reset.actor,
-        started_at: db_datetime_to_string(reset.started_at.naive_utc()),
-        finished_at: reset
-            .finished_at
-            .map(|at| db_datetime_to_string(at.naive_utc())),
-        audit_id: reset.audit_id,
-        error: reset.error,
     }
 }
 

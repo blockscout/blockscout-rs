@@ -381,6 +381,15 @@ fn admin_json_reset_bridge_responses() {
         confirmation_token: Some("v1.1.ab".to_string()),
         token_expires_at: Some("2026-01-01T00:00:00.000000Z".to_string()),
         operation_id: None,
+        last_reset: Some(BridgeResetStatus {
+            operation_id: "reset-b1-1".to_string(),
+            phase: "starting".to_string(),
+            actor: "ops".to_string(),
+            started_at: "t".to_string(),
+            finished_at: None,
+            audit_id: Some(7),
+            error: None,
+        }),
     };
     assert_eq!(
         serde_json::to_value(&dry_run).unwrap(),
@@ -404,6 +413,15 @@ fn admin_json_reset_bridge_responses() {
             "confirmation_token": "v1.1.ab",
             "token_expires_at": "2026-01-01T00:00:00.000000Z",
             "operation_id": null,
+            "last_reset": {
+                "operation_id": "reset-b1-1",
+                "phase": "starting",
+                "actor": "ops",
+                "started_at": "t",
+                "finished_at": null,
+                "audit_id": "7",
+                "error": null,
+            },
         })
     );
 
@@ -412,6 +430,7 @@ fn admin_json_reset_bridge_responses() {
         confirmation_token: None,
         token_expires_at: None,
         operation_id: Some("reset-b1-2".to_string()),
+        last_reset: None,
     };
     assert_eq!(
         serde_json::to_value(&applied).unwrap(),
@@ -420,36 +439,7 @@ fn admin_json_reset_bridge_responses() {
             "confirmation_token": null,
             "token_expires_at": null,
             "operation_id": "reset-b1-2",
+            "last_reset": null,
         })
     );
-}
-
-#[test]
-fn admin_json_bridge_reset_status_keeps_null_fields() {
-    let running = BridgeResetStatus {
-        operation_id: "reset-b1-2".to_string(),
-        phase: "deleting".to_string(),
-        actor: "ops".to_string(),
-        started_at: "t".to_string(),
-        finished_at: None,
-        audit_id: None,
-        error: None,
-    };
-    assert_eq!(
-        serde_json::to_value(&running).unwrap(),
-        json!({
-            "operation_id": "reset-b1-2",
-            "phase": "deleting",
-            "actor": "ops",
-            "started_at": "t",
-            "finished_at": null,
-            "audit_id": null,
-            "error": null,
-        })
-    );
-    let done = BridgeResetStatus {
-        audit_id: Some(7),
-        ..running
-    };
-    assert_eq!(serde_json::to_value(&done).unwrap()["audit_id"], "7");
 }

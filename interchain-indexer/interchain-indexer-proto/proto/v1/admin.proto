@@ -93,9 +93,10 @@ service InterchainAdminService {
   // name. The token is valid for 10 minutes, for the key that asked for it, and
   // for one reset: a committed reset of the bridge ends it, a failed one does
   // not. The response is returned as soon as the reset is accepted; it runs in
-  // the background, see `last_reset` of the bridge in
-  // `GET /api/v1/status/indexers`. The deletion is one transaction: when it
-  // fails, nothing is deleted and the indexer is started again. A bridge
+  // the background. Meanwhile the `state` of the bridge in
+  // `GET /api/v1/status/indexers` is `resetting`; another dry run tells how it
+  // ended, see `last_reset`. The deletion is one transaction: when it fails,
+  // nothing is deleted and the indexer is started again. A bridge
   // stopped by an operator stays stopped. A restart or shutdown of the service
   // during the deletion abandons the reset; request it again.
   //
@@ -265,6 +266,22 @@ message ResetBridgeImpact {
   repeated string warnings = 9;
 }
 
+message BridgeResetStatus {
+  // As returned by `ResetBridge`.
+  string operation_id = 1;
+  // `stopping`, `deleting`, `starting`, `done` or `failed`. The `state` of the
+  // bridge is `resetting` until `done` or `failed`.
+  string phase = 2;
+  string actor = 3;
+  string started_at = 4;
+  optional string finished_at = 5;
+  // Audit-log row id. Set once the data is deleted, also when a later step
+  // failed; `null` when nothing was deleted or the outcome is unknown.
+  optional int64 audit_id = 6;
+  // What failed. The details are in the log, under the `operation_id`.
+  optional string error = 7;
+}
+
 message ResetBridgeResponse {
   // Dry run only.
   optional ResetBridgeImpact impact = 1;
@@ -272,7 +289,10 @@ message ResetBridgeResponse {
   optional string confirmation_token = 2;
   // Dry run only.
   optional string token_expires_at = 3;
-  // Applied only: the reset runs in the background; see `last_reset` of the
-  // bridge in `GET /api/v1/status/indexers`.
+  // Applied only: the reset runs in the background. A later dry run shows it
+  // as `last_reset`.
   optional string operation_id = 4;
+  // Dry run only. The last reset of this bridge since the service started, also
+  // one that is still running; `null` when there was none.
+  optional BridgeResetStatus last_reset = 5;
 }

@@ -1233,9 +1233,7 @@ async fn test_status_lists_running_failed_and_stopped_bridges() {
         vec![(1, false), (2, false), (3, true)]
     );
     assert_eq!(indexers[0].state, "running");
-    assert!(indexers[1].state.starts_with("failed: "), "{indexers:?}");
-    assert!(indexers[1].state.contains("cannot reach"));
-    assert!(!indexers[1].state.contains("secret-key"));
+    assert_eq!(indexers[1].state, "failed: the indexer did not start");
     assert_eq!(indexers[2].state, "stopped");
     for (index, indexer) in indexers.iter().enumerate() {
         assert_eq!(indexer.name, format!("fake-{}", index + 1));
@@ -1248,6 +1246,7 @@ async fn test_status_lists_running_failed_and_stopped_bridges() {
     }
     assert_eq!(h.pool_name(2), None, "the failed start was fenced");
     let err = h.start(2).await.unwrap_err();
+    assert!(format!("{err:#}").contains("cannot reach"), "{err:#}");
     assert!(!format!("{err:#}").contains("secret-key"), "{err:#}");
 
     let by_name = status

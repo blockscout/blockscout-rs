@@ -86,7 +86,7 @@ pub(crate) struct ResetRecord {
     pub finished_at: Option<DateTime<Utc>>,
     /// Set once the delete is committed.
     pub audit_id: Option<i64>,
-    /// Public: a summary without the causes.
+    /// A summary without the causes: those are in the log.
     pub error: Option<String>,
 }
 
