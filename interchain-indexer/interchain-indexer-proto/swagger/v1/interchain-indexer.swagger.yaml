@@ -136,9 +136,12 @@ paths:
         Do not call it while more than one process of the service runs, for example
         during a rollout.
 
-        `400` when the name does not match or the token is missing or malformed, or
-        the token is expired or no longer valid. `409` while another operation runs
-        on the bridge or the service is shutting down.
+        When the response is lost, do not apply again: a dry run shows in
+        `last_wipe` whether the wipe was accepted.
+
+        `400` when the name does not match, or the token is missing, malformed,
+        expired or already used. `409` while another operation runs on the bridge or
+        the service is shutting down.
       operationId: InterchainAdminService_WipeBridge
       responses:
         "200":

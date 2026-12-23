@@ -37,6 +37,7 @@ An ADR captures the context, decision, and consequences of an architectural choi
 | [021](./021-message-status-base-set-with-non-terminal-extensions.md) | Message Status Is A Shared Base Set With Non-Terminal Extensions | Accepted | 2026-11-25 |
 | [022](./022-op-interop-optimistic-overlay-and-retraction.md) | OP Interop Optimistic Overlay: Provisional Legs, Confirmation By Ledger Key, Retraction By Sweep | Accepted | 2026-11-26 |
 | [023](./023-op-interop-expiry-is-a-terminal-status.md) | OP Interop Expiry Is A Terminal Status, Proven By The Destination Frontier | Accepted | 2026-12-02 |
+| [024](./024-bridge-indexer-lifecycle.md) | Bridge Indexer Lifecycle: Supervisor, Fence, Stop, Start And Wipe | Accepted | 2026-12-23 |
 
 ## Creating a New ADR
 

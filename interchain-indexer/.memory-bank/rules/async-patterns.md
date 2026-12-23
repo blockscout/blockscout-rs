@@ -106,34 +106,30 @@ match handle.await {
 ```
 
 For long-lived tasks:
-- Store `JoinHandle`s on the owning service/indexer struct.
-- Do not fire-and-forget loops that outlive `stop()`.
+- Store `JoinHandle`s on the owning service. An indexer instance hands its tasks
+  to `InstanceLifecycle` (below).
 - If task startup can fail, log and continue per indexer when possible instead of aborting all workers.
 
 ## Start/Stop Invariants
 
-- `start()` should be idempotent and race-safe.
-- `stop()` should be idempotent and safe to call after partial start failures.
-- Use explicit started/stopping guards (for example, atomic state transitions) to avoid duplicate starts.
-- Ensure maintenance/background tasks are stopped before returning from `stop()`.
+Indexer instances follow ADR-024.
+
+- `start()` is one-shot. An instance that was started or stopped is not started
+  again; build a new one.
+- `start()` hands its indexing future, maintenance loop and drain to
+  `InstanceLifecycle::start`. An indexer has no `stop()` of its own: it is
+  stopped through `lifecycle()`.
+- The indexing future returns `Ok` only after the stop token was cancelled, and
+  only after it finished the unit of work it had started.
+- Never race a database write or a `MessageBuffer` change against the stop
+  token. Race only waits and reads: sleeps, ticks, RPC fetches.
+- Work that must outlive an HTTP request goes through
+  `BridgeSupervisor::exclusive`, never `tokio::spawn` in a handler: its runtime
+  belongs to one HTTP worker and can end before the work does.
 
 ## Graceful Shutdown
 
-Implement cleanup guards for stateful tasks:
-
-```rust
-struct CleanupGuard<'a> {
-    state: &'a Arc<RwLock<State>>,
-}
-
-impl Drop for CleanupGuard<'_> {
-    fn drop(&mut self) {
-        // Reset state even on panic
-    }
-}
-```
-
-Shutdown checklist:
-- cleanup executes on all exits (normal return, error, cancellation)
-- no leaked per-key locks or entries after early returns
-- pending maintenance loops are terminated deterministically
+- A state change that must happen on every exit belongs to the owner of the
+  task (`InstanceLifecycle`), which also sees errors and panics.
+- No leaked per-key locks or entries after early returns.
+- Background loops end at the stop token.

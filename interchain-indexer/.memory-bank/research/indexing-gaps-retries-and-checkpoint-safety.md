@@ -1,5 +1,9 @@
 # Indexing Gaps, Retries, and Checkpoint Safety
 
+> **Stop and shutdown have changed since this note** (ADR-024): a graceful stop
+> finishes the batch in progress and drains the message buffer. The abort-only
+> behaviour now applies to a forced stop, a failed instance and a crash.
+
 ## Scope
 
 This note documents the current failure and checkpoint semantics of the two
@@ -73,7 +77,7 @@ therefore not proof that every block was indexed:
   ordinary junk retry forever; the trade is deliberate, but it means the ledger
   is silent about them.
 - **Nothing retroactive.** Holes that predate the ledger are invisible to it.
-- Crash mid-batch, planned-stop drain, reorgs and AMB's in-memory correlation
+- Crash mid-batch, reorgs and AMB's in-memory correlation
   maps remain as they were — see the accepted non-goals below.
 
 **Adaptive replay, implemented 2026-09-08.** `retry_scheduler.rs` keeps one
@@ -172,10 +176,10 @@ The distinction matters operationally:
   - checkpoint reads/upserts inside maintenance
 - `interchain-indexer-logic/src/database.rs`
   - `get_checkpoint()` and direct `mark_catchup_complete()`
-- `interchain-indexer-logic/src/indexer/cleanup_guard.rs`
-  - task cleanup without a final buffer drain
-- `interchain-indexer-server/src/server.rs`
-  - shutdown calls to `indexer.stop()`
+- `interchain-indexer-logic/src/indexer/lifecycle.rs`
+  - instance stop and drain
+- `interchain-indexer-server/src/supervisor/mod.rs`
+  - shutdown
 
 ### Avalanche
 
@@ -421,7 +425,6 @@ absence of a row — is what makes a failed historical range replayable.
 - A processing error does not automatically change the indexer state to
   `Failed`.
 - A failed range is not persisted for later replay.
-- A planned stop does not drain current batches or run final maintenance.
 - `finality_cursor` does not provide reorg/finality protection; current writers
   set it to zero.
 
@@ -433,12 +436,12 @@ absence of a row — is what makes a failed historical range replayable.
 |---|---|---:|---:|
 | `eth_getLogs` returns `Err` | Same starting point retried indefinitely | Yes | No; direction can stall forever |
 | Realtime `get_block_number` returns `Err` | Wait and poll again | Yes | No |
-| Startup checkpoint/latest-block RPC fails | Indexer task enters `Failed` | No internal supervisor | Backlog; external restart can recover |
+| Startup checkpoint/latest-block RPC fails | Indexer task enters `Failed` | No | Backlog; `startBridge` or a restart can recover |
 | Receipt/block RPC exhausts retries or returns `None` | Processing batch aborts; loop continues | No | Yes |
 | Event decode/handler/buffer restore fails | Error logged; failed event/batch has no barrier | No | Yes |
 | Maintenance DB transaction fails | Transaction rolls back; next tick retries | Yes | No for known plan state |
 | DB outage spanning several batches, then recovery | No cursor movement during the outage; on recovery one maintenance pass bridges the whole window | No | Yes — highest severity, see below |
-| Crash/stop before hot state is persisted | Tasks are aborted without drain | Via checkpoint only | Usually replay; yes with premature checkpoint/race |
+| Crash or forced stop before hot state is persisted | Tasks are aborted without drain | Via checkpoint only | Usually replay; yes with premature checkpoint/race |
 | Reorg after checkpoint advancement | No rollback or overlap scan | No | Yes; orphan rows and missed replacements |
 | RPC returns `Ok` with omitted logs | Treated as successful empty/partial range | No | Yes; not detectable by current code |
 
@@ -475,11 +478,10 @@ in RAM.
 
 #### Stop and cleanup
 
-Both indexers abort their indexing and buffer maintenance tasks. The server
-calls `stop()` after the launcher exits, but neither implementation waits for
-the active batch or performs a final maintenance pass. Conservative checkpoints
-normally cause replay, but not when one of the premature-advancement mechanisms
-already covered the work.
+A graceful stop waits for the active batch and performs a final maintenance
+pass. A forced stop, a failed instance and a crash do neither. Conservative
+checkpoints then normally cause replay, but not when one of the
+premature-advancement mechanisms already covered the work.
 
 #### Database outage followed by recovery
 
@@ -671,7 +673,6 @@ Update this note when any of the following changes:
 - `MessageBuffer::alter()` mutation/block/version ordering changes
 - hot/cold cursor derivation or gap bridging changes
 - catchup completion moves into the maintenance acknowledgement path
-- shutdown begins draining active work and running final maintenance
 - AMB hash correlation becomes durable or rebuildable
 - confirmation depth, `finality_cursor`, or reorg reconciliation is implemented
 - another bridge indexer starts using this shared pipeline

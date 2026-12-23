@@ -123,6 +123,25 @@ would trade shared behaviour for a log line (KISS). Confirmed by the human on
   profiles come from the config. Ranges queued for a pair that already has a
   checkpoint wait as `failed_blocks` until its indexer runs again.
 
+### 7. Amendment (2026-12-23): bridge lifecycle methods
+
+Three methods were added: `StopBridgeIndexer`, `StartBridgeIndexer` and
+`WipeBridge` (ADR-024). They change these rules:
+
+- **Write-ahead audit for Stop and Start.** A runtime action cannot share a
+  transaction with its row, so the row is committed **before** the action. A row
+  means "requested", not "applied". A request that changes nothing writes no
+  row. `WipeBridge` keeps the rule of section 2: its row commits with the
+  delete.
+- **`409`** also means: another operation holds the bridge, the service is
+  shutting down, or database sessions of a stopped indexer are still open.
+- **`RescanBlockRanges` runs under the operation lock** of its bridges, from the
+  checkpoint read to the commit. Two simultaneous rescans of one bridge no
+  longer write overlapping rows; the second gets `409`.
+- These methods do not return before/after values of a stored row. Stop and
+  Start return the state before and after; `WipeBridge` is confirmed by a dry
+  run and finishes in the background.
+
 ## Alternatives Considered
 
 ### Alternative 1: Override column for the token icon
@@ -198,6 +217,7 @@ A pending-command table polled by the scheduler.
 - `.memory-bank/research/service-write-api.md` — options and precedents
 - `.memory-bank/runbooks/write-api.md` — issuing keys, calling the API, rollback
 - ADR-005 — failed-range ledger (rescan writes into it)
+- ADR-024 — bridge indexer lifecycle
 - `interchain-indexer-server/src/auth.rs`, `interchain-indexer-server/src/services/admin/`,
   `interchain-indexer-logic/src/write_api.rs`,
   `interchain-indexer-proto/proto/v1/admin.proto`

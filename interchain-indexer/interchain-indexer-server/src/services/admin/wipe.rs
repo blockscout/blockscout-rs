@@ -35,7 +35,8 @@ use tokio::{sync::oneshot, time::Instant};
 
 const TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
 const TOKEN_VERSION: &str = "v1";
-const STALE_TOKEN: &str = "confirmation token is expired or no longer valid; run the dry run again";
+/// It must not send an operator whose first apply went through into a second one.
+const STALE_TOKEN: &str = "confirmation token is expired or already used; do a dry run and read `last_wipe` before you apply again";
 /// Between two attempts to learn the outcome of a `COMMIT`.
 const RESOLVE_INTERVAL: Duration = Duration::from_secs(1);
 

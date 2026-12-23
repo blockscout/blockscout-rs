@@ -80,7 +80,8 @@ implementation fulfills that contract.
 
 ### Generic
 
-- `CrosschainIndexer` — trait with `start()`/`stop()` lifecycle contract
+- `CrosschainIndexer` — trait with a one-shot `start()` and an
+  `InstanceLifecycle` that stops the instance (ADR-024)
 - `LogStream` — bidirectional log streaming primitive (catchup + realtime)
 - `MessageBuffer<T>` — tiered buffer with hot (DashMap) and cold
   (`pending_messages`) tiers
@@ -364,9 +365,10 @@ Cursor tracking determines how far `indexer_checkpoints` can safely advance.
 
 #### 8. `CrosschainIndexer` trait
 
-Every indexer implements `start()` and `stop()` for lifecycle management.
-Concrete cleanup strategies (drop guards, abort patterns) are implementation
-choices, not specified by the trait.
+Every indexer implements a one-shot `start()`, which hands its indexing future,
+maintenance loop and drain to a shared `InstanceLifecycle`. Stopping goes through
+it: graceful (finish the units in progress, then drain the buffer) or forced
+(abort, no drain). See ADR-024.
 
 ---
 
@@ -537,13 +539,6 @@ update list.
 
 First 8 bytes of Teleporter `messageID` as big-endian `i64`. Original 32-byte
 ID stored in `crosschain_messages.native_id`.
-
-#### 10. `IndexerCleanupGuard`
-
-Drop guard pattern used by `AvalancheIndexer`. On drop: resets `is_running`,
-aborts the buffer maintenance task, clears the indexing handle, and sets state
-to `Idle` (or preserves `Failed` if already set). This is an implementation
-pattern, not a generic contract, but may be reused by future indexers.
 
 ## Invariants
 

@@ -29,6 +29,7 @@ This directory is a shared knowledge base for AI coding assistants. In this chec
 │   ├── stats-subsystem.md
 │   └── token-info-service.md
 ├── runbooks/            # Operational diagnostics against a live/running service
+│   ├── bridge-lifecycle.md
 │   └── runtime-verification.md
 ├── rules/               # Coding conventions (symlinked to tool dirs)
 │   ├── rust-style.md

@@ -247,7 +247,7 @@ header.
 | Option | Trade-offs |
 |---|---|
 | Direct DB mutation inside the handler | Fine for data no running component holds in memory. For data with an in-process owner, it races that owner (see Failure Modes). |
-| Route the command to the owning in-process component, which applies it at a safe point | Single-writer principle. Precedent: stats queues `BatchUpdateCharts` to its update service. Needs a handle to the component; interchain-indexer has no indexer supervisor or registry today. |
+| Route the command to the owning in-process component, which applies it at a safe point | Single-writer principle. Precedent: stats queues `BatchUpdateCharts` to its update service. Needs a handle to the component; in interchain-indexer that is `BridgeSupervisor` (ADR-024). |
 | Pause or stop the owner, confirm it stopped, edit, resume | Kafka resets consumer-group offsets only while the group is inactive; Kafka Connect rejects offset edits unless the connector is `STOPPED`. The stop must be acknowledged, for example through a per-owner advisory lock. Graph Node's `graphman rewind` sleeps and hopes. |
 | Pending-command table polled by the owner (Debezium signalling table) | Survives restarts, works across replicas, doubles as an audit trail. Adds latency and a poll loop. |
 | Override layer instead of mutating derived data | Store manual values in a separate table or column that takes precedence over derived values (`COALESCE(override, derived)`). Enrichment never clobbers the override, and deleting the override reverts to the derived value. Blockscout's backend uses a flag variant: `tokens.is_verified_via_admin_panel` makes its token import keep the curated icon. That variant loses the original derived value. |
@@ -398,6 +398,6 @@ Update this note when:
 4. Do the expected automation callers belong to the control-plane class (roles)
    or the ingestion class (data scopes)? The key schema should leave room for
    whichever comes first.
-5. For state owned by running indexers, interchain-indexer has no supervisor or
-   command channel. Does that need to exist before operational write methods are
-   possible, or do restart-time commands suffice?
+5. For state owned by running indexers, does interchain-indexer need a
+   supervisor, or do restart-time commands suffice? **Resolved** by ADR-024:
+   `BridgeSupervisor` stops, starts and wipes one bridge at run time.
