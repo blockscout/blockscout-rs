@@ -424,6 +424,24 @@ instances to the main pool.
 
 ---
 
+## A `LogStream` Is Not Polled While Its Consumer Processes A Batch
+
+**Symptom:** A bridge indexes nothing more and logs nothing, its state is
+`running`. In `pg_stat_activity` one session of the bridge is `idle in
+transaction`, others wait for a `Lock`.
+
+**Root cause:** The stream merges catch-up and realtime. `RangeDriver` takes a
+batch of one half and does not poll the stream until the batch is done, so an
+`await` inside the other half stands still for that time. If that half holds a
+row lock or a pooled connection the batch needs, neither goes on. Postgres sees
+no deadlock: the holder is only idle.
+
+**Fix:** Work inside the stream that touches the database runs in a task of its
+own, as `complete_catchup` in `log_stream.rs` does. Do the same for a new write
+in either half.
+
+---
+
 ## A New Indexer Instance Has Empty AMB/xDai Correlation Maps
 
 **Symptom:** After a stop and start, or a restart, some messages have missing
