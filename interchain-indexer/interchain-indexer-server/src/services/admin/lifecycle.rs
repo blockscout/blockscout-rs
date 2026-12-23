@@ -433,12 +433,17 @@ mod tests {
         assert_eq!(stopped.drained, None, "nothing was running");
         assert_unchanged(&fx.stop(1).await.unwrap(), "stopped");
 
-        // A start that fails: the row stays, the slot is `Failed`.
+        // A start that fails: the row stays, the slot is `Failed`. The operator
+        // wants the bridge to run, so it no longer counts as stopped by them.
+        fx.stop(2).await.unwrap();
+        let operator_stopped = || fx.harness.supervisor.bridge(2).unwrap().operator_stopped;
+        assert!(operator_stopped());
         let status = fx.start(2).await.expect_err("the indexer cannot start");
         assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
         assert!(status.message().contains("no provider"), "{status:?}");
         assert!(matches!(fx.harness.phase(2), BridgePhase::Failed(_)));
-        assert_eq!(fx.audit_log().await.len(), 3);
+        assert!(!operator_stopped());
+        assert_eq!(fx.audit_log().await.len(), 4);
     }
 
     /// The operator-stopped flag is set, but the phase is `Failed`: a second

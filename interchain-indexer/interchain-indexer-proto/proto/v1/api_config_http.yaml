@@ -126,6 +126,6 @@ http:
       post: /api/v1/admin/indexing:startBridge
       body: "*"
 
-    - selector: blockscout.interchainIndexer.v1.InterchainAdminService.ResetBridge
-      post: /api/v1/admin/indexing:resetBridge
+    - selector: blockscout.interchainIndexer.v1.InterchainAdminService.WipeBridge
+      post: /api/v1/admin/indexing:wipeBridge
       body: "*"

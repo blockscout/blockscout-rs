@@ -36,9 +36,9 @@ pub(crate) enum BridgePhase {
     Running,
     Stopping,
     Stopped,
-    /// A reset is in progress. Only ever shown: the slot keeps the phase of
+    /// A wipe is in progress. Only ever shown: the slot keeps the phase of
     /// the step it is at.
-    Resetting,
+    Wiping,
     Failed(String),
 }
 
@@ -48,15 +48,15 @@ impl Display for BridgePhase {
             Self::Running => f.write_str("running"),
             Self::Stopping => f.write_str("stopping"),
             Self::Stopped => f.write_str("stopped"),
-            Self::Resetting => f.write_str("resetting"),
+            Self::Wiping => f.write_str("wiping"),
             Self::Failed(reason) => write!(f, "failed: {reason}"),
         }
     }
 }
 
-/// The step a bridge reset is at.
+/// The step a bridge wipe is at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ResetPhase {
+pub(crate) enum WipePhase {
     Stopping,
     Deleting,
     Starting,
@@ -64,7 +64,7 @@ pub(crate) enum ResetPhase {
     Failed,
 }
 
-impl Display for ResetPhase {
+impl Display for WipePhase {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Stopping => "stopping",
@@ -76,11 +76,11 @@ impl Display for ResetPhase {
     }
 }
 
-/// The last reset of a bridge since the process started.
+/// The last wipe of a bridge since the process started.
 #[derive(Clone, Debug)]
-pub(crate) struct ResetRecord {
+pub(crate) struct WipeRecord {
     pub operation_id: String,
-    pub phase: ResetPhase,
+    pub phase: WipePhase,
     pub actor: String,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
@@ -117,7 +117,7 @@ pub(super) struct SlotState {
     pub operator_stopped: bool,
     pub phase_since: DateTime<Utc>,
     pub info: IndexerInfo,
-    pub last_reset: Option<ResetRecord>,
+    pub last_wipe: Option<WipeRecord>,
 }
 
 impl SlotState {
@@ -148,7 +148,7 @@ impl BridgeSlot {
                 operator_stopped: false,
                 phase_since: Utc::now(),
                 info: Default::default(),
-                last_reset: None,
+                last_wipe: None,
             }),
         }
     }
@@ -189,11 +189,11 @@ impl BridgeGuard {
         self.slot.state().operator_stopped
     }
 
-    /// Records that a reset of the bridge began.
-    pub(crate) fn begin_reset(&self, operation_id: String, actor: String) {
-        self.slot.state().last_reset = Some(ResetRecord {
+    /// Records that a wipe of the bridge began.
+    pub(crate) fn begin_wipe(&self, operation_id: String, actor: String) {
+        self.slot.state().last_wipe = Some(WipeRecord {
             operation_id,
-            phase: ResetPhase::Stopping,
+            phase: WipePhase::Stopping,
             actor,
             started_at: Utc::now(),
             finished_at: None,
@@ -202,22 +202,22 @@ impl BridgeGuard {
         });
     }
 
-    /// Updates the record of the reset that [`Self::begin_reset`] started.
+    /// Updates the record of the wipe that [`Self::begin_wipe`] started.
     /// `Done` and `Failed` end it.
-    pub(crate) fn update_reset(&self, update: impl FnOnce(&mut ResetRecord)) {
-        if let Some(record) = self.slot.state().last_reset.as_mut() {
+    pub(crate) fn update_wipe(&self, update: impl FnOnce(&mut WipeRecord)) {
+        if let Some(record) = self.slot.state().last_wipe.as_mut() {
             update(record);
-            if matches!(record.phase, ResetPhase::Done | ResetPhase::Failed) {
+            if matches!(record.phase, WipePhase::Done | WipePhase::Failed) {
                 record.finished_at.get_or_insert_with(Utc::now);
             }
         }
     }
 
-    /// Whether a reset is recorded as in progress.
-    pub(crate) fn reset_unfinished(&self) -> bool {
+    /// Whether a wipe is recorded as in progress.
+    pub(crate) fn wipe_unfinished(&self) -> bool {
         let state = self.slot.state();
         state
-            .last_reset
+            .last_wipe
             .as_ref()
             .is_some_and(|record| record.finished_at.is_none())
     }
@@ -235,7 +235,7 @@ pub(crate) struct BridgeSnapshot {
     pub phase: BridgePhase,
     pub operator_stopped: bool,
     pub phase_since: DateTime<Utc>,
-    pub last_reset: Option<ResetRecord>,
+    pub last_wipe: Option<WipeRecord>,
 }
 
 impl BridgeSlot {
@@ -245,11 +245,9 @@ impl BridgeSlot {
             Occupant::Live { indexer, .. } => IndexerInfo::of(indexer.as_ref()),
             Occupant::Empty | Occupant::Unfenced(_) => state.info.clone(),
         };
-        // A reset goes through several phases of the slot; it shows as one.
-        let (phase, phase_since) = match &state.last_reset {
-            Some(reset) if reset.finished_at.is_none() => {
-                (BridgePhase::Resetting, reset.started_at)
-            }
+        // A wipe goes through several phases of the slot; it shows as one.
+        let (phase, phase_since) = match &state.last_wipe {
+            Some(wipe) if wipe.finished_at.is_none() => (BridgePhase::Wiping, wipe.started_at),
             _ => (state.phase.clone(), state.phase_since),
         };
         BridgeSnapshot {
@@ -263,7 +261,7 @@ impl BridgeSlot {
             phase,
             operator_stopped: state.operator_stopped,
             phase_since,
-            last_reset: state.last_reset.clone(),
+            last_wipe: state.last_wipe.clone(),
         }
     }
 }

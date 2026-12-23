@@ -54,13 +54,13 @@ pub fn is_lock_not_available(err: &DbErr) -> bool {
     }
 }
 
-/// The `method` of a bridge reset in the audit log. Its `request` carries
+/// The `method` of a bridge wipe in the audit log. Its `request` carries
 /// `bridge_id` and `operation_id`.
-pub const RESET_BRIDGE_METHOD: &str = "ResetBridge";
+pub const WIPE_BRIDGE_METHOD: &str = "WipeBridge";
 
 /// Every table that holds rows of one bridge's indexing, in delete order. The
 /// edges go before the transfers, as in an asset merge of another bridge, which
-/// would deadlock with the reset otherwise. Children go before
+/// would deadlock with the wipe otherwise. Children go before
 /// `crosschain_messages`, so that their counts are real and no per-row cascade
 /// runs.
 pub const BRIDGE_DELETE_SET: [&str; 12] = [
@@ -78,11 +78,11 @@ pub const BRIDGE_DELETE_SET: [&str; 12] = [
     "stats_chains_by_bridge",
 ];
 
-/// Bridge-keyed tables a reset keeps, on purpose.
+/// Bridge-keyed tables a wipe keeps, on purpose.
 pub const BRIDGE_KEEP_SET: [&str; 1] = ["bridge_contracts"];
 
-/// What a reset of a bridge would delete, read from one snapshot.
-pub struct BridgeResetImpact {
+/// What a wipe of a bridge would delete, read from one snapshot.
+pub struct BridgeWipeImpact {
     /// Rows per table of [`BRIDGE_DELETE_SET`].
     pub rows: Vec<(&'static str, u64)>,
     pub checkpoints: Vec<indexer_checkpoints::Model>,
@@ -123,11 +123,11 @@ pub async fn bridge_checkpoints(
         .await
 }
 
-/// Counts what a reset of the bridge would delete. Writes nothing.
-pub async fn bridge_reset_impact(
+/// Counts what a wipe of the bridge would delete. Writes nothing.
+pub async fn bridge_wipe_impact(
     db: &DatabaseConnection,
     bridge_id: i32,
-) -> Result<BridgeResetImpact, DbErr> {
+) -> Result<BridgeWipeImpact, DbErr> {
     let tx = db
         .begin_with_config(
             Some(IsolationLevel::RepeatableRead),
@@ -157,33 +157,30 @@ pub async fn bridge_reset_impact(
     .unsigned_abs();
     tx.commit().await?;
 
-    Ok(BridgeResetImpact {
+    Ok(BridgeWipeImpact {
         rows,
         checkpoints,
         open_failed_blocks,
     })
 }
 
-/// The audit id of the last committed reset of the bridge, 0 when there is
+/// The audit id of the last committed wipe of the bridge, 0 when there is
 /// none.
-pub async fn last_reset_audit_id(
-    conn: &impl ConnectionTrait,
-    bridge_id: i32,
-) -> Result<i64, DbErr> {
+pub async fn last_wipe_audit_id(conn: &impl ConnectionTrait, bridge_id: i32) -> Result<i64, DbErr> {
     // Compared as text: requests of other methods have no such field.
     one_bigint(
         conn,
         format!(
             "SELECT COALESCE(max(id), 0) AS n FROM write_api_audit_log \
-             WHERE method = '{RESET_BRIDGE_METHOD}' AND request->>'bridge_id' = $1"
+             WHERE method = '{WIPE_BRIDGE_METHOD}' AND request->>'bridge_id' = $1"
         ),
         bridge_id.to_string().into(),
     )
     .await
 }
 
-/// The audit id of the reset with this operation id, if it was committed.
-pub async fn reset_audit_id(
+/// The audit id of the wipe with this operation id, if it was committed.
+pub async fn wipe_audit_id(
     conn: &impl ConnectionTrait,
     operation_id: &str,
 ) -> Result<Option<i64>, DbErr> {
@@ -191,7 +188,7 @@ pub async fn reset_audit_id(
         conn,
         format!(
             "SELECT COALESCE(max(id), 0) AS n FROM write_api_audit_log \
-             WHERE method = '{RESET_BRIDGE_METHOD}' AND request->>'operation_id' = $1"
+             WHERE method = '{WIPE_BRIDGE_METHOD}' AND request->>'operation_id' = $1"
         ),
         operation_id.into(),
     )
@@ -1006,11 +1003,11 @@ mod tests {
     }
 
     /// A table with a `bridge_id` that neither set names would keep its rows
-    /// through a reset.
+    /// through a wipe.
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_every_table_with_a_bridge_id_is_deleted_or_kept_by_a_reset() {
-        let guard = init_db("reset_forgotten_tables").await;
+    async fn test_every_table_with_a_bridge_id_is_deleted_or_kept_by_a_wipe() {
+        let guard = init_db("wipe_forgotten_tables").await;
         let rows = guard
             .client()
             .query_all(Statement::from_string(
@@ -1035,7 +1032,7 @@ mod tests {
         assert_eq!(
             actual, classified,
             "add a new table with a `bridge_id` to BRIDGE_DELETE_SET, or to BRIDGE_KEEP_SET if \
-             a reset of the bridge must keep its rows"
+             a wipe of the bridge must keep its rows"
         );
     }
 
@@ -1116,8 +1113,8 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_reset_then_resync_counts_every_message_and_transfer_once() {
-        let guard = init_db("reset_resync_counts_once").await;
+    async fn test_wipe_then_resync_counts_every_message_and_transfer_once() {
+        let guard = init_db("wipe_resync_counts_once").await;
         let db = InterchainDatabase::new(guard.client());
         seed_chains_and_bridge(&db.db, &[1, 100]).await;
         index_and_count(&db).await;
@@ -1135,8 +1132,8 @@ mod tests {
     /// transfers.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs database"]
-    async fn test_reset_does_not_deadlock_with_an_asset_merge_of_another_bridge() {
-        let guard = init_db("reset_against_a_merge").await;
+    async fn test_wipe_does_not_deadlock_with_an_asset_merge_of_another_bridge() {
+        let guard = init_db("wipe_against_a_merge").await;
         let db = InterchainDatabase::new(guard.client());
         seed_chains_and_bridge(&db.db, &[1, 100]).await;
         index_and_count(&db).await;
@@ -1146,7 +1143,7 @@ mod tests {
             .await
             .unwrap();
 
-        let reset = tokio::spawn({
+        let wipe = tokio::spawn({
             let db = db.clone();
             async move {
                 let tx = db.db.begin().await?;
@@ -1164,7 +1161,7 @@ mod tests {
         {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "the reset never waited"
+                "the wipe never waited"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1174,9 +1171,9 @@ mod tests {
                  UPDATE crosschain_transfers SET stats_processed = stats_processed",
             )
             .await
-            .expect("the reset holds no transfer while it waits for an edge");
+            .expect("the wipe holds no transfer while it waits for an edge");
         merge.commit().await.unwrap();
 
-        reset.await.unwrap().unwrap();
+        wipe.await.unwrap().unwrap();
     }
 }

@@ -709,7 +709,7 @@ async fn test_failed_fence_forbids_a_start_until_it_completes() {
     assert_ne!(h.pool_name(1).unwrap(), name);
 }
 
-/// Such a session can hold the `COMMIT` of a reset: it must be over before an
+/// Such a session can hold the `COMMIT` of a wipe: it must be over before an
 /// instance reads its cursors.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs database"]

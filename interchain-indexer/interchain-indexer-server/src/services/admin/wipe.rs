@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Blockscout
 
-//! `ResetBridge`: the challenge, and the job that deletes what the indexing of
+//! `WipeBridge`: the challenge, and the job that deletes what the indexing of
 //! one bridge has stored and starts its indexer from scratch.
 //!
 //! The job runs under the operation lock of the bridge. It deletes only after a
@@ -11,18 +11,18 @@ use super::{InterchainAdminServiceImpl, audit::AuditedTx, error::AdminError, val
 use crate::{
     auth::{Actor, WriteApiAuth},
     proto::{
-        BridgeResetStatus, ResetBridgeChain, ResetBridgeImpact, ResetBridgeRequest,
-        ResetBridgeResponse, ResetBridgeTableRows,
+        BridgeWipeStatus, WipeBridgeChain, WipeBridgeImpact, WipeBridgeRequest, WipeBridgeResponse,
+        WipeBridgeTableRows,
     },
     services::utils::db_datetime_to_string,
-    supervisor::{BridgeGuard, BridgeSupervisor, InstanceDb, ResetPhase, ResetRecord},
+    supervisor::{BridgeGuard, BridgeSupervisor, InstanceDb, WipePhase, WipeRecord},
 };
 use anyhow::{Context, anyhow};
 use chrono::{DateTime, Utc};
 use interchain_indexer_entity::sea_orm_active_enums::BridgeType;
 use interchain_indexer_logic::{
     InterchainDatabase, StopMode, redact_urls,
-    write_api::{self, RESET_BRIDGE_METHOD},
+    write_api::{self, WIPE_BRIDGE_METHOD},
 };
 use sea_orm::ConnectionTrait;
 use serde_json::json;
@@ -39,8 +39,8 @@ const STALE_TOKEN: &str = "confirmation token is expired or no longer valid; run
 /// Between two attempts to learn the outcome of a `COMMIT`.
 const RESOLVE_INTERVAL: Duration = Duration::from_secs(1);
 
-pub(super) struct ResetOptions {
-    /// How long one delete waits for a row lock before the reset fails.
+pub(super) struct WipeOptions {
+    /// How long one delete waits for a row lock before the wipe fails.
     pub(super) lock_timeout: Duration,
     /// The answer to a successful `COMMIT` is replaced with an error.
     #[cfg(test)]
@@ -51,7 +51,7 @@ pub(super) struct ResetOptions {
     pub(super) before_lock: std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
-impl Default for ResetOptions {
+impl Default for WipeOptions {
     fn default() -> Self {
         Self {
             lock_timeout: Duration::from_secs(30),
@@ -67,18 +67,18 @@ impl Default for ResetOptions {
 struct Challenge {
     bridge_id: i32,
     expires_at: i64,
-    /// A committed reset changes it, which ends every earlier token.
-    last_reset_audit_id: i64,
+    /// A committed wipe changes it, which ends every earlier token.
+    last_wipe_audit_id: i64,
 }
 
 impl Challenge {
     fn message(&self, actor: &Actor) -> String {
         format!(
-            "{RESET_BRIDGE_METHOD}\n{}\n{}\n{}\n{}",
+            "{WIPE_BRIDGE_METHOD}\n{}\n{}\n{}\n{}",
             self.bridge_id,
             self.expires_at,
             actor.name(),
-            self.last_reset_audit_id
+            self.last_wipe_audit_id
         )
     }
 
@@ -104,11 +104,11 @@ fn parse_token(token: &str) -> Option<(i64, Vec<u8>)> {
 }
 
 impl InterchainAdminServiceImpl {
-    pub(super) async fn apply_reset(
+    pub(super) async fn apply_wipe(
         &self,
         actor: Arc<Actor>,
-        request: ResetBridgeRequest,
-    ) -> Result<ResetBridgeResponse, AdminError> {
+        request: WipeBridgeRequest,
+    ) -> Result<WipeBridgeResponse, AdminError> {
         let reason = validate_reason(&request.reason)?;
         let bridge_id = request.bridge_id;
         let Some(bridge) = self.supervisor.bridge(bridge_id) else {
@@ -117,7 +117,7 @@ impl InterchainAdminServiceImpl {
             )))?
         };
         if request.dry_run == Some(true) {
-            return self.reset_dry_run(&actor, bridge_id).await;
+            return self.wipe_dry_run(&actor, bridge_id).await;
         }
 
         if request.confirm_bridge_name.as_deref() != Some(bridge.bridge_name.as_str()) {
@@ -137,15 +137,15 @@ impl InterchainAdminServiceImpl {
 
         #[cfg(test)]
         {
-            let held = self.reset.before_lock.lock().expect("hook lock").take();
+            let held = self.wipe.before_lock.lock().expect("hook lock").take();
             if let Some((entered, release)) = held {
                 let _ = entered.send(());
                 let _ = release.await;
             }
         }
 
-        let operation_id = format!("reset-b{bridge_id}-{}", Utc::now().timestamp_millis());
-        let job = ResetJob {
+        let operation_id = format!("wipe-b{bridge_id}-{}", Utc::now().timestamp_millis());
+        let job = WipeJob {
             supervisor: self.supervisor.clone(),
             db: self.db.clone(),
             actor,
@@ -153,9 +153,9 @@ impl InterchainAdminServiceImpl {
             bridge_id,
             bridge_name: bridge.bridge_name,
             operation_id: operation_id.clone(),
-            lock_timeout: self.reset.lock_timeout,
+            lock_timeout: self.wipe.lock_timeout,
             #[cfg(test)]
-            lose_commit_answer: self.reset.lose_commit_answer,
+            lose_commit_answer: self.wipe.lose_commit_answer,
         };
         let auth = self.auth.clone();
         let (accept, accepted) = oneshot::channel();
@@ -164,50 +164,50 @@ impl InterchainAdminServiceImpl {
             .exclusive(&BTreeSet::from([bridge_id]), move |guards| async move {
                 let guard = &guards[0];
                 // Under the lock: checked before it, a delayed second request
-                // could pass, wait for the first reset and wipe the bridge
+                // could pass, wait for the first wipe and wipe the bridge
                 // again.
                 let verdict = verify_challenge(&job, &auth, expires_at, &tag).await;
                 let passed = verdict.is_ok();
                 if passed {
-                    guard.begin_reset(job.operation_id.clone(), job.actor.name().to_string());
+                    guard.begin_wipe(job.operation_id.clone(), job.actor.name().to_string());
                 }
                 let _ = accept.send(verdict);
                 if passed {
                     job.run(guard).await;
                 }
             })?;
-        accepted.await.context("the reset task failed")??;
+        accepted.await.context("the wipe task failed")??;
 
-        Ok(ResetBridgeResponse {
+        Ok(WipeBridgeResponse {
             impact: None,
             confirmation_token: None,
             token_expires_at: None,
             operation_id: Some(operation_id),
-            last_reset: None,
+            last_wipe: None,
         })
     }
 
     /// Takes no lock and writes nothing.
-    async fn reset_dry_run(
+    async fn wipe_dry_run(
         &self,
         actor: &Actor,
         bridge_id: i32,
-    ) -> Result<ResetBridgeResponse, AdminError> {
+    ) -> Result<WipeBridgeResponse, AdminError> {
         let bridge = self
             .supervisor
             .bridge(bridge_id)
             .context("the bridge has no slot")?;
-        // Before the counts: a reset that commits meanwhile voids the token.
-        let last_reset_audit_id = write_api::last_reset_audit_id(self.db.db.as_ref(), bridge_id)
+        // Before the counts: a wipe that commits meanwhile voids the token.
+        let last_wipe_audit_id = write_api::last_wipe_audit_id(self.db.db.as_ref(), bridge_id)
             .await
-            .context("failed to read the last reset")?;
-        let impact = write_api::bridge_reset_impact(&self.db.db, bridge_id)
+            .context("failed to read the last wipe")?;
+        let impact = write_api::bridge_wipe_impact(&self.db.db, bridge_id)
             .await
             .with_context(|| format!("failed to count the rows of bridge {bridge_id}"))?;
         let challenge = Challenge {
             bridge_id,
             expires_at: Utc::now().timestamp() + TOKEN_TTL.as_secs() as i64,
-            last_reset_audit_id,
+            last_wipe_audit_id,
         };
         let token = challenge
             .token(&self.auth, actor)
@@ -220,13 +220,13 @@ impl InterchainAdminServiceImpl {
             .iter()
             .map(|checkpoint| (checkpoint.chain_id, checkpoint))
             .collect();
-        let mut chains: Vec<ResetBridgeChain> = self
+        let mut chains: Vec<WipeBridgeChain> = self
             .targets
             .iter()
             .filter(|target| target.bridge_id == bridge_id)
             .map(|target| {
                 let checkpoint = checkpoints.get(&target.chain_id);
-                ResetBridgeChain {
+                WipeBridgeChain {
                     chain_id: target.chain_id,
                     realtime_cursor: checkpoint.map(|c| c.validated_realtime_cursor()),
                     catchup_max_cursor: checkpoint.map(|c| c.validated_catchup_cursor()),
@@ -245,7 +245,7 @@ impl InterchainAdminServiceImpl {
         }
         warnings.push("asset merges caused by this bridge are not undone".to_string());
         warnings
-            .push("per-chain unique user counts are refreshed shortly after the reset".to_string());
+            .push("per-chain unique user counts are refreshed shortly after the wipe".to_string());
         if bridge.operator_stopped {
             warnings
                 .push("the bridge is stopped by an operator and will not be started".to_string());
@@ -253,15 +253,15 @@ impl InterchainAdminServiceImpl {
 
         let rows: u64 = impact.rows.iter().map(|(_, rows)| rows).sum();
         tracing::info!(
-            method = RESET_BRIDGE_METHOD,
+            method = WIPE_BRIDGE_METHOD,
             actor = %actor,
             dry_run = true,
             bridge_id,
             rows,
             "write api dry run evaluated"
         );
-        Ok(ResetBridgeResponse {
-            impact: Some(ResetBridgeImpact {
+        Ok(WipeBridgeResponse {
+            impact: Some(WipeBridgeImpact {
                 bridge_id,
                 bridge_name: bridge.bridge_name,
                 indexer: bridge.name,
@@ -270,7 +270,7 @@ impl InterchainAdminServiceImpl {
                 rows: impact
                     .rows
                     .into_iter()
-                    .map(|(table, rows)| ResetBridgeTableRows {
+                    .map(|(table, rows)| WipeBridgeTableRows {
                         table: table.to_string(),
                         rows,
                     })
@@ -282,39 +282,39 @@ impl InterchainAdminServiceImpl {
             confirmation_token: Some(token),
             token_expires_at: Some(db_datetime_to_string(expires_at.naive_utc())),
             operation_id: None,
-            last_reset: bridge.last_reset.map(reset_status),
+            last_wipe: bridge.last_wipe.map(wipe_status),
         })
     }
 }
 
-fn reset_status(reset: ResetRecord) -> BridgeResetStatus {
-    BridgeResetStatus {
-        operation_id: reset.operation_id,
-        phase: reset.phase.to_string(),
-        actor: reset.actor,
-        started_at: db_datetime_to_string(reset.started_at.naive_utc()),
-        finished_at: reset
+fn wipe_status(wipe: WipeRecord) -> BridgeWipeStatus {
+    BridgeWipeStatus {
+        operation_id: wipe.operation_id,
+        phase: wipe.phase.to_string(),
+        actor: wipe.actor,
+        started_at: db_datetime_to_string(wipe.started_at.naive_utc()),
+        finished_at: wipe
             .finished_at
             .map(|at| db_datetime_to_string(at.naive_utc())),
-        audit_id: reset.audit_id,
-        error: reset.error,
+        audit_id: wipe.audit_id,
+        error: wipe.error,
     }
 }
 
 /// Call it under the lock of the bridge.
 async fn verify_challenge(
-    job: &ResetJob,
+    job: &WipeJob,
     auth: &WriteApiAuth,
     expires_at: i64,
     tag: &[u8],
 ) -> Result<(), AdminError> {
-    let last_reset_audit_id = write_api::last_reset_audit_id(job.db.db.as_ref(), job.bridge_id)
+    let last_wipe_audit_id = write_api::last_wipe_audit_id(job.db.db.as_ref(), job.bridge_id)
         .await
-        .context("failed to read the last reset")?;
+        .context("failed to read the last wipe")?;
     let challenge = Challenge {
         bridge_id: job.bridge_id,
         expires_at,
-        last_reset_audit_id,
+        last_wipe_audit_id,
     };
     let message = challenge.message(&job.actor);
     let valid = expires_at > Utc::now().timestamp()
@@ -325,7 +325,7 @@ async fn verify_challenge(
     }
 }
 
-struct ResetJob {
+struct WipeJob {
     supervisor: Arc<BridgeSupervisor>,
     /// The main pool: it reads, the delete has a session of its own.
     db: Arc<InterchainDatabase>,
@@ -350,22 +350,22 @@ struct Unfinished<'a>(&'a BridgeGuard);
 
 impl Drop for Unfinished<'_> {
     fn drop(&mut self) {
-        if self.0.reset_unfinished() {
-            self.0.update_reset(|reset| {
-                reset.phase = ResetPhase::Failed;
-                reset.error = Some("the reset task ended unexpectedly".to_string());
+        if self.0.wipe_unfinished() {
+            self.0.update_wipe(|wipe| {
+                wipe.phase = WipePhase::Failed;
+                wipe.error = Some("the wipe task ended unexpectedly".to_string());
             });
         }
     }
 }
 
-impl ResetJob {
+impl WipeJob {
     async fn run(&self, guard: &BridgeGuard) {
         let _unfinished = Unfinished(guard);
 
         let deleted = match self.clear_sessions(guard).await {
             Ok(()) => {
-                guard.update_reset(|reset| reset.phase = ResetPhase::Deleting);
+                guard.update_wipe(|wipe| wipe.phase = WipePhase::Deleting);
                 self.delete(guard).await
             }
             Err(err) => {
@@ -375,9 +375,9 @@ impl ResetJob {
         };
 
         let audit_id = deleted.as_ref().ok().map(|deleted| deleted.audit_id);
-        guard.update_reset(|reset| {
-            reset.phase = ResetPhase::Starting;
-            reset.audit_id = audit_id;
+        guard.update_wipe(|wipe| {
+            wipe.phase = WipePhase::Starting;
+            wipe.audit_id = audit_id;
         });
         if deleted.is_ok() {
             self.supervisor.wake_stats_recalculation();
@@ -402,9 +402,9 @@ impl ResetJob {
         };
         match outcome {
             Ok(deleted) => {
-                guard.update_reset(|reset| reset.phase = ResetPhase::Done);
+                guard.update_wipe(|wipe| wipe.phase = WipePhase::Done);
                 tracing::info!(
-                    method = RESET_BRIDGE_METHOD,
+                    method = WIPE_BRIDGE_METHOD,
                     actor = %self.actor,
                     audit_id = deleted.audit_id,
                     bridge_id = self.bridge_id,
@@ -419,7 +419,7 @@ impl ResetJob {
                 let summary = err.to_string();
                 let err = redact_urls(&format!("{err:#}"));
                 tracing::error!(
-                    method = RESET_BRIDGE_METHOD,
+                    method = WIPE_BRIDGE_METHOD,
                     actor = %self.actor,
                     audit_id = ?audit_id,
                     bridge_id = self.bridge_id,
@@ -427,9 +427,9 @@ impl ResetJob {
                     err = %err,
                     "write api request failed"
                 );
-                guard.update_reset(|reset| {
-                    reset.phase = ResetPhase::Failed;
-                    reset.error = Some(summary);
+                guard.update_wipe(|wipe| {
+                    wipe.phase = WipePhase::Failed;
+                    wipe.error = Some(summary);
                 });
             }
         }
@@ -465,12 +465,12 @@ impl ResetJob {
             let audited = AuditedTx::begin(
                 &db,
                 &self.actor,
-                RESET_BRIDGE_METHOD,
+                WIPE_BRIDGE_METHOD,
                 self.reason.clone(),
                 request,
             )
             .await
-            .context("failed to begin the reset transaction")?;
+            .context("failed to begin the wipe transaction")?;
             audited
                 .tx()
                 .execute_unprepared(&format!(
@@ -548,12 +548,12 @@ impl ResetJob {
             bridge_id = self.bridge_id,
             operation_id = %self.operation_id,
             err = ?commit,
-            "the commit of a reset failed; looking for its audit row"
+            "the commit of a wipe failed; looking for its audit row"
         );
         loop {
             // After the fence the commit cannot take effect any more.
             let fenced = self.supervisor.fence_session(session).await;
-            let found = write_api::reset_audit_id(self.db.db.as_ref(), &self.operation_id).await;
+            let found = write_api::wipe_audit_id(self.db.db.as_ref(), &self.operation_id).await;
             match (found, fenced) {
                 (Ok(Some(audit_id)), _) => return Ok(audit_id),
                 (Ok(None), Ok(())) => {
@@ -585,7 +585,7 @@ impl ResetJob {
                 bridge_id = self.bridge_id,
                 operation_id = %self.operation_id,
                 err = %format!("{err:#}"),
-                "failed to end the database session of an abandoned reset"
+                "failed to end the database session of an abandoned wipe"
             );
         }
     }
@@ -679,13 +679,9 @@ mod tests {
         )
     }
 
-    fn over(
-        harness: Harness,
-        starts: Starts,
-        configure: impl FnOnce(&mut ResetOptions),
-    ) -> Fixture {
+    fn over(harness: Harness, starts: Starts, configure: impl FnOnce(&mut WipeOptions)) -> Fixture {
         let mut service = service_over(&harness, auth());
-        configure(&mut service.reset);
+        configure(&mut service.wipe);
         Fixture {
             service: Arc::new(service),
             harness,
@@ -695,7 +691,7 @@ mod tests {
     }
 
     /// Two running bridges, both with rows in every table.
-    async fn fixture_with(name: &str, configure: impl FnOnce(&mut ResetOptions)) -> Fixture {
+    async fn fixture_with(name: &str, configure: impl FnOnce(&mut WipeOptions)) -> Fixture {
         let starts = Starts::default();
         let die = Arc::new(Notify::new());
         let works = vec![
@@ -798,7 +794,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Everything a reset of bridge 1 must leave alone.
+    /// Everything a wipe of bridge 1 must leave alone.
     async fn kept(db: &DatabaseConnection) -> Vec<(String, String)> {
         let mut kept = Vec::new();
         for table in write_api::BRIDGE_DELETE_SET {
@@ -836,8 +832,8 @@ mod tests {
         }
     }
 
-    fn dry(bridge_id: i32) -> ResetBridgeRequest {
-        ResetBridgeRequest {
+    fn dry(bridge_id: i32) -> WipeBridgeRequest {
+        WipeBridgeRequest {
             bridge_id,
             reason: "TICKET-7".to_string(),
             dry_run: Some(true),
@@ -846,8 +842,8 @@ mod tests {
         }
     }
 
-    fn confirmed(bridge_id: i32, token: &str) -> ResetBridgeRequest {
-        ResetBridgeRequest {
+    fn confirmed(bridge_id: i32, token: &str) -> WipeBridgeRequest {
+        WipeBridgeRequest {
             dry_run: None,
             confirmation_token: Some(token.to_string()),
             confirm_bridge_name: Some(format!("bridge-{bridge_id}")),
@@ -862,10 +858,10 @@ mod tests {
 
         async fn call(
             &self,
-            request: ResetBridgeRequest,
-        ) -> Result<ResetBridgeResponse, tonic::Status> {
+            request: WipeBridgeRequest,
+        ) -> Result<WipeBridgeResponse, tonic::Status> {
             self.service
-                .reset_bridge(request_with_key(request, KEY))
+                .wipe_bridge(request_with_key(request, KEY))
                 .await
                 .map(tonic::Response::into_inner)
         }
@@ -875,18 +871,18 @@ mod tests {
             response.confirmation_token.expect("a token")
         }
 
-        fn record(&self) -> Option<ResetRecord> {
-            self.harness.supervisor.bridge(1).unwrap().last_reset
+        fn record(&self) -> Option<WipeRecord> {
+            self.harness.supervisor.bridge(1).unwrap().last_wipe
         }
 
         fn phase(&self) -> BridgePhase {
             self.harness.phase(1)
         }
 
-        /// Waits for the reset to end; a closing service gives no lock to
+        /// Waits for the wipe to end; a closing service gives no lock to
         /// wait for.
-        async fn finished_while_closing(&self, operation_id: &str) -> ResetRecord {
-            eventually("the reset", async || {
+        async fn finished_while_closing(&self, operation_id: &str) -> WipeRecord {
+            eventually("the wipe", async || {
                 self.record().is_some_and(|record| {
                     record.operation_id == operation_id && record.finished_at.is_some()
                 })
@@ -895,9 +891,9 @@ mod tests {
             self.record().unwrap()
         }
 
-        /// Waits for the reset of bridge 1 to end and release the bridge.
-        async fn finished(&self, operation_id: &str) -> ResetRecord {
-            eventually("the reset", async || {
+        /// Waits for the wipe of bridge 1 to end and release the bridge.
+        async fn finished(&self, operation_id: &str) -> WipeRecord {
+            eventually("the wipe", async || {
                 let ended = self.record().is_some_and(|record| {
                     record.operation_id == operation_id && record.finished_at.is_some()
                 });
@@ -912,22 +908,22 @@ mod tests {
             self.record().unwrap()
         }
 
-        /// Applies a confirmed reset of bridge 1 and waits for its end.
-        async fn reset_with(&self, token: &str) -> ResetRecord {
+        /// Applies a confirmed wipe of bridge 1 and waits for its end.
+        async fn wipe_with(&self, token: &str) -> WipeRecord {
             let response = self.call(confirmed(1, token)).await.unwrap();
             let operation_id = response.operation_id.expect("an operation id");
             self.finished(&operation_id).await
         }
 
-        async fn reset(&self) -> ResetRecord {
+        async fn wipe(&self) -> WipeRecord {
             let token = self.token(1).await;
-            self.reset_with(&token).await
+            self.wipe_with(&token).await
         }
 
-        async fn reset_audit_rows(&self) -> u64 {
+        async fn wipe_audit_rows(&self) -> u64 {
             count(
                 &self.harness.db,
-                "SELECT count(*) AS n FROM write_api_audit_log WHERE method = 'ResetBridge'",
+                "SELECT count(*) AS n FROM write_api_audit_log WHERE method = 'WipeBridge'",
             )
             .await as u64
         }
@@ -1016,28 +1012,28 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs database"]
-    async fn admin_handler_reset_db_deletes_only_the_rows_of_its_bridge() {
-        let fx = fixture("admin_handler_reset_rows").await;
+    async fn admin_handler_wipe_db_deletes_only_the_rows_of_its_bridge() {
+        let fx = fixture("admin_handler_wipe_rows").await;
         let kept_before = kept(&fx.db()).await;
         let wakeup = fx.harness.supervisor.stats_wakeup();
 
         let token = fx.token(1).await;
         let response = fx.call(confirmed(1, &token)).await.unwrap();
         let operation_id = response.operation_id.clone().unwrap();
-        assert!(operation_id.starts_with("reset-b1-"), "{operation_id}");
+        assert!(operation_id.starts_with("wipe-b1-"), "{operation_id}");
         assert_eq!(
             response,
-            ResetBridgeResponse {
+            WipeBridgeResponse {
                 impact: None,
                 confirmation_token: None,
                 token_expires_at: None,
                 operation_id: Some(operation_id.clone()),
-                last_reset: None,
+                last_wipe: None,
             }
         );
         let record = fx.finished(&operation_id).await;
 
-        assert_eq!(record.phase, ResetPhase::Done, "{record:?}");
+        assert_eq!(record.phase, WipePhase::Done, "{record:?}");
         assert_eq!(record.error, None);
         assert_eq!(record.actor, "tester");
         assert_eq!(of_bridge_1(&fx.db()).await, vec![String::new(); 12]);
@@ -1046,8 +1042,8 @@ mod tests {
             .await
             .expect("the stats worker was woken");
 
-        assert_eq!(fx.reset_audit_rows().await, 1);
-        let audit = rows(&fx.db(), "write_api_audit_log", "method = 'ResetBridge'").await;
+        assert_eq!(fx.wipe_audit_rows().await, 1);
+        let audit = rows(&fx.db(), "write_api_audit_log", "method = 'WipeBridge'").await;
         let audit: serde_json::Value = serde_json::from_str(&audit).unwrap();
         assert_eq!(audit["id"], json!(record.audit_id.unwrap()));
         assert_eq!(audit["actor"], "tester");
@@ -1074,7 +1070,7 @@ mod tests {
 
         let status = fx.status().await;
         assert_eq!(status.state, "running");
-        let last = fx.call(dry(1)).await.unwrap().last_reset.unwrap();
+        let last = fx.call(dry(1)).await.unwrap().last_wipe.unwrap();
         assert_eq!(
             (last.operation_id, last.phase.as_str(), last.audit_id),
             (operation_id, "done", record.audit_id)
@@ -1084,11 +1080,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs database"]
-    async fn admin_handler_reset_starts_over_without_a_checkpoint_unless_an_operator_stopped() {
-        let fx = fixture("admin_handler_reset_start").await;
+    async fn admin_handler_wipe_starts_over_without_a_checkpoint_unless_an_operator_stopped() {
+        let fx = fixture("admin_handler_wipe_start").await;
 
         // Running.
-        assert_eq!(fx.reset().await.phase, ResetPhase::Done);
+        assert_eq!(fx.wipe().await.phase, WipePhase::Done);
         eventually("the new instance", async || fx.starts_of_bridge_1().0 == 2).await;
         assert_eq!(
             fx.starts_of_bridge_1(),
@@ -1101,13 +1097,13 @@ mod tests {
         fx.die.notify_one();
         eventually("the failure", async || fx.harness.pool_name(1).is_none()).await;
         assert_eq!(fx.phase(), BridgePhase::Failed("boom".to_string()));
-        assert_eq!(fx.reset().await.phase, ResetPhase::Done);
+        assert_eq!(fx.wipe().await.phase, WipePhase::Done);
         eventually("the new instance", async || fx.starts_of_bridge_1().0 == 3).await;
         assert_eq!(fx.phase(), BridgePhase::Running);
 
         // Stopped by an operator: left alone.
         fx.stop(true).await;
-        assert_eq!(fx.reset().await.phase, ResetPhase::Done);
+        assert_eq!(fx.wipe().await.phase, WipePhase::Done);
         assert_eq!(fx.phase(), BridgePhase::Stopped);
         assert_eq!(fx.harness.pool_name(1), None);
         assert_eq!(fx.harness.builds(), 4, "two bridges, two restarts");
@@ -1116,8 +1112,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs database"]
-    async fn admin_handler_reset_demands_a_valid_challenge() {
-        let fx = fixture("admin_handler_reset_challenge").await;
+    async fn admin_handler_wipe_demands_a_valid_challenge() {
+        let fx = fixture("admin_handler_wipe_challenge").await;
         let before = of_bridge_1(&fx.db()).await;
         let auth = auth();
         let actor = auth
@@ -1127,7 +1123,7 @@ mod tests {
             Challenge {
                 bridge_id: 1,
                 expires_at,
-                last_reset_audit_id: 0,
+                last_wipe_audit_id: 0,
             }
             .token(&auth, &actor)
             .unwrap()
@@ -1155,7 +1151,7 @@ mod tests {
         }
         let status = fx
             .service
-            .reset_bridge(request_with_key(confirmed(1, &valid), OTHER_KEY))
+            .wipe_bridge(request_with_key(confirmed(1, &valid), OTHER_KEY))
             .await
             .expect_err("another actor");
         assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
@@ -1176,28 +1172,28 @@ mod tests {
         for (label, request) in [
             (
                 "wrong name",
-                ResetBridgeRequest {
+                WipeBridgeRequest {
                     confirm_bridge_name: Some("bridge-2".to_string()),
                     ..confirmed(1, &valid)
                 },
             ),
             (
                 "no name",
-                ResetBridgeRequest {
+                WipeBridgeRequest {
                     confirm_bridge_name: None,
                     ..confirmed(1, &valid)
                 },
             ),
             (
                 "no token",
-                ResetBridgeRequest {
+                WipeBridgeRequest {
                     confirmation_token: None,
                     ..confirmed(1, &valid)
                 },
             ),
             (
                 "no reason",
-                ResetBridgeRequest {
+                WipeBridgeRequest {
                     reason: " ".to_string(),
                     ..confirmed(1, &valid)
                 },
@@ -1208,25 +1204,25 @@ mod tests {
             assert_eq!(status.code(), Code::InvalidArgument, "{label}");
         }
         assert_eq!(of_bridge_1(&fx.db()).await, before);
-        assert_eq!(fx.reset_audit_rows().await, 0);
+        assert_eq!(fx.wipe_audit_rows().await, 0);
         assert!(fx.record().is_none());
         assert_eq!(fx.harness.builds(), 2);
 
-        assert_eq!(fx.reset_with(&valid).await.phase, ResetPhase::Done);
+        assert_eq!(fx.wipe_with(&valid).await.phase, WipePhase::Done);
         let status = fx
             .call(confirmed(1, &valid))
             .await
             .expect_err("the token was used");
         assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
-        assert_eq!(fx.reset_audit_rows().await, 1);
+        assert_eq!(fx.wipe_audit_rows().await, 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs database"]
-    async fn admin_handler_reset_token_applies_once_also_when_the_second_apply_is_late() {
+    async fn admin_handler_wipe_token_applies_once_also_when_the_second_apply_is_late() {
         let (entered, is_entered) = oneshot::channel();
         let (release, released) = oneshot::channel();
-        let fx = fixture_with("admin_handler_reset_once", |options| {
+        let fx = fixture_with("admin_handler_wipe_once", |options| {
             *options.before_lock.lock().unwrap() = Some((entered, released));
         })
         .await;
@@ -1236,10 +1232,10 @@ mod tests {
         let late = tokio::spawn({
             let service = fx.service.clone();
             let request = confirmed(1, &token);
-            async move { service.reset_bridge(request_with_key(request, KEY)).await }
+            async move { service.wipe_bridge(request_with_key(request, KEY)).await }
         });
         is_entered.await.unwrap();
-        assert_eq!(fx.reset_with(&token).await.phase, ResetPhase::Done);
+        assert_eq!(fx.wipe_with(&token).await.phase, WipePhase::Done);
         // What the second wipe would take.
         execute(
             &fx.db(),
@@ -1250,7 +1246,7 @@ mod tests {
 
         let status = late.await.unwrap().expect_err("the token was used");
         assert_eq!(status.code(), Code::FailedPrecondition, "{status:?}");
-        assert_eq!(fx.reset_audit_rows().await, 1);
+        assert_eq!(fx.wipe_audit_rows().await, 1);
         assert!(
             !rows(&fx.db(), "crosschain_messages", "id = 99")
                 .await
@@ -1260,8 +1256,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs database"]
-    async fn admin_handler_reset_dry_run_counts_and_writes_nothing() {
-        let fx = fixture("admin_handler_reset_dry_run").await;
+    async fn admin_handler_wipe_dry_run_counts_and_writes_nothing() {
+        let fx = fixture("admin_handler_wipe_dry_run").await;
         let before = (of_bridge_1(&fx.db()).await, kept(&fx.db()).await);
         let audit_before = rows(&fx.db(), "write_api_audit_log", "true").await;
         // It takes no lock: another operation on the bridge is no obstacle.
@@ -1281,7 +1277,7 @@ mod tests {
         let impact = response.impact.unwrap();
         assert_eq!(
             impact,
-            ResetBridgeImpact {
+            WipeBridgeImpact {
                 bridge_id: 1,
                 bridge_name: "bridge-1".to_string(),
                 indexer: "fake-1".to_string(),
@@ -1289,12 +1285,12 @@ mod tests {
                 will_start: true,
                 rows: write_api::BRIDGE_DELETE_SET
                     .iter()
-                    .map(|table| ResetBridgeTableRows {
+                    .map(|table| WipeBridgeTableRows {
                         table: table.to_string(),
                         rows: seeded_rows(table),
                     })
                     .collect(),
-                chains: vec![ResetBridgeChain {
+                chains: vec![WipeBridgeChain {
                     chain_id: 1,
                     realtime_cursor: Some(300),
                     catchup_max_cursor: Some(200),
@@ -1303,8 +1299,7 @@ mod tests {
                 open_failed_blocks: 10,
                 warnings: vec![
                     "asset merges caused by this bridge are not undone".to_string(),
-                    "per-chain unique user counts are refreshed shortly after the reset"
-                        .to_string(),
+                    "per-chain unique user counts are refreshed shortly after the wipe".to_string(),
                 ],
             }
         );
@@ -1342,11 +1337,11 @@ mod tests {
         );
     }
 
-    /// Also: the token of a reset that failed still works.
+    /// Also: the token of a wipe that failed still works.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs database"]
-    async fn admin_handler_reset_failed_delete_leaves_the_data_and_restarts_the_bridge() {
-        let fx = fixture_with("admin_handler_reset_lock_timeout", |options| {
+    async fn admin_handler_wipe_failed_delete_leaves_the_data_and_restarts_the_bridge() {
+        let fx = fixture_with("admin_handler_wipe_lock_timeout", |options| {
             options.lock_timeout = Duration::from_millis(500);
         })
         .await;
@@ -1355,10 +1350,10 @@ mod tests {
         let lock = fx.lock_a_message().await;
         let token = fx.token(1).await;
 
-        let record = fx.reset_with(&token).await;
+        let record = fx.wipe_with(&token).await;
 
-        assert_eq!(record.phase, ResetPhase::Failed, "{record:?}");
-        let last = fx.call(dry(1)).await.unwrap().last_reset.unwrap();
+        assert_eq!(record.phase, WipePhase::Failed, "{record:?}");
+        let last = fx.call(dry(1)).await.unwrap().last_wipe.unwrap();
         assert_eq!(last.phase, "failed");
         assert_eq!(last.audit_id, None);
         assert_eq!(
@@ -1367,21 +1362,21 @@ mod tests {
             "no error of the database"
         );
         assert_eq!(of_bridge_1(&fx.db()).await, before);
-        assert_eq!(fx.reset_audit_rows().await, 0);
+        assert_eq!(fx.wipe_audit_rows().await, 0);
         assert_eq!(fx.phase(), BridgePhase::Running);
         assert_ne!(fx.harness.pool_name(1), pool);
         assert_eq!(fx.harness.builds(), 3);
         assert_eq!(stray_sessions(&fx).await, 0);
 
         lock.rollback().await.unwrap();
-        assert_eq!(fx.reset_with(&token).await.phase, ResetPhase::Done);
-        assert_eq!(fx.reset_audit_rows().await, 1);
+        assert_eq!(fx.wipe_with(&token).await.phase, WipePhase::Done);
+        assert_eq!(fx.wipe_audit_rows().await, 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs database"]
-    async fn admin_handler_reset_interrupted_by_shutdown_is_rolled_back() {
-        let fx = fixture("admin_handler_reset_closing").await;
+    async fn admin_handler_wipe_interrupted_by_shutdown_is_rolled_back() {
+        let fx = fixture("admin_handler_wipe_closing").await;
         let before = of_bridge_1(&fx.db()).await;
         let lock = fx.lock_a_message().await;
         let token = fx.token(1).await;
@@ -1390,29 +1385,29 @@ mod tests {
         waiting_on_a_lock(&fx.harness, 1).await;
 
         let status = fx.status().await;
-        assert_eq!(status.state, "resetting");
-        let last = fx.call(dry(1)).await.unwrap().last_reset.unwrap();
+        assert_eq!(status.state, "wiping");
+        let last = fx.call(dry(1)).await.unwrap().last_wipe.unwrap();
         assert_eq!(last.phase, "deleting");
         assert_eq!(last.finished_at, None);
 
         fx.harness.begin_closing();
         let record = fx.finished_while_closing(&operation_id).await;
 
-        assert_eq!(record.phase, ResetPhase::Failed, "{record:?}");
+        assert_eq!(record.phase, WipePhase::Failed, "{record:?}");
         let error = record.error.unwrap();
         assert!(error.contains("interrupted by shutdown"), "{error}");
         // Before the lock is released: the statement is gone, not waiting.
         assert_eq!(fx.harness.sessions(1).await, 0);
         lock.commit().await.unwrap();
         assert_eq!(of_bridge_1(&fx.db()).await, before);
-        assert_eq!(fx.reset_audit_rows().await, 0);
+        assert_eq!(fx.wipe_audit_rows().await, 0);
         assert_eq!(fx.harness.pool_name(1), None);
         assert_eq!(fx.harness.builds(), 2, "nothing is started");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs database"]
-    async fn admin_handler_reset_deletes_nothing_when_the_fence_fails() {
+    async fn admin_handler_wipe_deletes_nothing_when_the_fence_fails() {
         let lifecycle = crate::settings::IndexerLifecycleSettings {
             fence_timeout_secs: 0,
             ..Default::default()
@@ -1422,16 +1417,16 @@ mod tests {
             let work = recording(id, starts.clone(), Default::default());
             (id, work.into())
         });
-        let harness = harness_with("admin_handler_reset_fence", lifecycle, works.into()).await;
+        let harness = harness_with("admin_handler_wipe_fence", lifecycle, works.into()).await;
         eventually("both indexers", async || starts.lock().unwrap().len() == 2).await;
         seed(&harness).await;
         let fx = over(harness, starts, |_| {});
         let before = of_bridge_1(&fx.db()).await;
 
         // The fence of the live instance cannot complete.
-        let record = fx.reset().await;
+        let record = fx.wipe().await;
 
-        assert_eq!(record.phase, ResetPhase::Failed, "{record:?}");
+        assert_eq!(record.phase, WipePhase::Failed, "{record:?}");
         assert_eq!(record.audit_id, None);
         assert_eq!(
             record.error.unwrap(),
@@ -1439,7 +1434,7 @@ mod tests {
              and the indexer did not start"
         );
         assert_eq!(of_bridge_1(&fx.db()).await, before);
-        assert_eq!(fx.reset_audit_rows().await, 0);
+        assert_eq!(fx.wipe_audit_rows().await, 0);
         assert!(fx.harness.pool_name(1).is_some(), "still unfenced");
         assert_eq!(fx.harness.builds(), 2);
         let status = fx
@@ -1458,16 +1453,16 @@ mod tests {
         // Now with no instance left: the fence of the bridge's prefix fails.
         fx.stop(true).await;
         assert_eq!(fx.harness.pool_name(1), None);
-        let record = fx.reset().await;
-        assert_eq!(record.phase, ResetPhase::Failed, "{record:?}");
+        let record = fx.wipe().await;
+        assert_eq!(record.phase, WipePhase::Failed, "{record:?}");
         assert_eq!(of_bridge_1(&fx.db()).await, before);
-        assert_eq!(fx.reset_audit_rows().await, 0);
+        assert_eq!(fx.wipe_audit_rows().await, 0);
     }
 
     /// The statement of the old instance, and one left by an earlier process.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs database"]
-    async fn admin_handler_reset_outlasts_a_blocked_statement_of_the_old_indexer() {
+    async fn admin_handler_wipe_outlasts_a_blocked_statement_of_the_old_indexer() {
         const LATE_INSERT: &str = "WITH held AS (SELECT v FROM probe FOR UPDATE) \
              INSERT INTO pending_messages (message_id, bridge_id, payload) \
              SELECT 500 + $ID, 1, '{}' FROM held";
@@ -1490,7 +1485,7 @@ mod tests {
                 .boxed()
             })
         };
-        let harness = harness("admin_handler_reset_blocked", vec![(1, work)]).await;
+        let harness = harness("admin_handler_wipe_blocked", vec![(1, work)]).await;
         let db = harness.db.client();
         execute(
             &db,
@@ -1525,8 +1520,8 @@ mod tests {
         waiting_on_a_lock(&harness, 2).await;
         let fx = over(harness, Starts::default(), |_| {});
 
-        let record = fx.reset().await;
-        assert_eq!(record.phase, ResetPhase::Done, "{record:?}");
+        let record = fx.wipe().await;
+        assert_eq!(record.phase, WipePhase::Done, "{record:?}");
         lock.commit().await.unwrap();
         // The statements would run now.
         waiting_on_a_lock(&fx.harness, 0).await;
@@ -1538,21 +1533,21 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs database"]
-    async fn admin_handler_reset_reports_a_commit_that_failed() {
-        let fx = fixture("admin_handler_reset_commit_fails").await;
+    async fn admin_handler_wipe_reports_a_commit_that_failed() {
+        let fx = fixture("admin_handler_wipe_commit_fails").await;
         let before = of_bridge_1(&fx.db()).await;
         execute(
             &fx.db(),
             "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql \
                  AS $$ BEGIN RAISE EXCEPTION 'refused at commit'; END $$; \
-             CREATE CONSTRAINT TRIGGER refuse_reset AFTER INSERT ON write_api_audit_log \
+             CREATE CONSTRAINT TRIGGER refuse_wipe AFTER INSERT ON write_api_audit_log \
                  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse()",
         )
         .await;
 
-        let record = fx.reset().await;
+        let record = fx.wipe().await;
 
-        assert_eq!(record.phase, ResetPhase::Failed, "{record:?}");
+        assert_eq!(record.phase, WipePhase::Failed, "{record:?}");
         assert_eq!(record.audit_id, None);
         let error = record.error.unwrap();
         assert!(error.contains("the commit failed"), "{error}");
@@ -1563,15 +1558,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs database"]
-    async fn admin_handler_reset_finds_a_commit_whose_answer_was_lost() {
-        let fx = fixture_with("admin_handler_reset_commit_lost", |options| {
+    async fn admin_handler_wipe_finds_a_commit_whose_answer_was_lost() {
+        let fx = fixture_with("admin_handler_wipe_commit_lost", |options| {
             options.lose_commit_answer = true;
         })
         .await;
 
-        let record = fx.reset().await;
+        let record = fx.wipe().await;
 
-        assert_eq!(record.phase, ResetPhase::Done, "{record:?}");
+        assert_eq!(record.phase, WipePhase::Done, "{record:?}");
         assert!(record.audit_id.is_some());
         assert_eq!(of_bridge_1(&fx.db()).await, vec![String::new(); 12]);
         assert_eq!(fx.phase(), BridgePhase::Running);
@@ -1579,8 +1574,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs database"]
-    async fn admin_handler_reset_rejects_bad_auth_and_leaks_no_digest() {
-        let fx = fixture("admin_handler_reset_bad_auth").await;
+    async fn admin_handler_wipe_rejects_bad_auth_and_leaks_no_digest() {
+        let fx = fixture("admin_handler_wipe_bad_auth").await;
         let before = of_bridge_1(&fx.db()).await;
         let token = fx.token(1).await;
         let empty_catalogue = service_over(
@@ -1612,12 +1607,12 @@ mod tests {
                     request_with_key(body.clone(), KEY),
                 ),
             ] {
-                let status = service.reset_bridge(request).await.expect_err(label);
+                let status = service.wipe_bridge(request).await.expect_err(label);
                 assert_eq!(status.code(), Code::Unauthenticated, "{label}");
             }
         }
         assert_eq!(of_bridge_1(&fx.db()).await, before);
-        assert_eq!(fx.reset_audit_rows().await, 0);
+        assert_eq!(fx.wipe_audit_rows().await, 0);
         assert!(fx.record().is_none());
 
         let auth = auth();
@@ -1634,12 +1629,12 @@ mod tests {
         );
     }
 
-    /// The counts it reports are of the data that reset deleted: applying it
+    /// The counts it reports are of the data that wipe deleted: applying it
     /// would wipe the bridge a second time.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs database"]
-    async fn admin_handler_reset_token_is_void_when_a_reset_commits_during_its_dry_run() {
-        let fx = fixture("admin_handler_reset_dry_run_race").await;
+    async fn admin_handler_wipe_token_is_void_when_a_wipe_commits_during_its_dry_run() {
+        let fx = fixture("admin_handler_wipe_dry_run_race").await;
         let other = fx.db().begin().await.unwrap();
         other
             .execute_unprepared("LOCK TABLE stats_chains_by_bridge IN ACCESS EXCLUSIVE MODE")
@@ -1647,13 +1642,13 @@ mod tests {
             .unwrap();
         let counting = tokio::spawn({
             let service = fx.service.clone();
-            async move { service.reset_bridge(request_with_key(dry(1), KEY)).await }
+            async move { service.wipe_bridge(request_with_key(dry(1), KEY)).await }
         });
         waiting_on_a_lock(&fx.harness, 1).await;
         write_api::insert_audit_entry(
             &other,
             "other",
-            RESET_BRIDGE_METHOD,
+            WIPE_BRIDGE_METHOD,
             "r",
             json!({"bridge_id": 1, "operation_id": "x"}),
             json!({}),
@@ -1674,14 +1669,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs database"]
-    async fn admin_handler_reset_reports_a_start_that_failed_after_the_delete() {
+    async fn admin_handler_wipe_reports_a_start_that_failed_after_the_delete() {
         let starts = Starts::default();
         let fake = Fake {
             work: recording(1, starts.clone(), Default::default()),
             start: FakeStart::Fails("no provider"),
         };
         let harness = harness_with(
-            "admin_handler_reset_start_fails",
+            "admin_handler_wipe_start_fails",
             Default::default(),
             vec![(1, fake)],
         )
@@ -1689,15 +1684,15 @@ mod tests {
         seed(&harness).await;
         let fx = over(harness, starts, |_| {});
 
-        let record = fx.reset().await;
+        let record = fx.wipe().await;
 
-        assert_eq!(record.phase, ResetPhase::Failed, "{record:?}");
+        assert_eq!(record.phase, WipePhase::Failed, "{record:?}");
         assert!(record.audit_id.is_some());
         assert_eq!(
             record.error.unwrap(),
             "the data was deleted, but the indexer did not start"
         );
-        assert_eq!(fx.reset_audit_rows().await, 1);
+        assert_eq!(fx.wipe_audit_rows().await, 1);
         assert!(of_bridge_1(&fx.db()).await.iter().all(String::is_empty));
         assert!(matches!(fx.phase(), BridgePhase::Failed(_)));
     }

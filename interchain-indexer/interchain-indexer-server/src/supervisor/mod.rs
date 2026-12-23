@@ -36,7 +36,7 @@ use tracing::Instrument;
 
 pub(crate) use self::{
     instance_db::InstanceDb,
-    slot::{BridgeGuard, BridgePhase, BridgeSnapshot, ResetPhase, ResetRecord},
+    slot::{BridgeGuard, BridgePhase, BridgeSnapshot, WipePhase, WipeRecord},
 };
 use self::{
     instance_db::{SessionSelector, bridge_session_prefix, fence, session_name},
@@ -280,6 +280,8 @@ impl BridgeSupervisor {
     /// Builds and starts a fresh instance. Nothing to do when one is live. The
     /// error is redacted; it is [`SessionsOpen`] when a fence did not complete.
     pub(crate) async fn start(&self, guard: &BridgeGuard) -> anyhow::Result<()> {
+        // Before anything can fail: the bridge is meant to run from now on.
+        guard.slot.state().operator_stopped = false;
         self.settle(guard, self.deps.fence_deadline()).await?;
         if matches!(guard.slot.state().occupant, Occupant::Live { .. }) {
             return Ok(());
@@ -410,7 +412,7 @@ async fn spawn_instance(
     );
 
     // An earlier process can have left a session behind, at worst with the
-    // `COMMIT` of a reset in it: an instance started now would read cursors that
+    // `COMMIT` of a wipe in it: an instance started now would read cursors that
     // are about to be deleted, and write them again afterwards.
     if let Err(err) = deps.fence_bridge(bridge_id).await {
         tracing::error!(bridge_id, err = %format!("{err:#}"), "indexer not started");
@@ -458,7 +460,6 @@ async fn spawn_instance(
         let mut state = slot.state();
         state.info = IndexerInfo::of(indexer.as_ref());
         state.occupant = Occupant::Live { indexer, db };
-        state.operator_stopped = false;
         state.set_phase(BridgePhase::Running);
     }
     watch_instance(deps.clone(), slot.clone(), name, ended);

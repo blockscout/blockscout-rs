@@ -7,17 +7,17 @@ mod audit;
 mod error;
 mod lifecycle;
 mod rescan;
-mod reset;
 mod validation;
+mod wipe;
 
 use crate::{
     auth::{Actor, WriteApiAuth},
     indexers::IndexingTarget,
     proto::{
         BridgeLifecycleResponse, RescanBlockRange, RescanBlockRangesRequest,
-        RescanBlockRangesResponse, RescanBridgeEstimate, ResetBridgeRequest, ResetBridgeResponse,
-        SetStatsAssetIconRequest, SetStatsAssetIconResponse, SetTokenIconRequest,
-        SetTokenIconResponse, StartBridgeIndexerRequest, StopBridgeIndexerRequest,
+        RescanBlockRangesResponse, RescanBridgeEstimate, SetStatsAssetIconRequest,
+        SetStatsAssetIconResponse, SetTokenIconRequest, SetTokenIconResponse,
+        StartBridgeIndexerRequest, StopBridgeIndexerRequest, WipeBridgeRequest, WipeBridgeResponse,
         interchain_admin_service_server::InterchainAdminService,
     },
     supervisor::BridgeSupervisor,
@@ -33,7 +33,6 @@ use interchain_indexer_logic::{
 };
 use lifecycle::Requested;
 use rescan::{RescanContext, RescanPlan, ledger_reason, plan_rescan, validate_rescan_input};
-use reset::ResetOptions;
 use sea_orm::ActiveEnum;
 use serde_json::json;
 use std::{
@@ -42,6 +41,7 @@ use std::{
     time::Duration,
 };
 use validation::{parse_token_selector, resolve_icon_change, validate_reason};
+use wipe::WipeOptions;
 
 pub(crate) use rescan::{ReplayProfile, build_replay_profiles};
 
@@ -66,7 +66,7 @@ pub(crate) struct InterchainAdminServiceImpl {
     replay_profiles: Arc<BTreeMap<i32, ReplayProfile>>,
     /// Runs the operations that must not overlap on a bridge.
     supervisor: Arc<BridgeSupervisor>,
-    reset: ResetOptions,
+    wipe: WipeOptions,
 }
 
 impl InterchainAdminServiceImpl {
@@ -85,7 +85,7 @@ impl InterchainAdminServiceImpl {
             targets,
             replay_profiles,
             supervisor,
-            reset: ResetOptions::default(),
+            wipe: WipeOptions::default(),
         }
     }
 
@@ -565,14 +565,14 @@ impl InterchainAdminService for InterchainAdminServiceImpl {
         finish(method, &actor, result).map(tonic::Response::new)
     }
 
-    async fn reset_bridge(
+    async fn wipe_bridge(
         &self,
-        request: tonic::Request<ResetBridgeRequest>,
-    ) -> Result<tonic::Response<ResetBridgeResponse>, tonic::Status> {
-        let method = write_api::RESET_BRIDGE_METHOD;
+        request: tonic::Request<WipeBridgeRequest>,
+    ) -> Result<tonic::Response<WipeBridgeResponse>, tonic::Status> {
+        let method = write_api::WIPE_BRIDGE_METHOD;
         // Authenticated before anything else, a dry run included.
         let actor = Arc::new(self.auth.authenticate(method, &request)?);
-        let result = self.apply_reset(actor.clone(), request.into_inner()).await;
+        let result = self.apply_wipe(actor.clone(), request.into_inner()).await;
         finish(method, &actor, result).map(tonic::Response::new)
     }
 

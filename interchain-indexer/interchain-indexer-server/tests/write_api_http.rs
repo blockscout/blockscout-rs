@@ -20,7 +20,7 @@ const TOKEN_ROUTE: &str = "/api/v1/admin/tokens:setIcon";
 const RESCAN_ROUTE: &str = "/api/v1/admin/indexing:rescanBlockRanges";
 const STOP_ROUTE: &str = "/api/v1/admin/indexing:stopBridge";
 const START_ROUTE: &str = "/api/v1/admin/indexing:startBridge";
-const RESET_ROUTE: &str = "/api/v1/admin/indexing:resetBridge";
+const WIPE_ROUTE: &str = "/api/v1/admin/indexing:wipeBridge";
 const KEY: &str = "test-key";
 
 #[tokio::test]
@@ -182,11 +182,11 @@ async fn write_api_http_smoke() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], json!(3), "{body}");
 
-    // A dry run of a reset reports and writes nothing; an apply under another
+    // A dry run of a wipe reports and writes nothing; an apply under another
     // name is refused.
-    let reset = |body: Value| {
+    let wipe = |body: Value| {
         let request = client
-            .post(base.join(RESET_ROUTE).unwrap())
+            .post(base.join(WIPE_ROUTE).unwrap())
             .header("x-api-key", KEY)
             .header("content-type", "application/json")
             .body(body.to_string());
@@ -197,7 +197,7 @@ async fn write_api_http_smoke() {
             (status, body)
         }
     };
-    let (status, body) = reset(json!({"bridge_id": 1, "reason": "smoke", "dry_run": true})).await;
+    let (status, body) = wipe(json!({"bridge_id": 1, "reason": "smoke", "dry_run": true})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["operation_id"], Value::Null, "{body}");
     assert_eq!(body["impact"]["will_start"], json!(false), "{body}");
@@ -208,7 +208,7 @@ async fn write_api_http_smoke() {
     let name = body["impact"]["bridge_name"].clone();
     let token = body["confirmation_token"].clone();
     let apply = |name: Value, token: Value| {
-        reset(json!({
+        wipe(json!({
             "bridge_id": 1,
             "reason": "smoke",
             "confirmation_token": token,
