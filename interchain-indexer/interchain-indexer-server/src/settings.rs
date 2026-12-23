@@ -144,7 +144,7 @@ impl Default for StatsSettings {
 pub struct IndexerLifecycleSettings {
     /// Budget of a graceful stop, after which the instance is stopped by force.
     pub drain_timeout_secs: u64,
-    /// Budget of ending the database sessions of a stopped instance.
+    /// Budget of ending the database sessions of a stopped instance. At least 1.
     pub fence_timeout_secs: u64,
     /// Pool size of one bridge instance. At least 1.
     pub db_max_connections_per_bridge: u32,

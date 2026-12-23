@@ -132,6 +132,15 @@ A stored request that the next start executes before it starts the indexers.
 - Every enabled bridge uses connections on top of the main pool.
 - Rollouts must not overlap.
 - An operator stop and `last_wipe` are lost on restart.
+- Every graceful stop of an AMB or xDai bridge, a normal shutdown included, can
+  lose validator signatures whose message was not read yet; during catch-up more
+  than the abort did before. A message can then stay `initiated` instead of
+  `ready_to_claim` until it is executed. Messages, transfers and statistics are
+  not affected. A rescan of both chains repairs it. Closing it needs the
+  correlation state in the database.
+- A wipe removes the checkpoints, and without them an instance starts only when
+  every chain of the bridge returns its head. One chain without a working RPC
+  keeps the whole wiped bridge empty.
 - A connection that dies without a reset packet during the wipe's `DELETE`
   leaves the wipe in `deleting` until the service restarts.
 

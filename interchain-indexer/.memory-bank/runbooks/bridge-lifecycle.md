@@ -69,7 +69,11 @@ While a bridge is stopped:
 
 - the API serves the data already stored; nothing new appears;
 - on AMB and xDai, validator confirmations of messages in flight can be missing
-  after the next start, also after a graceful stop;
+  after the next start, also after a graceful stop, and such a message can stay
+  `initiated` instead of `ready_to_claim` until it is executed. A stop during
+  catch-up costs the most. To repair it, [rescan](block-range-rescan.md) the
+  blocks that were read before the stop, on both chains in one request. A restart
+  of the service loses them the same way;
 - **the stop is kept in memory only. A restart or redeploy of the service starts
   the bridge again.** To keep a bridge off, disable it in `bridges.json`.
 
@@ -109,6 +113,11 @@ statistics. **It cannot be undone.**
   `started_at_block` of every chain. What they do not serve is lost for good.
   The same is true for blocks below a `started_at_block` that was raised since
   they were indexed.
+- **The RPC of every chain of the bridge works now.** After a wipe there are no
+  checkpoints, and without them the indexer needs the current head of every chain
+  to start. One chain without a working RPC keeps the whole bridge `failed` and
+  empty, also the healthy chains. The dry run does not check this. A bridge that
+  is `running` proves nothing: with checkpoints it lives with a dead RPC.
 - **Postgres has free disk** for the WAL of one large delete, on the primary and
   the replicas.
 - Take a backup if the data may be needed again.
@@ -171,6 +180,10 @@ you want a second wipe.
 `phase: done` means the data is deleted and the indexer started, or was left
 stopped because of `will_start: false`. To index a stopped bridge, call
 `startBridge`.
+
+Check the `state` again a minute after `done`. `failed: failed to fetch … block
+for chain …` means that the RPC of that chain does not work: call `startBridge`
+when it does.
 
 The delete is one transaction. It fails when it waits longer than 30 s for one
 lock. On a large bridge `deleting` can last long. To see whether it still works,

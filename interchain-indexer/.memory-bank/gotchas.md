@@ -449,8 +449,13 @@ validator confirmations or never reach `ReadyToClaim`.
 
 **Root cause:** The correlation state of AMB and xDai is kept in memory only, and
 a graceful stop drains the buffer, so no entry holds the cursor back for it.
-After such a stop the new instance does not read those blocks again. See also "xDai Gno→Eth
-`messageHash` Correlation State Is Process-Local".
+After such a stop the new instance does not read those blocks again. An abort loses less: the
+entries it leaves behind keep the cursor back, and part of the blocks is read again. The loss is
+largest during catch-up, when a signature is often read long before its message.
+
+**Fix:** Rescan the blocks that were read before the stop, on both chains in one request
+(`runbooks/block-range-rescan.md`). See also "xDai Gno→Eth `messageHash` Correlation State Is
+Process-Local".
 
 ---
 

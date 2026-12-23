@@ -164,7 +164,9 @@ stop, two limitations listed under Consequences are closed: `resolve` before the
 work is durable, and the same shape in catch-up completion. They stay open for a
 crash, for a forced stop (also the one that follows a missed drain deadline or a
 failed drain) and for an instance that died by itself. The other limitations are
-unchanged: AMB correlation state is still lost.
+unchanged. AMB and xDai correlation state is still lost, and a graceful stop loses
+more of it than an abort did, above all during catch-up: the drained entries no
+longer hold the cursor back, so those blocks are not read again.
 
 ## Alternatives Considered
 

@@ -360,6 +360,11 @@ pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
         lifecycle_settings.db_max_connections_per_bridge >= 1,
         "indexer_lifecycle.db_max_connections_per_bridge must be at least 1"
     );
+    // No bridge starts before the sessions of its earlier instances are fenced.
+    anyhow::ensure!(
+        lifecycle_settings.fence_timeout_secs >= 1,
+        "indexer_lifecycle.fence_timeout_secs must be at least 1"
+    );
 
     let health = Arc::new(HealthService::default());
 
