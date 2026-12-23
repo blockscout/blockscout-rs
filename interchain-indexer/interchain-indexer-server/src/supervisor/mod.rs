@@ -27,16 +27,19 @@ use interchain_indexer_logic::{
 };
 use tokio::{
     runtime::Handle,
-    sync::{oneshot, watch},
+    sync::{Notify, oneshot, watch},
     task::JoinHandle,
     time::{Instant, timeout_at},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::Instrument;
 
-pub(crate) use self::slot::{BridgeGuard, BridgePhase, BridgeSnapshot};
+pub(crate) use self::{
+    instance_db::InstanceDb,
+    slot::{BridgeGuard, BridgePhase, BridgeSnapshot, ResetPhase, ResetRecord},
+};
 use self::{
-    instance_db::{InstanceDb, SessionSelector, fence, session_name},
+    instance_db::{SessionSelector, bridge_session_prefix, fence, session_name},
     slot::{BridgeSlot, IndexerInfo, Occupant},
 };
 use crate::{BridgeConfig, settings::IndexerLifecycleSettings};
@@ -57,13 +60,39 @@ pub(crate) struct SupervisorDeps {
     pub factory: IndexerFactory,
     /// The main runtime.
     pub runtime: Handle,
+    /// Asks the `stats_chains` worker to recompute now.
+    pub stats_wakeup: Arc<Notify>,
 }
 
 impl SupervisorDeps {
     fn fence_deadline(&self) -> Instant {
         Instant::now() + self.lifecycle.fence_timeout()
     }
+
+    /// The error is redacted.
+    async fn fence(
+        &self,
+        selector: SessionSelector,
+        pool: Option<&InstanceDb>,
+        deadline: Instant,
+    ) -> anyhow::Result<()> {
+        fence(&self.database, &selector, pool, deadline)
+            .await
+            .map_err(|err| anyhow!(redact_urls(&format!("{err:#}"))).context(SessionsOpen))
+    }
+
+    /// Ends every session of the bridge, whichever instance or process opened
+    /// it.
+    async fn fence_bridge(&self, bridge_id: i32) -> anyhow::Result<()> {
+        let selector = SessionSelector::Prefix(bridge_session_prefix(bridge_id));
+        self.fence(selector, None, self.fence_deadline()).await
+    }
 }
+
+/// A fence did not complete. Another attempt can.
+#[derive(Debug, thiserror::Error)]
+#[error("database sessions of the indexer are still open")]
+pub(crate) struct SessionsOpen;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum ExclusiveError {
@@ -181,6 +210,51 @@ impl BridgeSupervisor {
         self.slots.contains_key(&bridge_id)
     }
 
+    /// The bridge as status reports it, if it has a slot.
+    pub(crate) fn bridge(&self, bridge_id: i32) -> Option<BridgeSnapshot> {
+        self.slots.get(&bridge_id).map(|slot| slot.snapshot())
+    }
+
+    /// Cancelled once the shutdown began.
+    pub(crate) fn closing(&self) -> &CancellationToken {
+        &self.closing
+    }
+
+    /// Ends every database session of the bridge, whichever instance or process
+    /// opened it. Call it only when the bridge has no live instance here.
+    pub(crate) async fn fence_bridge(&self, guard: &BridgeGuard) -> anyhow::Result<()> {
+        ensure!(
+            !matches!(guard.slot.state().occupant, Occupant::Live { .. }),
+            "the indexer of the bridge is live"
+        );
+        self.deps.fence_bridge(guard.bridge_id()).await
+    }
+
+    /// One connection of its own under a session name of the bridge, for a
+    /// change that must be fenced when it is abandoned.
+    pub(crate) async fn bridge_session(&self, guard: &BridgeGuard) -> anyhow::Result<InstanceDb> {
+        InstanceDb::connect(&self.deps.database, session_name(guard.bridge_id()), 1).await
+    }
+
+    /// Ends the session opened by [`Self::bridge_session`].
+    pub(crate) async fn fence_session(&self, session: &InstanceDb) -> anyhow::Result<()> {
+        let selector = SessionSelector::Exact(session.name().to_string());
+        self.deps
+            .fence(selector, Some(session), self.deps.fence_deadline())
+            .await
+    }
+
+    /// Has the `stats_chains` worker recompute. The wake-up is kept when the
+    /// worker is busy.
+    pub(crate) fn wake_stats_recalculation(&self) {
+        self.deps.stats_wakeup.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats_wakeup(&self) -> Arc<Notify> {
+        self.deps.stats_wakeup.clone()
+    }
+
     /// The budgets of a stop and of a fence.
     pub(crate) fn lifecycle_settings(&self) -> &IndexerLifecycleSettings {
         &self.deps.lifecycle
@@ -195,22 +269,16 @@ impl BridgeSupervisor {
 
     /// Completes the fence of an instance whose fence failed earlier. Every
     /// operation starts with it.
-    pub(crate) async fn settle(
-        &self,
-        guard: &BridgeGuard,
-        deadline: Instant,
-    ) -> anyhow::Result<()> {
+    async fn settle(&self, guard: &BridgeGuard, deadline: Instant) -> anyhow::Result<()> {
         let db = match &guard.slot.state().occupant {
             Occupant::Unfenced(db) => db.clone(),
             Occupant::Empty | Occupant::Live { .. } => return Ok(()),
         };
-        fence_and_empty(&self.deps, &guard.slot, &db, deadline)
-            .await
-            .context("sessions of the previous instance are still open; retry")
+        fence_and_empty(&self.deps, &guard.slot, &db, deadline).await
     }
 
     /// Builds and starts a fresh instance. Nothing to do when one is live. The
-    /// error is redacted.
+    /// error is redacted; it is [`SessionsOpen`] when a fence did not complete.
     pub(crate) async fn start(&self, guard: &BridgeGuard) -> anyhow::Result<()> {
         self.settle(guard, self.deps.fence_deadline()).await?;
         if matches!(guard.slot.state().occupant, Occupant::Live { .. }) {
@@ -219,6 +287,7 @@ impl BridgeSupervisor {
         ensure!(!self.closing.is_cancelled(), ExclusiveError::ShuttingDown);
         match spawn_instance(&self.deps, &guard.slot).await {
             Ok(Spawned::Started) => Ok(()),
+            Ok(Spawned::StartFailed(err)) if err.is::<SessionsOpen>() => Err(err),
             Ok(Spawned::StartFailed(err)) | Err(err) => {
                 Err(anyhow!(redact_urls(&format!("{err:#}"))))
             }
@@ -282,10 +351,9 @@ impl BridgeSupervisor {
                 Ok(Some(report))
             }
             Err(err) => {
-                let reason = "database sessions of the stopped indexer are still open";
                 slot.state()
-                    .set_phase(BridgePhase::Failed(reason.to_string()));
-                Err(err.context(reason))
+                    .set_phase(BridgePhase::Failed(SessionsOpen.to_string()));
+                Err(err)
             }
         }
     }
@@ -325,27 +393,7 @@ impl BridgeSupervisor {
 
     /// Every bridge with a slot, sorted by bridge.
     pub(crate) fn snapshot(&self) -> Vec<BridgeSnapshot> {
-        self.slots
-            .values()
-            .map(|slot| {
-                let state = slot.state();
-                let info = match &state.occupant {
-                    Occupant::Live { indexer, .. } => IndexerInfo::of(indexer.as_ref()),
-                    Occupant::Empty | Occupant::Unfenced(_) => state.info.clone(),
-                };
-                BridgeSnapshot {
-                    bridge_id: slot.bridge.bridge_id,
-                    bridge_name: slot.bridge.name.clone(),
-                    name: info.name,
-                    description: info.description,
-                    init_timestamp: info.init_timestamp,
-                    extra_info: info.extra_info,
-                    phase: state.phase.clone(),
-                    operator_stopped: state.operator_stopped,
-                    phase_since: state.phase_since,
-                }
-            })
-            .collect()
+        self.slots.values().map(|slot| slot.snapshot()).collect()
     }
 }
 
@@ -360,6 +408,16 @@ async fn spawn_instance(
         matches!(slot.state().occupant, Occupant::Empty),
         "bridge {bridge_id} is not empty"
     );
+
+    // An earlier process can have left a session behind, at worst with the
+    // `COMMIT` of a reset in it: an instance started now would read cursors that
+    // are about to be deleted, and write them again afterwards.
+    if let Err(err) = deps.fence_bridge(bridge_id).await {
+        tracing::error!(bridge_id, err = %format!("{err:#}"), "indexer not started");
+        slot.state()
+            .set_phase(BridgePhase::Failed(SessionsOpen.to_string()));
+        return Ok(Spawned::StartFailed(err));
+    }
 
     let db = InstanceDb::connect(
         &deps.database,
@@ -504,9 +562,7 @@ async fn fence_and_empty(
     deadline: Instant,
 ) -> anyhow::Result<()> {
     let selector = SessionSelector::Exact(db.name().to_string());
-    fence(&deps.database, &selector, Some(db), deadline)
-        .await
-        .map_err(|err| anyhow!(redact_urls(&format!("{err:#}"))))?;
+    deps.fence(selector, Some(db), deadline).await?;
     slot.state().occupant = Occupant::Empty;
     Ok(())
 }

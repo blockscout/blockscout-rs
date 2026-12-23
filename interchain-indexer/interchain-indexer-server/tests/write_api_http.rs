@@ -20,6 +20,7 @@ const TOKEN_ROUTE: &str = "/api/v1/admin/tokens:setIcon";
 const RESCAN_ROUTE: &str = "/api/v1/admin/indexing:rescanBlockRanges";
 const STOP_ROUTE: &str = "/api/v1/admin/indexing:stopBridge";
 const START_ROUTE: &str = "/api/v1/admin/indexing:startBridge";
+const RESET_ROUTE: &str = "/api/v1/admin/indexing:resetBridge";
 const KEY: &str = "test-key";
 
 #[tokio::test]
@@ -180,6 +181,48 @@ async fn write_api_http_smoke() {
     let (status, body) = lifecycle(START_ROUTE, 999).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], json!(3), "{body}");
+
+    // A dry run of a reset reports and writes nothing; an apply under another
+    // name is refused.
+    let reset = |body: Value| {
+        let request = client
+            .post(base.join(RESET_ROUTE).unwrap())
+            .header("x-api-key", KEY)
+            .header("content-type", "application/json")
+            .body(body.to_string());
+        async move {
+            let response = request.send().await.expect("request failed");
+            let status = response.status();
+            let body: Value = response.json().await.expect("body is not JSON");
+            (status, body)
+        }
+    };
+    let (status, body) = reset(json!({"bridge_id": 1, "reason": "smoke", "dry_run": true})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["operation_id"], Value::Null, "{body}");
+    assert_eq!(body["impact"]["will_start"], json!(false), "{body}");
+    assert!(
+        body["impact"]["rows"][0]["rows"].is_string(),
+        "uint64 is a JSON string: {body}"
+    );
+    let name = body["impact"]["bridge_name"].clone();
+    let token = body["confirmation_token"].clone();
+    let apply = |name: Value, token: Value| {
+        reset(json!({
+            "bridge_id": 1,
+            "reason": "smoke",
+            "confirmation_token": token,
+            "confirm_bridge_name": name,
+        }))
+    };
+    let (status, body) = apply(json!("not the name"), token).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], json!(3), "{body}");
+    // A token that is no longer valid: `FAILED_PRECONDITION`.
+    let expired = format!("v1.1.{}", "0".repeat(64));
+    let (status, body) = apply(name, json!(expired)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], json!(9), "{body}");
 
     // int64 as a JSON number is rejected before the handler.
     let (status, body) = post(

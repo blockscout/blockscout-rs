@@ -53,7 +53,7 @@ use interchain_indexer_proto::blockscout::interchain_indexer::v1::{
 };
 use migration::Migrator;
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 
 const SERVICE_NAME: &str = "interchain_indexer";
@@ -70,12 +70,19 @@ const PROGRESS_METRICS_REFRESH: Duration = Duration::from_secs(60);
 /// so fresh stats are available without waiting a full period. Subsequent runs wait
 /// `period_secs` after each attempt (success or failure). If `period_secs` is `0`, does nothing.
 ///
+/// A notification of `wakeup` ends the wait early: the data a run read may be
+/// gone.
+///
 /// Owns the overlap-warning transition state (`Option<bool>`, `None` before
 /// the first successful run) across iterations and drives it through
 /// [`overlap_transition`]. A failed recomputation leaves that state — and the
 /// previous tables/gauges — untouched; see `recompute_stats_chains`'s
 /// rollback-on-error guarantee.
-fn spawn_stats_chains_recalculation_worker(stats: Arc<StatsService>, period_secs: u64) {
+fn spawn_stats_chains_recalculation_worker(
+    stats: Arc<StatsService>,
+    period_secs: u64,
+    wakeup: Arc<Notify>,
+) {
     if period_secs == 0 {
         tracing::info!("stats_chains_recalculation_period_secs is 0: periodic refresh disabled");
         return;
@@ -117,7 +124,12 @@ fn spawn_stats_chains_recalculation_worker(stats: Arc<StatsService>, period_secs
                     "stats_chains recomputation failed; keeping previous rows, retrying after interval"
                 ),
             }
-            tokio::time::sleep(Duration::from_secs(period_secs)).await;
+            // Only this worker recomputes, so two runs never overlap. A wake-up
+            // during a run is kept, and another run follows.
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(period_secs)) => {}
+                () = wakeup.notified() => {}
+            }
         }
     });
 }
@@ -535,6 +547,7 @@ pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
         settings.chain_info.clone(),
     ));
 
+    let stats_wakeup = Arc::new(Notify::new());
     let indexer_deps = IndexerDeps::new(&chains, chain_providers.clone(), settings.clone());
     let supervisor_deps = SupervisorDeps {
         database: settings.database.clone(),
@@ -546,6 +559,7 @@ pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
         indexed_chains: (*indexed_chains).clone(),
         factory: Arc::new(move |bridge, stats| build_indexer(bridge, &indexer_deps, stats)),
         runtime: tokio::runtime::Handle::current(),
+        stats_wakeup: stats_wakeup.clone(),
     };
 
     // From here on SIGTERM and SIGINT no longer end the process by themselves:
@@ -618,7 +632,7 @@ pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
     let http_router = router;
 
     let stats_chains_period_secs = settings.stats.chains_recalculation_period_secs;
-    spawn_stats_chains_recalculation_worker(stats.clone(), stats_chains_period_secs);
+    spawn_stats_chains_recalculation_worker(stats.clone(), stats_chains_period_secs, stats_wakeup);
     spawn_indexing_progress_metrics_worker(db.clone(), targets.clone());
 
     let launch_settings = LaunchSettings {

@@ -119,8 +119,6 @@ pub(crate) enum SessionSelector {
     /// The sessions of one instance.
     Exact(String),
     /// The sessions of one bridge, whichever instance or process opened them.
-    // Only the bridge reset selects by prefix.
-    #[allow(dead_code)]
     Prefix(String),
 }
 

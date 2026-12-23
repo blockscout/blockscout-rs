@@ -3,9 +3,11 @@
 // Pins the JSON shape of the admin messages. The HTTP route (de)serializes them
 // through serde, so these tests describe what a client must send and receive.
 use interchain_indexer_proto::blockscout::interchain_indexer::v1::{
-    BridgeLifecycleResponse, RescanBlockRange, RescanBlockRangesRequest, RescanBlockRangesResponse,
-    RescanBridgeEstimate, SetStatsAssetIconRequest, SetStatsAssetIconResponse, SetTokenIconRequest,
-    SetTokenIconResponse, StartBridgeIndexerRequest, StopBridgeIndexerRequest,
+    BridgeLifecycleResponse, BridgeResetStatus, RescanBlockRange, RescanBlockRangesRequest,
+    RescanBlockRangesResponse, RescanBridgeEstimate, ResetBridgeChain, ResetBridgeImpact,
+    ResetBridgeRequest, ResetBridgeResponse, ResetBridgeTableRows, SetStatsAssetIconRequest,
+    SetStatsAssetIconResponse, SetTokenIconRequest, SetTokenIconResponse,
+    StartBridgeIndexerRequest, StopBridgeIndexerRequest,
 };
 use serde_json::json;
 
@@ -328,4 +330,126 @@ fn admin_json_bridge_lifecycle_response_keeps_null_fields() {
     let json = serde_json::to_value(&stopped).unwrap();
     assert_eq!(json["audit_id"], "7");
     assert_eq!(json["drained"], true);
+}
+
+#[test]
+fn admin_json_reset_bridge_request_needs_only_a_bridge_and_a_reason() {
+    let dry_run: ResetBridgeRequest =
+        serde_json::from_value(json!({"bridge_id": 1, "reason": "TICKET-1", "dry_run": true}))
+            .unwrap();
+    assert_eq!(dry_run.dry_run, Some(true));
+    assert_eq!(dry_run.confirmation_token, None);
+    assert_eq!(dry_run.confirm_bridge_name, None);
+
+    let apply: ResetBridgeRequest = serde_json::from_value(json!({
+        "bridge_id": 1,
+        "reason": "TICKET-1",
+        "confirmation_token": "v1.1.ab",
+        "confirm_bridge_name": "amb",
+    }))
+    .unwrap();
+    assert_eq!(apply.dry_run, None);
+    assert_eq!(apply.confirmation_token.as_deref(), Some("v1.1.ab"));
+    assert_eq!(apply.confirm_bridge_name.as_deref(), Some("amb"));
+
+    serde_json::from_value::<ResetBridgeRequest>(json!({"bridge_id": 1}))
+        .expect_err("`reason` is required");
+}
+
+#[test]
+fn admin_json_reset_bridge_responses() {
+    let dry_run = ResetBridgeResponse {
+        impact: Some(ResetBridgeImpact {
+            bridge_id: 1,
+            bridge_name: "amb".to_string(),
+            indexer: "amb".to_string(),
+            state: "running".to_string(),
+            will_start: true,
+            rows: vec![ResetBridgeTableRows {
+                table: "crosschain_messages".to_string(),
+                rows: 5,
+            }],
+            chains: vec![ResetBridgeChain {
+                chain_id: 100,
+                realtime_cursor: Some(7),
+                catchup_max_cursor: None,
+                start_block: 3,
+            }],
+            open_failed_blocks: 10,
+            warnings: vec!["w".to_string()],
+        }),
+        confirmation_token: Some("v1.1.ab".to_string()),
+        token_expires_at: Some("2026-01-01T00:00:00.000000Z".to_string()),
+        operation_id: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&dry_run).unwrap(),
+        json!({
+            "impact": {
+                "bridge_id": 1,
+                "bridge_name": "amb",
+                "indexer": "amb",
+                "state": "running",
+                "will_start": true,
+                "rows": [{"table": "crosschain_messages", "rows": "5"}],
+                "chains": [{
+                    "chain_id": "100",
+                    "realtime_cursor": "7",
+                    "catchup_max_cursor": null,
+                    "start_block": "3",
+                }],
+                "open_failed_blocks": "10",
+                "warnings": ["w"],
+            },
+            "confirmation_token": "v1.1.ab",
+            "token_expires_at": "2026-01-01T00:00:00.000000Z",
+            "operation_id": null,
+        })
+    );
+
+    let applied = ResetBridgeResponse {
+        impact: None,
+        confirmation_token: None,
+        token_expires_at: None,
+        operation_id: Some("reset-b1-2".to_string()),
+    };
+    assert_eq!(
+        serde_json::to_value(&applied).unwrap(),
+        json!({
+            "impact": null,
+            "confirmation_token": null,
+            "token_expires_at": null,
+            "operation_id": "reset-b1-2",
+        })
+    );
+}
+
+#[test]
+fn admin_json_bridge_reset_status_keeps_null_fields() {
+    let running = BridgeResetStatus {
+        operation_id: "reset-b1-2".to_string(),
+        phase: "deleting".to_string(),
+        actor: "ops".to_string(),
+        started_at: "t".to_string(),
+        finished_at: None,
+        audit_id: None,
+        error: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&running).unwrap(),
+        json!({
+            "operation_id": "reset-b1-2",
+            "phase": "deleting",
+            "actor": "ops",
+            "started_at": "t",
+            "finished_at": null,
+            "audit_id": null,
+            "error": null,
+        })
+    );
+    let done = BridgeResetStatus {
+        audit_id: Some(7),
+        ..running
+    };
+    assert_eq!(serde_json::to_value(&done).unwrap()["audit_id"], "7");
 }

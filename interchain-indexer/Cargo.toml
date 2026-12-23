@@ -38,6 +38,7 @@ env-collector = { git = "https://github.com/blockscout/blockscout-rs", rev = "fa
 futures = { version = "0.3" }
 governor = { version = "0.10.0" }
 hex = { version = "0.4" }
+hmac = { version = "0.12" }
 hex-literal = { version = "0.4" }
 interchain-indexer-entity = { path = "./interchain-indexer-entity" }
 interchain-indexer-filters = { path = "./interchain-indexer-filters" }

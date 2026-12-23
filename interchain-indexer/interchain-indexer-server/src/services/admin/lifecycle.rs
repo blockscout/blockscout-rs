@@ -10,7 +10,7 @@ use super::{InterchainAdminServiceImpl, audit::AuditedTx, error::AdminError, val
 use crate::{
     auth::Actor,
     proto::BridgeLifecycleResponse,
-    supervisor::{BridgeGuard, BridgePhase, BridgeSupervisor, ExclusiveError},
+    supervisor::{BridgeGuard, BridgePhase, BridgeSupervisor, ExclusiveError, SessionsOpen},
 };
 use anyhow::Context;
 use interchain_indexer_logic::{InterchainDatabase, StopMode};
@@ -133,18 +133,15 @@ async fn change_bridge(
                 .map(|report| report.drained)
         }
         Requested::Running => {
-            // Apart from `start`, to tell its two failures apart.
-            supervisor
-                .settle(guard, Instant::now() + settings.fence_timeout())
-                .await
-                .inspect_err(failed)
-                .map_err(|_| AdminError::Aborted(SESSIONS_STILL_OPEN.to_string()))?;
             supervisor
                 .start(guard)
                 .await
                 .inspect_err(failed)
                 .map_err(|err| match err.downcast::<ExclusiveError>() {
                     Ok(closing) => closing.into(),
+                    Err(err) if err.is::<SessionsOpen>() => {
+                        AdminError::Aborted(SESSIONS_STILL_OPEN.to_string())
+                    }
                     // Redacted by the supervisor.
                     Err(err) => AdminError::FailedPrecondition(format!(
                         "failed to start the indexer: {err:#}"

@@ -20,6 +20,7 @@ config = { workspace = true }
 env-collector = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
+hmac = { workspace = true }
 interchain-indexer-entity = { workspace = true }
 interchain-indexer-logic = { workspace = true }
 interchain-indexer-migration = { workspace = true }

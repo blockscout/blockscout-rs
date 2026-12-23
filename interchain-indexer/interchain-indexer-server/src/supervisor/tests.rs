@@ -218,6 +218,7 @@ fn supervisor_deps(
         indexed_chains: IndexedChains::from_bridges([]),
         factory,
         runtime: Handle::current(),
+        stats_wakeup: Default::default(),
     }
 }
 
@@ -240,6 +241,7 @@ pub(crate) fn without_bridges() -> Arc<BridgeSupervisor> {
             indexed_chains: IndexedChains::from_bridges([]),
             factory,
             runtime: Handle::current(),
+            stats_wakeup: Default::default(),
         },
         &[],
         CancellationToken::new(),
@@ -270,6 +272,22 @@ async fn launch_fakes(
     closing: CancellationToken,
 ) -> Harness {
     let db = TestDbGuard::new::<migration::Migrator>(name).await;
+    // Every start fences: a budget of 0 is for what comes after the launch.
+    let launching = IndexerLifecycleSettings {
+        fence_timeout_secs: IndexerLifecycleSettings::default().fence_timeout_secs,
+        ..lifecycle.clone()
+    };
+    let mut harness = launch_on(db, launching, fakes, closing).await;
+    harness.set_lifecycle(lifecycle);
+    harness
+}
+
+async fn launch_on(
+    db: TestDbGuard,
+    lifecycle: IndexerLifecycleSettings,
+    fakes: Vec<(i32, Fake)>,
+    closing: CancellationToken,
+) -> Harness {
     let builds = Arc::new(AtomicUsize::new(0));
     let bridges = fakes.iter().map(|(id, _)| bridge(*id)).collect::<Vec<_>>();
     let fakes = fakes.into_iter().collect::<HashMap<_, _>>();
@@ -310,6 +328,22 @@ pub(crate) async fn harness(name: &str, fakes: Vec<(i32, Work)>) -> Harness {
 }
 
 impl Harness {
+    /// Replaces the supervisor with one of the same slots under other budgets.
+    fn set_lifecycle(&mut self, lifecycle: IndexerLifecycleSettings) {
+        let old = &self.supervisor;
+        self.supervisor = Arc::new(BridgeSupervisor {
+            slots: old.slots.clone(),
+            deps: Arc::new(supervisor_deps(
+                &self.db,
+                lifecycle,
+                old.deps.factory.clone(),
+            )),
+            tasks: Default::default(),
+            closing: old.closing.clone(),
+            on_locked: Default::default(),
+        });
+    }
+
     /// What a termination signal does first.
     pub(crate) fn begin_closing(&self) {
         self.supervisor.closing.cancel();
@@ -646,7 +680,7 @@ async fn test_failed_fence_forbids_a_start_until_it_completes() {
         fence_timeout_secs: 0,
         ..Default::default()
     };
-    let h = harness_with(
+    let mut h = harness_with(
         "supervisor_unfenced",
         lifecycle,
         vec![(1, healthy().into())],
@@ -663,20 +697,91 @@ async fn test_failed_fence_forbids_a_start_until_it_completes() {
         .await;
     assert!(stopped.is_err());
     assert!(matches!(h.phase(1), BridgePhase::Failed(_)));
-    assert_eq!(h.pool_name(1), Some(name));
+    assert_eq!(h.pool_name(1).as_ref(), Some(&name));
 
     assert!(h.start(1).await.is_err());
     assert_eq!(h.builds(), 1, "no instance was built in between");
 
-    h.on(1, |supervisor, guard| async move {
-        supervisor.settle(&guard, in_secs(5)).await
-    })
-    .await
-    .unwrap();
-    assert_eq!(h.pool_name(1), None);
+    h.set_lifecycle(Default::default());
     h.start(1).await.unwrap();
     assert_eq!(h.builds(), 2);
     assert_eq!(h.phase(1), BridgePhase::Running);
+    assert_ne!(h.pool_name(1).unwrap(), name);
+}
+
+/// Such a session can hold the `COMMIT` of a reset: it must be over before an
+/// instance reads its cursors.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs database"]
+async fn test_launch_ends_the_sessions_of_an_earlier_process_first() {
+    let db = TestDbGuard::new::<migration::Migrator>("supervisor_earlier_process").await;
+    let earlier = instance_pool(&db, 1).await;
+    let statement = tokio::spawn({
+        let db = earlier.database();
+        async move { query(&db, "SELECT pg_sleep(30)").await }
+    });
+    eventually("the statement", async || {
+        sessions(&db, earlier.name()).await == 1
+    })
+    .await;
+    let left_at_start = Arc::new(AtomicUsize::new(usize::MAX));
+    let work: Work = {
+        let left_at_start = left_at_start.clone();
+        let sql = format!(
+            "SELECT 1 FROM pg_stat_activity WHERE application_name = '{}'",
+            earlier.name()
+        );
+        Arc::new(move |stop, db| {
+            let (left_at_start, sql) = (left_at_start.clone(), sql.clone());
+            async move {
+                let left = db.db.execute_unprepared(&sql).await?.rows_affected();
+                left_at_start.store(left as usize, Ordering::SeqCst);
+                stop.cancelled().await;
+                Ok(())
+            }
+            .boxed()
+        })
+    };
+
+    let h = launch_on(
+        db,
+        Default::default(),
+        vec![(1, work.into())],
+        CancellationToken::new(),
+    )
+    .await;
+
+    assert_eq!(h.phase(1), BridgePhase::Running);
+    eventually("the instance", async || {
+        left_at_start.load(Ordering::SeqCst) != usize::MAX
+    })
+    .await;
+    assert_eq!(left_at_start.load(Ordering::SeqCst), 0);
+    let ended = tokio::time::timeout(Duration::from_secs(5), statement);
+    assert!(ended.await.expect("the statement ended").unwrap().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs database"]
+async fn test_launch_without_a_fence_leaves_the_bridge_failed_and_startable() {
+    let db = TestDbGuard::new::<migration::Migrator>("supervisor_launch_unfenced").await;
+    let no_time = IndexerLifecycleSettings {
+        fence_timeout_secs: 0,
+        ..Default::default()
+    };
+    let fakes = vec![(1, healthy().into())];
+    let mut h = launch_on(db, no_time, fakes, CancellationToken::new()).await;
+
+    assert_eq!(
+        h.phase(1),
+        BridgePhase::Failed("database sessions of the indexer are still open".to_string())
+    );
+    assert_eq!(h.builds(), 0);
+
+    h.set_lifecycle(Default::default());
+    h.start(1).await.unwrap();
+    assert_eq!(h.phase(1), BridgePhase::Running);
+    assert_eq!(h.builds(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -851,11 +956,12 @@ async fn test_shutdown_all_spends_one_budget_on_a_busy_bridge() {
         vec![(1, stuck()), (2, healthy())],
     )
     .await;
-    // Bridge 1 is released after 1 s of the 1.5 s budget, bridge 2 never.
+    // Bridge 1 is released after 2 s of the 2.5 s budget, bridge 2 never. A
+    // budget of its own would end bridge 1 after 4.5 s.
     let _released = h
         .supervisor
         .exclusive(&BTreeSet::from([1]), |_guards| async {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
         })
         .unwrap();
     let _held = h
@@ -865,10 +971,10 @@ async fn test_shutdown_all_spends_one_budget_on_a_busy_bridge() {
         })
         .unwrap();
 
-    let elapsed = shutdown(&h, Duration::from_millis(1500)).await;
+    let elapsed = shutdown(&h, Duration::from_millis(2500)).await;
 
-    assert!(elapsed >= Duration::from_millis(1500), "{elapsed:?}");
-    assert!(elapsed < Duration::from_millis(2300), "{elapsed:?}");
+    assert!(elapsed >= Duration::from_millis(2500), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
     assert_eq!(h.phase(1), BridgePhase::Stopped);
     assert_eq!(h.phase(2), BridgePhase::Running, "left as it is");
 }

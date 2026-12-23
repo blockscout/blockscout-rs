@@ -80,6 +80,39 @@ service InterchainAdminService {
       tags: "Admin"
     };
   }
+
+  // DELETES everything the indexing of one bridge has stored (messages,
+  // transfers, checkpoints, failed ranges, the bridge's statistics) and starts
+  // its indexer from scratch, which indexes the bridge again from the current
+  // head down to the configured start block. The other bridges go on. Kept:
+  // bridges, contracts, chains, tokens, bridged-token assets (merges caused by
+  // this bridge are not undone) and the audit log.
+  //
+  // Two steps. First call with `dry_run`: it reports what would be deleted and
+  // returns a `confirmation_token`. Then call with that token and the bridge
+  // name. The token is valid for 10 minutes, for the key that asked for it, and
+  // for one reset: a committed reset of the bridge ends it, a failed one does
+  // not. The response is returned as soon as the reset is accepted; it runs in
+  // the background, see `last_reset` of the bridge in
+  // `GET /api/v1/status/indexers`. The deletion is one transaction: when it
+  // fails, nothing is deleted and the indexer is started again. A bridge
+  // stopped by an operator stays stopped. A restart or shutdown of the service
+  // during the deletion abandons the reset; request it again.
+  //
+  // Do not call it while more than one process of the service runs, for example
+  // during a rollout.
+  //
+  // `400` when the name does not match or the token is missing or malformed, or
+  // the token is expired or no longer valid. `409` while another operation runs
+  // on the bridge or the service is shutting down.
+  rpc ResetBridge(ResetBridgeRequest) returns (ResetBridgeResponse) {
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      security: {
+        security_requirement: {key: "ApiKeyAuth"}
+      }
+      tags: "Admin"
+    };
+  }
 }
 
 message SetStatsAssetIconRequest {
@@ -185,4 +218,61 @@ message BridgeLifecycleResponse {
   // Stop only: `true` when the message buffer was written before the stop.
   // `null` for a start, and when no indexer was running.
   optional bool drained = 5;
+}
+
+message ResetBridgeRequest {
+  int32 bridge_id = 1;
+  // Why the bridge is reset (1..1000 characters), e.g. a ticket link.
+  string reason = 2;
+  // `true` reports what would be deleted and returns a token; writes nothing.
+  optional bool dry_run = 3;
+  // From the dry run. Required to apply; valid 10 minutes and for one reset.
+  optional string confirmation_token = 4;
+  // Must equal the configured bridge name. Required to apply.
+  optional string confirm_bridge_name = 5;
+}
+
+message ResetBridgeTableRows {
+  string table = 1;
+  uint64 rows = 2;
+}
+
+message ResetBridgeChain {
+  // Chain id (a JSON string).
+  int64 chain_id = 1;
+  // `null` when the pair has no checkpoint.
+  optional uint64 realtime_cursor = 2;
+  // `null` when the pair has no checkpoint.
+  optional uint64 catchup_max_cursor = 3;
+  // The block the new catch-up will walk down to.
+  uint64 start_block = 4;
+}
+
+message ResetBridgeImpact {
+  int32 bridge_id = 1;
+  string bridge_name = 2;
+  string indexer = 3;
+  // As in the status endpoint.
+  string state = 4;
+  // `false` when an operator stopped the bridge.
+  bool will_start = 5;
+  // What would be deleted, per table.
+  repeated ResetBridgeTableRows rows = 6;
+  repeated ResetBridgeChain chains = 7;
+  // Blocks inside unresolved holes.
+  uint64 open_failed_blocks = 8;
+  // What a reset cannot bring back or does not do.
+  repeated string warnings = 9;
+}
+
+message ResetBridgeResponse {
+  // Dry run only.
+  optional ResetBridgeImpact impact = 1;
+  // Dry run only.
+  optional string confirmation_token = 2;
+  // Dry run only.
+  optional string token_expires_at = 3;
+  // Applied only: the reset runs in the background; see `last_reset` of the
+  // bridge in `GET /api/v1/status/indexers`.
+  optional string operation_id = 4;
 }

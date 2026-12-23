@@ -52,6 +52,53 @@ paths:
         - Admin
       security:
         - ApiKeyAuth: []
+  /api/v1/admin/indexing:resetBridge:
+    post:
+      summary: |-
+        DELETES everything the indexing of one bridge has stored (messages,
+        transfers, checkpoints, failed ranges, the bridge's statistics) and starts
+        its indexer from scratch, which indexes the bridge again from the current
+        head down to the configured start block. The other bridges go on. Kept:
+        bridges, contracts, chains, tokens, bridged-token assets (merges caused by
+        this bridge are not undone) and the audit log.
+      description: |-
+        Two steps. First call with `dry_run`: it reports what would be deleted and
+        returns a `confirmation_token`. Then call with that token and the bridge
+        name. The token is valid for 10 minutes, for the key that asked for it, and
+        for one reset: a committed reset of the bridge ends it, a failed one does
+        not. The response is returned as soon as the reset is accepted; it runs in
+        the background, see `last_reset` of the bridge in
+        `GET /api/v1/status/indexers`. The deletion is one transaction: when it
+        fails, nothing is deleted and the indexer is started again. A bridge
+        stopped by an operator stays stopped. A restart or shutdown of the service
+        during the deletion abandons the reset; request it again.
+
+        Do not call it while more than one process of the service runs, for example
+        during a rollout.
+
+        `400` when the name does not match or the token is missing or malformed, or
+        the token is expired or no longer valid. `409` while another operation runs
+        on the bridge or the service is shutting down.
+      operationId: InterchainAdminService_ResetBridge
+      responses:
+        "200":
+          description: A successful response.
+          schema:
+            $ref: '#/definitions/v1ResetBridgeResponse'
+        default:
+          description: An unexpected error response.
+          schema:
+            $ref: '#/definitions/rpcStatus'
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            $ref: '#/definitions/v1ResetBridgeRequest'
+      tags:
+        - Admin
+      security:
+        - ApiKeyAuth: []
   /api/v1/admin/indexing:startBridge:
     post:
       summary: |-
@@ -2076,6 +2123,32 @@ definitions:
         description: |-
           Stop only: `true` when the message buffer was written before the stop.
           `null` for a start, and when no indexer was running.
+  v1BridgeResetStatus:
+    type: object
+    properties:
+      operation_id:
+        type: string
+        description: As returned by `ResetBridge`.
+      phase:
+        type: string
+        description: |-
+          `stopping`, `deleting`, `starting`, `done` or `failed`. The `state` of the
+          bridge is `resetting` until `done` or `failed`.
+      actor:
+        type: string
+      started_at:
+        type: string
+      finished_at:
+        type: string
+      audit_id:
+        type: string
+        format: int64
+        description: |-
+          Audit-log row id. Set once the data is deleted, also when a later step
+          failed; `null` when nothing was deleted or the outcome is unknown.
+      error:
+        type: string
+        description: What failed. The details are in the log, under the `operation_id`.
   v1BridgedTokensSort:
     type: string
     enum:
@@ -2267,6 +2340,9 @@ definitions:
       state_since:
         type: string
         description: When the current state began.
+      last_reset:
+        $ref: '#/definitions/v1BridgeResetStatus'
+        description: The last `ResetBridge` of this bridge since the service started.
   v1InterchainMessage:
     type: object
     properties:
@@ -2461,6 +2537,104 @@ definitions:
         type: string
         format: uint64
         description: Approximate time to replay this request's ranges, in seconds.
+  v1ResetBridgeChain:
+    type: object
+    properties:
+      chain_id:
+        type: string
+        format: int64
+        description: Chain id (a JSON string).
+      realtime_cursor:
+        type: string
+        format: uint64
+        description: '`null` when the pair has no checkpoint.'
+      catchup_max_cursor:
+        type: string
+        format: uint64
+        description: '`null` when the pair has no checkpoint.'
+      start_block:
+        type: string
+        format: uint64
+        description: The block the new catch-up will walk down to.
+  v1ResetBridgeImpact:
+    type: object
+    properties:
+      bridge_id:
+        type: integer
+        format: int32
+      bridge_name:
+        type: string
+      indexer:
+        type: string
+      state:
+        type: string
+        description: As in the status endpoint.
+      will_start:
+        type: boolean
+        description: '`false` when an operator stopped the bridge.'
+      rows:
+        type: array
+        items:
+          type: object
+          $ref: '#/definitions/v1ResetBridgeTableRows'
+        description: What would be deleted, per table.
+      chains:
+        type: array
+        items:
+          type: object
+          $ref: '#/definitions/v1ResetBridgeChain'
+      open_failed_blocks:
+        type: string
+        format: uint64
+        description: Blocks inside unresolved holes.
+      warnings:
+        type: array
+        items:
+          type: string
+        description: What a reset cannot bring back or does not do.
+  v1ResetBridgeRequest:
+    type: object
+    properties:
+      bridge_id:
+        type: integer
+        format: int32
+      reason:
+        type: string
+        description: Why the bridge is reset (1..1000 characters), e.g. a ticket link.
+      dry_run:
+        type: boolean
+        description: '`true` reports what would be deleted and returns a token; writes nothing.'
+      confirmation_token:
+        type: string
+        description: From the dry run. Required to apply; valid 10 minutes and for one reset.
+      confirm_bridge_name:
+        type: string
+        description: Must equal the configured bridge name. Required to apply.
+  v1ResetBridgeResponse:
+    type: object
+    properties:
+      impact:
+        $ref: '#/definitions/v1ResetBridgeImpact'
+        description: Dry run only.
+      confirmation_token:
+        type: string
+        description: Dry run only.
+      token_expires_at:
+        type: string
+        description: Dry run only.
+      operation_id:
+        type: string
+        description: |-
+          Applied only: the reset runs in the background; see `last_reset` of the
+          bridge in `GET /api/v1/status/indexers`.
+  v1ResetBridgeTableRows:
+    type: object
+    properties:
+      table:
+        type: string
+      rows:
+        type: string
+        format: uint64
   v1SetStatsAssetIconRequest:
     type: object
     properties:
