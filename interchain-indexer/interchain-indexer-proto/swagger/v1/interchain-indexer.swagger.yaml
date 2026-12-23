@@ -30,7 +30,8 @@ paths:
         NULL-ing, no stats recount). Requests may not touch open failed ranges, the
         unscanned catch-up interval, or blocks at/after the realtime cursor. Use
         `dry_run` first. The estimate is approximate: the replay budget is shared
-        with real failed ranges of the bridge.
+        with real failed ranges of the bridge. `409` while another operation runs on
+        one of the bridges or the service is shutting down.
       operationId: InterchainAdminService_RescanBlockRanges
       responses:
         "200":
@@ -47,6 +48,116 @@ paths:
           required: true
           schema:
             $ref: '#/definitions/v1RescanBlockRangesRequest'
+      tags:
+        - Admin
+      security:
+        - ApiKeyAuth: []
+  /api/v1/admin/indexing:startBridge:
+    post:
+      summary: |-
+        Starts a fresh indexer for a stopped or failed bridge. `409` while another
+        operation runs on the bridge, the service is shutting down, or database
+        sessions of the previous indexer are still open; a retry ends them.
+      operationId: InterchainAdminService_StartBridgeIndexer
+      responses:
+        "200":
+          description: A successful response.
+          schema:
+            $ref: '#/definitions/v1BridgeLifecycleResponse'
+        default:
+          description: An unexpected error response.
+          schema:
+            $ref: '#/definitions/rpcStatus'
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            $ref: '#/definitions/v1StartBridgeIndexerRequest'
+      tags:
+        - Admin
+      security:
+        - ApiKeyAuth: []
+  /api/v1/admin/indexing:stopBridge:
+    post:
+      summary: |-
+        Stops the indexer of one bridge; the service and the other bridges go on.
+        The message buffer is written first, unless that takes longer than the drain
+        budget: then the indexer is stopped by force. On AMB and xDai bridges,
+        validator confirmations of messages in flight can be missing afterwards, as
+        after a restart of the service. The stop is kept in memory only: a restart
+        of the service starts the bridge again. `409` while another operation runs on
+        the bridge, the service is shutting down, or database sessions of the
+        stopped indexer are still open; a retry ends them.
+      operationId: InterchainAdminService_StopBridgeIndexer
+      responses:
+        "200":
+          description: A successful response.
+          schema:
+            $ref: '#/definitions/v1BridgeLifecycleResponse'
+        default:
+          description: An unexpected error response.
+          schema:
+            $ref: '#/definitions/rpcStatus'
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            $ref: '#/definitions/v1StopBridgeIndexerRequest'
+      tags:
+        - Admin
+      security:
+        - ApiKeyAuth: []
+  /api/v1/admin/indexing:wipeBridge:
+    post:
+      summary: |-
+        DELETES everything the indexing of one bridge has stored: messages,
+        transfers, checkpoints, failed ranges, the bridge's statistics. Kept:
+        bridges, contracts, chains, tokens, bridged-token assets (merges caused by
+        this bridge are not undone) and the audit log. The other bridges go on.
+      description: |-
+        Afterwards the indexer of the bridge starts from scratch, from the current
+        head down to the configured start block. A bridge stopped by an operator
+        stays stopped and empty until `StartBridgeIndexer`.
+
+        Two steps. First call with `dry_run`: it reports what would be deleted and
+        returns a `confirmation_token`. Then call with that token and the bridge
+        name. The token is valid for 10 minutes, for the key that asked for it, and
+        for one wipe: a committed wipe of the bridge ends it, a failed one does
+        not. The response is returned as soon as the wipe is accepted; it runs in
+        the background. Meanwhile the `state` of the bridge in
+        `GET /api/v1/status/indexers` is `wiping`; another dry run tells how it
+        ended, see `last_wipe`. The deletion is one transaction: when it fails,
+        nothing is deleted and the indexer goes on with the old data. A restart or
+        shutdown of the service during the deletion abandons the wipe; request it
+        again.
+
+        Do not call it while more than one process of the service runs, for example
+        during a rollout.
+
+        When the response is lost, do not apply again: a dry run shows in
+        `last_wipe` whether the wipe was accepted.
+
+        `400` when the name does not match, or the token is missing, malformed,
+        expired or already used. `409` while another operation runs on the bridge or
+        the service is shutting down.
+      operationId: InterchainAdminService_WipeBridge
+      responses:
+        "200":
+          description: A successful response.
+          schema:
+            $ref: '#/definitions/v1WipeBridgeResponse'
+        default:
+          description: An unexpected error response.
+          schema:
+            $ref: '#/definitions/rpcStatus'
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            $ref: '#/definitions/v1WipeBridgeRequest'
       tags:
         - Admin
       security:
@@ -1999,6 +2110,51 @@ definitions:
         type: integer
         format: int64
         description: Bridge id usable in bridge_ids filters.
+  v1BridgeLifecycleResponse:
+    type: object
+    properties:
+      audit_id:
+        type: string
+        format: int64
+        description: Audit-log row id; `null` when nothing had to change.
+      state_before:
+        type: string
+        description: '`running`, `stopped` or `failed: <reason>`.'
+      state_after:
+        type: string
+      changed:
+        type: boolean
+      drained:
+        type: boolean
+        description: |-
+          Stop only: `true` when the message buffer was written before the stop.
+          `null` for a start, and when no indexer was running.
+  v1BridgeWipeStatus:
+    type: object
+    properties:
+      operation_id:
+        type: string
+        description: As returned by `WipeBridge`.
+      phase:
+        type: string
+        description: |-
+          `stopping`, `deleting`, `starting`, `done` or `failed`. The `state` of the
+          bridge is `wiping` until `done` or `failed`.
+      actor:
+        type: string
+      started_at:
+        type: string
+      finished_at:
+        type: string
+      audit_id:
+        type: string
+        format: int64
+        description: |-
+          Audit-log row id. Set once the data is deleted, also when a later step
+          failed; `null` when nothing was deleted or the outcome is unknown.
+      error:
+        type: string
+        description: What failed. The details are in the log, under the `operation_id`.
   v1BridgedTokensSort:
     type: string
     enum:
@@ -2173,10 +2329,24 @@ definitions:
         type: string
       state:
         type: string
+        description: '`running`, `stopping`, `stopped`, `wiping` or `failed: <reason>`.'
       init_timestamp:
         type: string
       extra_info:
         type: object
+      bridge_id:
+        type: integer
+        format: int32
+      bridge_name:
+        type: string
+      operator_stopped:
+        type: boolean
+        description: |-
+          `true` when an operator stopped the bridge. Lasts until a start is requested,
+          also one that fails, or the service restarts.
+      state_since:
+        type: string
+        description: When the current state began.
   v1InterchainMessage:
     type: object
     properties:
@@ -2442,6 +2612,15 @@ definitions:
       - ASC
     default: DESC
     description: Shared ascending/descending order for statistics list endpoints.
+  v1StartBridgeIndexerRequest:
+    type: object
+    properties:
+      bridge_id:
+        type: integer
+        format: int32
+      reason:
+        type: string
+        description: Why the indexer is started (1..1000 characters), e.g. a ticket link.
   v1StatsBridgedTokenItem:
     type: object
     properties:
@@ -2505,6 +2684,15 @@ definitions:
     enum:
       - UNIQUE_TRANSFER_USERS_COUNT
     default: UNIQUE_TRANSFER_USERS_COUNT
+  v1StopBridgeIndexerRequest:
+    type: object
+    properties:
+      bridge_id:
+        type: integer
+        format: int32
+      reason:
+        type: string
+        description: Why the indexer is stopped (1..1000 characters), e.g. a ticket link.
   v1TokenInfo:
     type: object
     properties:
@@ -2521,6 +2709,109 @@ definitions:
         type: string
       type:
         $ref: '#/definitions/TokenInfoTokenType'
+  v1WipeBridgeChain:
+    type: object
+    properties:
+      chain_id:
+        type: string
+        format: int64
+        description: Chain id (a JSON string).
+      realtime_cursor:
+        type: string
+        format: uint64
+        description: '`null` when the pair has no checkpoint.'
+      catchup_max_cursor:
+        type: string
+        format: uint64
+        description: '`null` when the pair has no checkpoint.'
+      start_block:
+        type: string
+        format: uint64
+        description: The block the new catch-up will walk down to.
+  v1WipeBridgeImpact:
+    type: object
+    properties:
+      bridge_id:
+        type: integer
+        format: int32
+      bridge_name:
+        type: string
+      indexer:
+        type: string
+      state:
+        type: string
+        description: As in the status endpoint.
+      will_start:
+        type: boolean
+        description: '`false` when an operator stopped the bridge.'
+      rows:
+        type: array
+        items:
+          type: object
+          $ref: '#/definitions/v1WipeBridgeTableRows'
+        description: What would be deleted, per table.
+      chains:
+        type: array
+        items:
+          type: object
+          $ref: '#/definitions/v1WipeBridgeChain'
+      open_failed_blocks:
+        type: string
+        format: uint64
+        description: Blocks inside unresolved holes.
+      warnings:
+        type: array
+        items:
+          type: string
+        description: What a wipe cannot bring back or does not do.
+  v1WipeBridgeRequest:
+    type: object
+    properties:
+      bridge_id:
+        type: integer
+        format: int32
+      reason:
+        type: string
+        description: Why the bridge is wiped (1..1000 characters), e.g. a ticket link.
+      dry_run:
+        type: boolean
+        description: '`true` reports what would be deleted and returns a token; writes nothing.'
+      confirmation_token:
+        type: string
+        description: From the dry run. Required to apply; valid 10 minutes and for one wipe.
+      confirm_bridge_name:
+        type: string
+        description: Must equal the configured bridge name. Required to apply.
+  v1WipeBridgeResponse:
+    type: object
+    properties:
+      impact:
+        $ref: '#/definitions/v1WipeBridgeImpact'
+        description: Dry run only.
+      confirmation_token:
+        type: string
+        description: Dry run only.
+      token_expires_at:
+        type: string
+        description: Dry run only.
+      operation_id:
+        type: string
+        description: |-
+          Applied only: the wipe runs in the background. A later dry run shows it
+          as `last_wipe`.
+      last_wipe:
+        $ref: '#/definitions/v1BridgeWipeStatus'
+        description: |-
+          Dry run only. The last wipe of this bridge since the service started, also
+          one that is still running; `null` when there was none.
+  v1WipeBridgeTableRows:
+    type: object
+    properties:
+      table:
+        type: string
+      rows:
+        type: string
+        format: uint64
 securityDefinitions:
   ApiKeyAuth:
     type: apiKey

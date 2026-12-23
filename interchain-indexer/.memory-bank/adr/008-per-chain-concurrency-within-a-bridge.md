@@ -63,7 +63,9 @@ Load-bearing details:
 - **`try_join_all` preserves loud failure.** It returns on the first `Err`, so
   an unrecordable-failure escalation still fails the whole bridge into
   `CrosschainIndexerState::Failed`. `stop()` and `CleanupGuard` are untouched
-  because there is still one task and one `indexing_handle`.
+  because there is still one task and one `indexing_handle`. (ADR-024 later
+  replaced `CleanupGuard` and the handle with `InstanceLifecycle`; there is
+  still one indexing task.)
 - **A slow chain is healthy.** It produces batches slowly or not at all and
   never returns an error, so it never escalates. No stall detector, watchdog,
   per-chain timeout or liveness probe may be added on top of this: a chain at

@@ -113,7 +113,7 @@ Docs: <https://docs.gnosischain.com/bridges/About%20Token%20Bridges/xdai-bridge>
   `transaction_grouping.rs`, `log_stream_builder.rs`.
 - `interchain-indexer-server/src/config.rs` — `IndexerType`, `BridgeConfig`,
   `BridgeContractConfig` (`version`, `started_at_block`, `kind`, `abi`).
-- `interchain-indexer-server/src/indexers.rs` — `spawn_configured_indexers`
+- `interchain-indexer-server/src/indexers.rs` — `build_indexer`
   dispatch on `BridgeType` × `IndexerType`.
 - `interchain-indexer-entity/src/codegen/sea_orm_active_enums.rs` — `BridgeType`
   (`lockmint | avalanche_native | amb`), `MessageStatus`, `TransferType`.
@@ -776,7 +776,7 @@ Nonce-based destination-only messages still wait for their source event.
 **New work required:**
 
 - A `BridgeType` variant (DB enum has only `lockmint | avalanche_native | amb`)
-  and an `IndexerType` variant, plus a branch in `spawn_configured_indexers`.
+  and an `IndexerType` variant, plus a branch in `build_indexer`.
 - A separate `types.rs` / `events.rs` / `consolidation.rs`. Reusing the AMB
   module is unsafe because of the name-based dispatch described above.
 - A grammar registry that carries **identity derivation strategy** per version,

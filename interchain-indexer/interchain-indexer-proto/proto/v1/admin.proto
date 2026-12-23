@@ -41,8 +41,77 @@ service InterchainAdminService {
   // NULL-ing, no stats recount). Requests may not touch open failed ranges, the
   // unscanned catch-up interval, or blocks at/after the realtime cursor. Use
   // `dry_run` first. The estimate is approximate: the replay budget is shared
-  // with real failed ranges of the bridge.
+  // with real failed ranges of the bridge. `409` while another operation runs on
+  // one of the bridges or the service is shutting down.
   rpc RescanBlockRanges(RescanBlockRangesRequest) returns (RescanBlockRangesResponse) {
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      security: {
+        security_requirement: {key: "ApiKeyAuth"}
+      }
+      tags: "Admin"
+    };
+  }
+
+  // Stops the indexer of one bridge; the service and the other bridges go on.
+  // The message buffer is written first, unless that takes longer than the drain
+  // budget: then the indexer is stopped by force. On AMB and xDai bridges,
+  // validator confirmations of messages in flight can be missing afterwards, as
+  // after a restart of the service. The stop is kept in memory only: a restart
+  // of the service starts the bridge again. `409` while another operation runs on
+  // the bridge, the service is shutting down, or database sessions of the
+  // stopped indexer are still open; a retry ends them.
+  rpc StopBridgeIndexer(StopBridgeIndexerRequest) returns (BridgeLifecycleResponse) {
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      security: {
+        security_requirement: {key: "ApiKeyAuth"}
+      }
+      tags: "Admin"
+    };
+  }
+
+  // Starts a fresh indexer for a stopped or failed bridge. `409` while another
+  // operation runs on the bridge, the service is shutting down, or database
+  // sessions of the previous indexer are still open; a retry ends them.
+  rpc StartBridgeIndexer(StartBridgeIndexerRequest) returns (BridgeLifecycleResponse) {
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      security: {
+        security_requirement: {key: "ApiKeyAuth"}
+      }
+      tags: "Admin"
+    };
+  }
+
+  // DELETES everything the indexing of one bridge has stored: messages,
+  // transfers, checkpoints, failed ranges, the bridge's statistics. Kept:
+  // bridges, contracts, chains, tokens, bridged-token assets (merges caused by
+  // this bridge are not undone) and the audit log. The other bridges go on.
+  //
+  // Afterwards the indexer of the bridge starts from scratch, from the current
+  // head down to the configured start block. A bridge stopped by an operator
+  // stays stopped and empty until `StartBridgeIndexer`.
+  //
+  // Two steps. First call with `dry_run`: it reports what would be deleted and
+  // returns a `confirmation_token`. Then call with that token and the bridge
+  // name. The token is valid for 10 minutes, for the key that asked for it, and
+  // for one wipe: a committed wipe of the bridge ends it, a failed one does
+  // not. The response is returned as soon as the wipe is accepted; it runs in
+  // the background. Meanwhile the `state` of the bridge in
+  // `GET /api/v1/status/indexers` is `wiping`; another dry run tells how it
+  // ended, see `last_wipe`. The deletion is one transaction: when it fails,
+  // nothing is deleted and the indexer goes on with the old data. A restart or
+  // shutdown of the service during the deletion abandons the wipe; request it
+  // again.
+  //
+  // Do not call it while more than one process of the service runs, for example
+  // during a rollout.
+  //
+  // When the response is lost, do not apply again: a dry run shows in
+  // `last_wipe` whether the wipe was accepted.
+  //
+  // `400` when the name does not match, or the token is missing, malformed,
+  // expired or already used. `409` while another operation runs on the bridge or
+  // the service is shutting down.
+  rpc WipeBridge(WipeBridgeRequest) returns (WipeBridgeResponse) {
     option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
       security: {
         security_requirement: {key: "ApiKeyAuth"}
@@ -131,4 +200,104 @@ message RescanBlockRangesResponse {
   // Total blocks in `scheduled_ranges`.
   uint64 requested_blocks = 3;
   repeated RescanBridgeEstimate estimates = 4;
+}
+
+message StopBridgeIndexerRequest {
+  int32 bridge_id = 1;
+  // Why the indexer is stopped (1..1000 characters), e.g. a ticket link.
+  string reason = 2;
+}
+
+message StartBridgeIndexerRequest {
+  int32 bridge_id = 1;
+  // Why the indexer is started (1..1000 characters), e.g. a ticket link.
+  string reason = 2;
+}
+
+message BridgeLifecycleResponse {
+  // Audit-log row id; `null` when nothing had to change.
+  optional int64 audit_id = 1;
+  // `running`, `stopped` or `failed: <reason>`.
+  string state_before = 2;
+  string state_after = 3;
+  bool changed = 4;
+  // Stop only: `true` when the message buffer was written before the stop.
+  // `null` for a start, and when no indexer was running.
+  optional bool drained = 5;
+}
+
+message WipeBridgeRequest {
+  int32 bridge_id = 1;
+  // Why the bridge is wiped (1..1000 characters), e.g. a ticket link.
+  string reason = 2;
+  // `true` reports what would be deleted and returns a token; writes nothing.
+  optional bool dry_run = 3;
+  // From the dry run. Required to apply; valid 10 minutes and for one wipe.
+  optional string confirmation_token = 4;
+  // Must equal the configured bridge name. Required to apply.
+  optional string confirm_bridge_name = 5;
+}
+
+message WipeBridgeTableRows {
+  string table = 1;
+  uint64 rows = 2;
+}
+
+message WipeBridgeChain {
+  // Chain id (a JSON string).
+  int64 chain_id = 1;
+  // `null` when the pair has no checkpoint.
+  optional uint64 realtime_cursor = 2;
+  // `null` when the pair has no checkpoint.
+  optional uint64 catchup_max_cursor = 3;
+  // The block the new catch-up will walk down to.
+  uint64 start_block = 4;
+}
+
+message WipeBridgeImpact {
+  int32 bridge_id = 1;
+  string bridge_name = 2;
+  string indexer = 3;
+  // As in the status endpoint.
+  string state = 4;
+  // `false` when an operator stopped the bridge.
+  bool will_start = 5;
+  // What would be deleted, per table.
+  repeated WipeBridgeTableRows rows = 6;
+  repeated WipeBridgeChain chains = 7;
+  // Blocks inside unresolved holes.
+  uint64 open_failed_blocks = 8;
+  // What a wipe cannot bring back or does not do.
+  repeated string warnings = 9;
+}
+
+message BridgeWipeStatus {
+  // As returned by `WipeBridge`.
+  string operation_id = 1;
+  // `stopping`, `deleting`, `starting`, `done` or `failed`. The `state` of the
+  // bridge is `wiping` until `done` or `failed`.
+  string phase = 2;
+  string actor = 3;
+  string started_at = 4;
+  optional string finished_at = 5;
+  // Audit-log row id. Set once the data is deleted, also when a later step
+  // failed; `null` when nothing was deleted or the outcome is unknown.
+  optional int64 audit_id = 6;
+  // What failed. The details are in the log, under the `operation_id`.
+  optional string error = 7;
+}
+
+message WipeBridgeResponse {
+  // Dry run only.
+  optional WipeBridgeImpact impact = 1;
+  // Dry run only.
+  optional string confirmation_token = 2;
+  // Dry run only.
+  optional string token_expires_at = 3;
+  // Applied only: the wipe runs in the background. A later dry run shows it
+  // as `last_wipe`.
+  optional string operation_id = 4;
+  // Dry run only. The last wipe of this bridge since the service started, also
+  // one that is still running; `null` when there was none.
+  optional BridgeWipeStatus last_wipe = 5;
 }

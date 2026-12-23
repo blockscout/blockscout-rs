@@ -45,7 +45,7 @@ lazy_static! {
     /// the whole detection path, which is why the condition is not left at
     /// `warn` among ordinary startup warnings. Alert on `> 0`.
     ///
-    /// Startup does not fail on a mismatch: `spawn_configured_indexers`
+    /// Startup does not fail on a mismatch: `build_indexer`
     /// propagates a construction error, so failing here would take the AMB
     /// and Avalanche indexers down with it — a service-wide outage traded for
     /// a labelling error confined to one direction of one bridge.

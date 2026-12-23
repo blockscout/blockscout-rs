@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Blockscout
 
+use crate::supervisor::ExclusiveError;
+
 /// Failure of an admin method, mapped to a gRPC status (and so an HTTP code) at
 /// the API boundary.
 #[derive(Debug, thiserror::Error)]
@@ -15,6 +17,12 @@ pub(crate) enum AdminError {
     Aborted(String),
     #[error("internal error")]
     Internal(#[from] anyhow::Error),
+}
+
+impl From<ExclusiveError> for AdminError {
+    fn from(err: ExclusiveError) -> Self {
+        Self::Aborted(format!("{err}; retry"))
+    }
 }
 
 impl From<AdminError> for tonic::Status {

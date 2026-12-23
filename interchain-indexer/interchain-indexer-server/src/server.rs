@@ -4,7 +4,10 @@ use crate::{
     auth::WriteApiAuth,
     config::{load_clusters_from_file, validate_clusters},
     create_provider_pools_from_chains,
-    indexers::{IndexingTarget, enumerate_indexing_targets, reconcile_catchup_floors},
+    indexers::{
+        IndexerDeps, IndexingTarget, build_indexer, enumerate_indexing_targets,
+        reconcile_catchup_floors,
+    },
     load_bridges_from_file, load_chains_from_file, logging,
     proto::{
         health_actix::route_health, health_server::HealthServer,
@@ -25,10 +28,14 @@ use crate::{
         collect_indexing_progress,
     },
     settings::Settings,
-    spawn_configured_indexers,
+    supervisor::{BridgeSupervisor, SupervisorDeps, run_shutdown, termination_signal},
 };
+use anyhow::Context;
 use blockscout_endpoint_swagger::route_swagger;
-use blockscout_service_launcher::{database, launcher, launcher::LaunchSettings};
+use blockscout_service_launcher::{
+    database, launcher,
+    launcher::{GracefulShutdownHandler, LaunchSettings},
+};
 use chrono::NaiveDateTime;
 use interchain_indexer_entity::{bridge_contracts, bridges, chains};
 use interchain_indexer_logic::{
@@ -46,6 +53,9 @@ use interchain_indexer_proto::blockscout::interchain_indexer::v1::{
 };
 use migration::Migrator;
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::{Notify, oneshot};
+use tokio_util::sync::CancellationToken;
+
 const SERVICE_NAME: &str = "interchain_indexer";
 
 /// Refresh interval for the indexing-progress gauges. A module constant, not a
@@ -60,12 +70,19 @@ const PROGRESS_METRICS_REFRESH: Duration = Duration::from_secs(60);
 /// so fresh stats are available without waiting a full period. Subsequent runs wait
 /// `period_secs` after each attempt (success or failure). If `period_secs` is `0`, does nothing.
 ///
+/// A notification of `wakeup` ends the wait early: the data a run read may be
+/// gone.
+///
 /// Owns the overlap-warning transition state (`Option<bool>`, `None` before
 /// the first successful run) across iterations and drives it through
 /// [`overlap_transition`]. A failed recomputation leaves that state — and the
 /// previous tables/gauges — untouched; see `recompute_stats_chains`'s
 /// rollback-on-error guarantee.
-fn spawn_stats_chains_recalculation_worker(stats: Arc<StatsService>, period_secs: u64) {
+fn spawn_stats_chains_recalculation_worker(
+    stats: Arc<StatsService>,
+    period_secs: u64,
+    wakeup: Arc<Notify>,
+) {
     if period_secs == 0 {
         tracing::info!("stats_chains_recalculation_period_secs is 0: periodic refresh disabled");
         return;
@@ -107,7 +124,12 @@ fn spawn_stats_chains_recalculation_worker(stats: Arc<StatsService>, period_secs
                     "stats_chains recomputation failed; keeping previous rows, retrying after interval"
                 ),
             }
-            tokio::time::sleep(Duration::from_secs(period_secs)).await;
+            // Only this worker recomputes, so two runs never overlap. A wake-up
+            // during a run is kept, and another run follows.
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(period_secs)) => {}
+                () = wakeup.notified() => {}
+            }
         }
     });
 }
@@ -333,6 +355,17 @@ pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
     // Before any heavy initialization, so a malformed key catalogue fails fast.
     let write_api_auth = Arc::new(WriteApiAuth::from_settings(&settings.write_api)?);
 
+    let lifecycle_settings = settings.indexer_lifecycle.clone();
+    anyhow::ensure!(
+        lifecycle_settings.db_max_connections_per_bridge >= 1,
+        "indexer_lifecycle.db_max_connections_per_bridge must be at least 1"
+    );
+    // No bridge starts before the sessions of its earlier instances are fenced.
+    anyhow::ensure!(
+        lifecycle_settings.fence_timeout_secs >= 1,
+        "indexer_lifecycle.fence_timeout_secs must be at least 1"
+    );
+
     let health = Arc::new(HealthService::default());
 
     let db_connection =
@@ -519,14 +552,38 @@ pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
         settings.chain_info.clone(),
     ));
 
-    let indexers = spawn_configured_indexers(
-        stats.clone(),
-        &bridges,
-        &chains,
-        &chain_providers,
-        &settings,
-    )
-    .await?;
+    let stats_wakeup = Arc::new(Notify::new());
+    let indexer_deps = IndexerDeps::new(&chains, chain_providers.clone(), settings.clone());
+    let supervisor_deps = SupervisorDeps {
+        database: settings.database.clone(),
+        lifecycle: lifecycle_settings.clone(),
+        token_info: Some(token_info_service.clone()),
+        read_settings: StatsReadSettings {
+            include_zero_chains: settings.stats.include_zero_chains,
+        },
+        indexed_chains: (*indexed_chains).clone(),
+        factory: Arc::new(move |bridge, stats| build_indexer(bridge, &indexer_deps, stats)),
+        runtime: tokio::runtime::Handle::current(),
+        stats_wakeup: stats_wakeup.clone(),
+    };
+
+    // From here on SIGTERM and SIGINT no longer end the process by themselves:
+    // nothing long may run between the registration and the shutdown task.
+    let signal = termination_signal()?;
+    let graceful_shutdown = GracefulShutdownHandler::new();
+    let closing = CancellationToken::new();
+    let (supervisor_tx, supervisor_rx) = oneshot::channel();
+    let shutdown_task = tokio::spawn(run_shutdown(
+        signal,
+        graceful_shutdown.shutdown_token.clone(),
+        closing.clone(),
+        supervisor_rx,
+        lifecycle_settings,
+    ));
+
+    let supervisor = BridgeSupervisor::launch(supervisor_deps, &bridges, closing).await?;
+    // Fails only when the shutdown task is gone.
+    let _ = supervisor_tx.send(supervisor.clone());
 
     // let example = ExampleIndexer::new(
     //     db.clone(),
@@ -555,7 +612,7 @@ pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
         cluster_registry.clone(),
     ));
     let status_service = Arc::new(StatusServiceImpl::new(
-        indexers.clone(),
+        supervisor.clone(),
         db.clone(),
         targets.clone(),
     ));
@@ -565,6 +622,7 @@ pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
         token_info_service.clone(),
         targets.clone(),
         replay_profiles,
+        supervisor,
     ));
     let router = Router {
         health,
@@ -579,21 +637,22 @@ pub async fn run(settings: Settings) -> Result<(), anyhow::Error> {
     let http_router = router;
 
     let stats_chains_period_secs = settings.stats.chains_recalculation_period_secs;
-    spawn_stats_chains_recalculation_worker(stats.clone(), stats_chains_period_secs);
+    spawn_stats_chains_recalculation_worker(stats.clone(), stats_chains_period_secs, stats_wakeup);
     spawn_indexing_progress_metrics_worker(db.clone(), targets.clone());
 
     let launch_settings = LaunchSettings {
         service_name: SERVICE_NAME.to_string(),
         server: settings.server,
         metrics: settings.metrics,
-        graceful_shutdown: Default::default(),
+        graceful_shutdown: graceful_shutdown.clone(),
     };
 
     let launch_result = launcher::launch(launch_settings, http_router, grpc_router).await;
 
-    for indexer in indexers {
-        indexer.stop().await;
-    }
+    // The launcher cancels the token itself; this keeps the wait below finite
+    // however it returned.
+    graceful_shutdown.shutdown_token.cancel();
+    shutdown_task.await.context("the shutdown task failed")?;
 
     //example.stop_indexing().await;
 

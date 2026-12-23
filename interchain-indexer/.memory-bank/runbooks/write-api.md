@@ -142,11 +142,11 @@ The error body is JSON: `{"code": <gRPC code>, "message": "..."}`.
 
 | HTTP | Meaning |
 |---|---|
-| 200 | Applied. The icon methods return `audit_id` and the before/after values. `RescanBlockRanges` returns `audit_id`, the scheduled ranges and the estimates; its dry run also returns 200, with `audit_id: null` (nothing is written and no audit row exists). |
+| 200 | Applied; for `WipeBridge`, accepted. The icon methods return `audit_id` and the before/after values. `RescanBlockRanges` returns `audit_id`, the scheduled ranges and the estimates; its dry run also returns 200, with `audit_id: null` (nothing is written and no audit row exists). For the bridge methods see [bridge-lifecycle.md](bridge-lifecycle.md). |
 | 401 | Missing, empty, unknown key, or no keys configured. One message for all of them. |
-| 400 | Validation failed (code 3), a state precondition refused a well-formed request (code 9, `RescanBlockRanges`), or the body is not decodable. |
+| 400 | Validation failed (code 3), a state precondition refused a well-formed request (code 9: `RescanBlockRanges`, `StartBridgeIndexer`, `WipeBridge`), or the body is not decodable. |
 | 404 | No such asset, or no `tokens` row for the token. |
-| 409 | Stats maintenance holds the row. Retry. |
+| 409 | Stats maintenance holds the row; another operation runs on the bridge; the service is shutting down; or database sessions of a stopped indexer are still open. Retry. |
 | 500 | Internal error. The client sees no details; the server log has them. |
 
 ## Asset Icon (`SetStatsAssetIcon`)
@@ -259,10 +259,45 @@ It rescans; it does not repair stored data. What it can fix, what must be true
 before the call and how to watch it drain are in
 [block-range-rescan.md](block-range-rescan.md).
 
+## Bridge Stop (`StopBridgeIndexer`)
+
+Stops the indexer of one bridge until a start or a restart of the service. Read
+[bridge-lifecycle.md](bridge-lifecycle.md#stop) before you call it.
+
+```sh
+curl -sS -X POST "$BASE/api/v1/admin/indexing:stopBridge" \
+  -H 'content-type: application/json' -H "x-api-key: $KEY" \
+  -d '{"bridge_id":1,"reason":"TICKET-1"}'
+```
+
+## Bridge Start (`StartBridgeIndexer`)
+
+Starts a new indexer for a stopped or failed bridge. See
+[bridge-lifecycle.md](bridge-lifecycle.md#start).
+
+```sh
+curl -sS -X POST "$BASE/api/v1/admin/indexing:startBridge" \
+  -H 'content-type: application/json' -H "x-api-key: $KEY" \
+  -d '{"bridge_id":1,"reason":"TICKET-1"}'
+```
+
+## Bridge Wipe (`WipeBridge`)
+
+**Deletes** all indexed data of one bridge. It takes a dry run and then an apply
+call. Follow [bridge-lifecycle.md](bridge-lifecycle.md#wipe).
+
+```sh
+curl -sS -X POST "$BASE/api/v1/admin/indexing:wipeBridge" \
+  -H 'content-type: application/json' -H "x-api-key: $KEY" \
+  -d '{"bridge_id":1,"reason":"TICKET-2","dry_run":true}'
+```
+
 ## Audit Queries
 
 Every applied change is one row of `write_api_audit_log`, written in the same
-transaction as the change. Rejected requests are not stored; they are in the
+transaction as the change. Stop and Start are the exception: their row is
+committed before the action, so it records a request that may then have failed.
+Rejected requests are not stored; they are in the
 service log (`write api authentication failed`, `write api request rejected`,
 `write api request failed`).
 

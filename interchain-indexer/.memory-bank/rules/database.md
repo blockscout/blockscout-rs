@@ -220,6 +220,14 @@ Bypasses The Terminal Status Guard") (pattern:
 `crosschain_messages_overwrite_unsettled`, an `ON CONFLICT DO UPDATE …
 WHERE` guard).
 
+**The one exception is the bridge wipe** (`WipeBridge`, ADR-024): it deletes
+terminal and counted rows. That is safe only because the per-bridge aggregates
+are deleted in the same transaction, so that the re-sync counts each row once.
+
+A new table with a `bridge_id` column must be added to `BRIDGE_DELETE_SET` or
+`BRIDGE_KEEP_SET` (`interchain-indexer-logic/src/write_api.rs`); a database
+test fails otherwise.
+
 ### Adding a value
 
 1. Migration: `ALTER TYPE message_status ADD VALUE IF NOT EXISTS '<name>';`

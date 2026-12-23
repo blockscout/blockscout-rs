@@ -20,6 +20,7 @@ config = { workspace = true }
 env-collector = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
+hmac = { workspace = true }
 interchain-indexer-entity = { workspace = true }
 interchain-indexer-logic = { workspace = true }
 interchain-indexer-migration = { workspace = true }
@@ -31,6 +32,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tokio-util = { workspace = true }
 tonic = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -43,12 +45,12 @@ blockscout-service-launcher = { workspace = true, features = [
 ] }
 pretty_assertions = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
+rstest = { workspace = true }
 tempfile = { workspace = true }
 # # Uncomment if needed
 # mockall = { workspace = true }
 # bytes = { workspace = true }
 # hex = { workspace = true }
 # rand = { workspace = true }
-# rstest = { workspace = true }
 # sea-orm = { workspace = true }
 # tokio-stream = { workspace = true }

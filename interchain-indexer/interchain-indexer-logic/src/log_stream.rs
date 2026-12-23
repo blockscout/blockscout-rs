@@ -11,6 +11,7 @@ use bon::Builder;
 use futures::{StreamExt, stream};
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use crate::{
     InterchainDatabase,
@@ -168,6 +169,12 @@ pub struct LogStream {
     /// can live only in memory makes them durable here. `None` (the default)
     /// writes the completion at once, as before.
     before_catchup_complete: Option<CatchupCompleteHook>,
+    /// Ends both streams at their next safe point: RPC calls and sleeps are
+    /// dropped, a database write that started runs to its end. A consumer may
+    /// discard a batch it receives after cancelling: the stream ends as soon
+    /// as it resumes and completes nothing. The default is never cancelled.
+    #[builder(default)]
+    stop: CancellationToken,
     #[builder(setters(vis = ""))]
     enable_catchup: bool,
     #[builder(setters(vis = ""))]
@@ -236,6 +243,7 @@ impl LogStream {
         let chain_id = self.chain_id;
         let db = self.db.clone();
         let before_catchup_complete = self.before_catchup_complete.clone();
+        let stop = self.stop.clone();
 
         tracing::info!(
             bridge_id,
@@ -253,7 +261,11 @@ impl LogStream {
                 let from_block = to_block.saturating_sub(window - 1).max(genesis_block);
                 tracing::info!(bridge_id, chain_id, from_block, to_block, size =? (to_block - from_block + 1), "scanning CATCHUP  logs");
 
-                match fetch_logs(provider.clone(), &filter, from_block, to_block).await {
+                let fetch = fetch_logs(provider.clone(), &filter, from_block, to_block);
+                let Some(fetched) = stop.run_until_cancelled(fetch).await else {
+                    return;
+                };
+                match fetched {
                     Ok(logs) => {
                         tracing::debug!(
                             bridge_id,
@@ -271,6 +283,11 @@ impl LogStream {
                                 direction: ScanDirection::Catchup,
                                 logs,
                             };
+                            // The consumer discards a batch it got after the
+                            // stop, so nothing below may complete the catch-up.
+                            if stop.is_cancelled() {
+                                return;
+                            }
                         }
                         if from_block == genesis_block {
                             break;
@@ -289,24 +306,20 @@ impl LogStream {
                             next_window = window,
                             "failed to fetch catchup logs batch, retrying"
                         );
-                        tokio::time::sleep(poll_interval).await;
+                        if stop.run_until_cancelled(tokio::time::sleep(poll_interval)).await.is_none() {
+                            return;
+                        }
                         continue;
                     }
                 }
 
-                tokio::time::sleep(poll_interval).await;
+                if stop.run_until_cancelled(tokio::time::sleep(poll_interval)).await.is_none() {
+                    return;
+                }
             }
 
-            if let Some(hook) = &before_catchup_complete {
-                while let Err(err) = hook().await {
-                    tracing::error!(
-                        err = ?err,
-                        bridge_id,
-                        chain_id,
-                        "failed to prepare the catchup completion, retrying"
-                    );
-                    tokio::time::sleep(poll_interval).await;
-                }
+            if stop.is_cancelled() {
+                return;
             }
 
             let realtime_cursor_on_insert = safe_catchup_completion_realtime_cursor(
@@ -315,18 +328,25 @@ impl LogStream {
                 realtime_cursor,
                 observed_logs,
             );
-
-            persist_catchup_complete(
-                db.as_deref(),
+            // In a task of its own: the consumer does not poll this stream
+            // while it processes a batch of the realtime half. A transaction
+            // or a connection held here meanwhile could be what that batch
+            // waits for, and neither would ever go on.
+            let completion = AbortOnDropHandle::new(tokio::spawn(complete_catchup(
+                before_catchup_complete,
+                db,
                 bridge_id,
                 chain_id,
                 genesis_block,
                 realtime_cursor_on_insert,
                 poll_interval,
-            )
-            .await;
-
-            tracing::info!(bridge_id, chain_id, genesis_block, "catchup complete, reached genesis block");
+                stop,
+            )));
+            if let Err(err) = completion.await
+                && err.is_panic()
+            {
+                std::panic::resume_unwind(err.into_panic());
+            }
         }
         .map(|mut batch| {
             batch.logs.sort_by_key(|log| (log.block_number, log.log_index));
@@ -346,6 +366,7 @@ impl LogStream {
         let chain_id = self.chain_id;
         let head_tag = self.head_tag;
         let yield_empty_realtime = self.yield_empty_realtime;
+        let stop = self.stop.clone();
         // Only a tagged head is exported: the metric surface of every stream
         // that reads to `latest` stays exactly what it was.
         let head_metric_labels = (head_tag != HeadBlockTag::Latest).then(|| {
@@ -370,7 +391,11 @@ impl LogStream {
             loop {
                 // `Err` and "no such block yet" both mean: wait one interval and
                 // ask again. A tagged head never falls back to `latest`.
-                let head = match resolve_head_block(&provider, head_tag).await {
+                let resolve = resolve_head_block(&provider, head_tag);
+                let Some(resolved) = stop.run_until_cancelled(resolve).await else {
+                    return;
+                };
+                let head = match resolved {
                     Ok(Some(head)) => {
                         if let Some([bridge, chain, tag]) = &head_metric_labels {
                             LOG_STREAM_HEAD_BLOCK
@@ -413,12 +438,18 @@ impl LogStream {
 
                 let Some(to_block) = to_block else {
                     tracing::debug!(bridge_id, chain_id, from_block, head_tag = head_tag.as_str(), "waiting for new blocks");
-                    tokio::time::sleep(poll_interval).await;
+                    if stop.run_until_cancelled(tokio::time::sleep(poll_interval)).await.is_none() {
+                        return;
+                    }
                     continue;
                 };
 
                 tracing::info!(bridge_id, chain_id, from_block, to_block, size =? (to_block - from_block + 1), "scanning REALTIME logs");
-                match fetch_logs(provider.clone(), &filter, from_block, to_block).await {
+                let fetch = fetch_logs(provider.clone(), &filter, from_block, to_block);
+                let Some(fetched) = stop.run_until_cancelled(fetch).await else {
+                    return;
+                };
+                match fetched {
                     Ok(logs) => {
                         if !logs.is_empty() || yield_empty_realtime {
                             tracing::debug!(
@@ -436,6 +467,9 @@ impl LogStream {
                                 direction: ScanDirection::Realtime,
                                 logs,
                             };
+                            if stop.is_cancelled() {
+                                return;
+                            }
                         }
                         from_block = to_block + 1;
                         window = widened_width(window, batch_size);
@@ -464,12 +498,16 @@ impl LogStream {
                                 "failed to fetch realtime logs"
                             );
                         }
-                        tokio::time::sleep(poll_interval).await;
+                        if stop.run_until_cancelled(tokio::time::sleep(poll_interval)).await.is_none() {
+                            return;
+                        }
                         continue;
                     }
                 }
 
-                tokio::time::sleep(poll_interval).await;
+                if stop.run_until_cancelled(tokio::time::sleep(poll_interval)).await.is_none() {
+                    return;
+                }
             }
         }
         .map(|mut batch| {
@@ -535,6 +573,62 @@ pub(crate) fn is_get_logs_error_silent(err: &Error) -> bool {
     })
 }
 
+/// The end of a catch-up: the hook, retried until it succeeds, then the
+/// completion write. `stop` ends the retries and keeps the write from starting.
+#[allow(clippy::too_many_arguments)]
+async fn complete_catchup(
+    hook: Option<CatchupCompleteHook>,
+    db: Option<Arc<InterchainDatabase>>,
+    bridge_id: Option<i32>,
+    chain_id: Option<i64>,
+    genesis_block: u64,
+    realtime_cursor_on_insert: Option<u64>,
+    poll_interval: Duration,
+    stop: CancellationToken,
+) {
+    if let Some(hook) = hook {
+        while let Err(err) = hook().await {
+            tracing::error!(
+                err = ?err,
+                bridge_id,
+                chain_id,
+                "failed to prepare the catchup completion, retrying"
+            );
+            if stop
+                .run_until_cancelled(tokio::time::sleep(poll_interval))
+                .await
+                .is_none()
+            {
+                return;
+            }
+        }
+    }
+
+    if stop.is_cancelled() {
+        return;
+    }
+
+    let persisted = persist_catchup_complete(
+        db.as_deref(),
+        bridge_id,
+        chain_id,
+        genesis_block,
+        realtime_cursor_on_insert,
+        poll_interval,
+        &stop,
+    )
+    .await;
+
+    if persisted {
+        tracing::info!(
+            bridge_id,
+            chain_id,
+            genesis_block,
+            "catchup complete, reached genesis block"
+        );
+    }
+}
+
 /// Persist that catchup has scanned down to `genesis_block`. Without this,
 /// `catchup_max_cursor` would remain at the last observed message and a
 /// restart would re-walk the empty range below it on every boot.
@@ -542,6 +636,9 @@ pub(crate) fn is_get_logs_error_silent(err: &Error) -> bool {
 /// Retried every `poll_interval` until it succeeds: nothing else ever writes
 /// the completion while the process runs, and a consumer can wait on it (the
 /// OP expiry gate reads catch-up as incomplete until it lands).
+///
+/// `stop` ends the retries only; a write that started is never dropped.
+/// Returns `false` when the completion was not written because of it.
 async fn persist_catchup_complete(
     db: Option<&InterchainDatabase>,
     bridge_id: Option<i32>,
@@ -549,14 +646,15 @@ async fn persist_catchup_complete(
     genesis_block: u64,
     realtime_cursor_on_insert: Option<u64>,
     poll_interval: Duration,
-) {
+    stop: &CancellationToken,
+) -> bool {
     let (Some(db), Some(bridge_id), Some(chain_id)) = (db, bridge_id, chain_id) else {
         tracing::warn!(
             bridge_id,
             chain_id,
             "skipping catchup checkpoint persistence: db/bridge_id/chain_id missing"
         );
-        return;
+        return true;
     };
 
     while let Err(err) = db
@@ -576,8 +674,16 @@ async fn persist_catchup_complete(
             realtime_cursor_on_insert,
             "failed to persist catchup completion checkpoint, retrying"
         );
-        tokio::time::sleep(poll_interval).await;
+        if stop
+            .run_until_cancelled(tokio::time::sleep(poll_interval))
+            .await
+            .is_none()
+        {
+            return false;
+        }
     }
+
+    true
 }
 
 fn safe_catchup_completion_realtime_cursor(
@@ -962,7 +1068,7 @@ mod tests {
     use anyhow::Context;
 
     use super::{
-        test_support::{HeadMockService, ScriptedLogs, TaggedHead, requested_range},
+        test_support::{HeadMockService, LogsGate, ScriptedLogs, TaggedHead, requested_range},
         *,
     };
 
@@ -1157,6 +1263,363 @@ mod tests {
         );
     }
 
+    /// A catch-up stream over the single range `[11, 20]`, with a realtime
+    /// half that has nothing to read.
+    fn catchup_over_one_range(
+        mock: &HeadMockService,
+        db: Option<Arc<InterchainDatabase>>,
+        stop: &CancellationToken,
+        hook: Option<CatchupCompleteHook>,
+    ) -> stream::BoxStream<'static, LogBatch> {
+        LogStream::builder(mock.provider())
+            .genesis_block(11)
+            .catchup_cursor(20)
+            .realtime_cursor(21)
+            .poll_interval(Duration::from_secs(3600))
+            .bridge_id(1)
+            .chain_id(1)
+            .maybe_db(db)
+            .maybe_before_catchup_complete(hook)
+            .stop(stop.clone())
+            .catchup()
+            .realtime()
+            .build()
+            .expect("stream builds")
+    }
+
+    async fn ends_promptly(stream: &mut stream::BoxStream<'static, LogBatch>) {
+        let next = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("the stream ends promptly");
+        assert!(
+            next.is_none(),
+            "nothing is yielded after the stop: {next:?}"
+        );
+    }
+
+    /// Consumes realtime batches until a statement of the stream waits on a
+    /// row lock.
+    async fn batches_until_a_lock_wait(
+        stream: &mut stream::BoxStream<'static, LogBatch>,
+        client: &sea_orm::DatabaseConnection,
+    ) {
+        use sea_orm::{ConnectionTrait, Statement};
+
+        let blocked = Statement::from_string(
+            client.get_database_backend(),
+            "SELECT 1 FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                .to_string(),
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                stream.next().await.expect("a realtime batch");
+                if client.query_one(blocked.clone()).await.unwrap().is_some() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the completion write reaches the lock");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database to run"]
+    async fn test_stop_with_the_last_catchup_batch_out_writes_no_completion() {
+        let guard = crate::test_utils::init_db("test_stop_with_the_last_catchup_batch_out").await;
+        crate::test_utils::mock_db::fill_mock_interchain_database(&guard.client()).await;
+        let db = InterchainDatabase::new(guard.client());
+        db.mark_catchup_complete(1, 1, 500, Some(600))
+            .await
+            .unwrap();
+        let mock = HeadMockService::new(1, vec![]);
+        let stop = CancellationToken::new();
+        let mut stream = catchup_over_one_range(&mock, Some(Arc::new(db.clone())), &stop, None);
+
+        let batch = stream.next().await.expect("the catch-up batch");
+        assert_eq!((batch.from_block, batch.to_block), (11, 20));
+        // The consumer discards it.
+        stop.cancel();
+        ends_promptly(&mut stream).await;
+
+        let checkpoint = db.get_checkpoint(1, 1).await.unwrap().unwrap();
+        assert_eq!(checkpoint.catchup_max_cursor, 500);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database to run"]
+    async fn test_stop_does_not_abandon_a_completion_write_in_progress() {
+        use sea_orm::{ConnectionTrait, TransactionTrait};
+
+        let guard = crate::test_utils::init_db("test_stop_does_not_abandon_a_completion").await;
+        crate::test_utils::mock_db::fill_mock_interchain_database(&guard.client()).await;
+        let db = InterchainDatabase::new(guard.client());
+        db.mark_catchup_complete(1, 1, 500, Some(600))
+            .await
+            .unwrap();
+        let client = guard.client();
+        let lock = client.begin().await.unwrap();
+        lock.execute_unprepared(
+            "SELECT * FROM indexer_checkpoints WHERE bridge_id = 1 AND chain_id = 1 FOR UPDATE",
+        )
+        .await
+        .unwrap();
+
+        let mock = HeadMockService::new(1_000, vec![]);
+        let stop = CancellationToken::new();
+        // Nothing to catch up: the catch-up half goes straight to its write.
+        let mut stream = LogStream::builder(mock.provider())
+            .genesis_block(11)
+            .catchup_cursor(10)
+            .realtime_cursor(11)
+            .poll_interval(Duration::from_millis(5))
+            .bridge_id(1)
+            .chain_id(1)
+            .db(Arc::new(db.clone()))
+            .stop(stop.clone())
+            .catchup()
+            .realtime()
+            .build()
+            .expect("stream builds");
+
+        batches_until_a_lock_wait(&mut stream, &client).await;
+
+        stop.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), stream.next())
+                .await
+                .is_err(),
+            "the stream waits for its write"
+        );
+        lock.commit().await.unwrap();
+        ends_promptly(&mut stream).await;
+
+        let checkpoint = db.get_checkpoint(1, 1).await.unwrap().unwrap();
+        assert_eq!(checkpoint.catchup_max_cursor, 10);
+    }
+
+    /// The consumer does not poll the stream while it processes a batch, and
+    /// that batch can need what the completion hook holds: the row locks of
+    /// its transaction. So the hook has to go on without the stream.
+    #[tokio::test]
+    async fn test_completion_hook_goes_on_while_the_consumer_processes_a_batch() {
+        let mock = HeadMockService::new(1_000, vec![]);
+        let row = Arc::new(tokio::sync::Mutex::new(()));
+        let entered = CancellationToken::new();
+        let batch_out = CancellationToken::new();
+        let hook: CatchupCompleteHook = {
+            let (row, entered, batch_out) = (row.clone(), entered.clone(), batch_out.clone());
+            Arc::new(move || {
+                let (row, entered, batch_out) = (row.clone(), entered.clone(), batch_out.clone());
+                Box::pin(async move {
+                    let _locked = row.lock().await;
+                    entered.cancel();
+                    batch_out.cancelled().await;
+                    Ok(())
+                })
+            })
+        };
+        let mut stream = LogStream::builder(mock.provider())
+            .genesis_block(11)
+            .catchup_cursor(10)
+            .realtime_cursor(11)
+            .batch_size(1)
+            .poll_interval(Duration::from_millis(5))
+            .before_catchup_complete(hook)
+            .catchup()
+            .realtime()
+            .build()
+            .expect("stream builds");
+        while !entered.is_cancelled() {
+            stream.next().await.expect("a realtime batch");
+        }
+
+        batch_out.cancel();
+
+        let locked = tokio::time::timeout(Duration::from_secs(5), row.lock()).await;
+        assert!(
+            locked.is_ok(),
+            "the hook releases the row without the stream being polled"
+        );
+    }
+
+    /// The same for the completion write: it must not keep a connection of the
+    /// instance's pool while the consumer processes a batch.
+    #[tokio::test]
+    #[ignore = "needs database to run"]
+    async fn test_completion_write_goes_on_while_the_consumer_processes_a_batch() {
+        use sea_orm::{ConnectOptions, ConnectionTrait, Database, TransactionTrait};
+
+        let guard = crate::test_utils::init_db("test_completion_write_goes_on").await;
+        crate::test_utils::mock_db::fill_mock_interchain_database(&guard.client()).await;
+        let mut options = ConnectOptions::new(guard.db_url());
+        options.max_connections(1);
+        let db = InterchainDatabase::new(Arc::new(Database::connect(options).await.unwrap()));
+        db.mark_catchup_complete(1, 1, 500, Some(600))
+            .await
+            .unwrap();
+        let client = guard.client();
+        let lock = client.begin().await.unwrap();
+        lock.execute_unprepared(
+            "SELECT * FROM indexer_checkpoints WHERE bridge_id = 1 AND chain_id = 1 FOR UPDATE",
+        )
+        .await
+        .unwrap();
+        let mock = HeadMockService::new(1_000, vec![]);
+        let mut stream = LogStream::builder(mock.provider())
+            .genesis_block(11)
+            .catchup_cursor(10)
+            .realtime_cursor(11)
+            .batch_size(1)
+            .poll_interval(Duration::from_millis(5))
+            .bridge_id(1)
+            .chain_id(1)
+            .db(Arc::new(db.clone()))
+            .catchup()
+            .realtime()
+            .build()
+            .expect("stream builds");
+        batches_until_a_lock_wait(&mut stream, &client).await;
+
+        lock.commit().await.unwrap();
+
+        let checkpoint = tokio::time::timeout(Duration::from_secs(5), db.get_checkpoint(1, 1))
+            .await
+            .expect("the write returns its connection without the stream being polled")
+            .unwrap()
+            .unwrap();
+        assert_eq!(checkpoint.catchup_max_cursor, 10);
+    }
+
+    #[rstest::rstest]
+    #[case::catchup(true)]
+    #[case::realtime(false)]
+    #[tokio::test]
+    async fn test_stop_drops_a_parked_get_logs(#[case] catchup: bool) {
+        let gate = LogsGate::default();
+        let mock = HeadMockService::new(if catchup { 1 } else { 100 }, vec![])
+            .with_logs(vec![ScriptedLogs::Gated(vec![], gate.clone())]);
+        let stop = CancellationToken::new();
+        let mut stream = if catchup {
+            catchup_over_one_range(&mock, None, &stop, None)
+        } else {
+            LogStream::builder(mock.provider())
+                .genesis_block(21)
+                .catchup_cursor(20)
+                .realtime_cursor(21)
+                .poll_interval(Duration::from_secs(3600))
+                .stop(stop.clone())
+                .catchup()
+                .realtime()
+                .build()
+                .expect("stream builds")
+        };
+
+        let cancel = async {
+            gate.entered().await;
+            stop.cancel();
+        };
+        tokio::join!(ends_promptly(&mut stream), cancel);
+    }
+
+    #[tokio::test]
+    async fn test_stop_ends_a_poll_sleep() {
+        // The catch-up half sleeps between its two ranges, the realtime half
+        // because the head is below its cursor.
+        let mock = HeadMockService::new(1, vec![]);
+        let stop = CancellationToken::new();
+        let mut stream = LogStream::builder(mock.provider())
+            .genesis_block(1)
+            .catchup_cursor(20)
+            .realtime_cursor(21)
+            .batch_size(10)
+            .poll_interval(Duration::from_secs(3600))
+            .stop(stop.clone())
+            .catchup()
+            .realtime()
+            .build()
+            .expect("stream builds");
+        let batch = stream.next().await.expect("the first catch-up batch");
+        assert_eq!((batch.from_block, batch.to_block), (11, 20));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), stream.next())
+                .await
+                .is_err(),
+            "both halves wait"
+        );
+
+        stop.cancel();
+
+        ends_promptly(&mut stream).await;
+    }
+
+    #[tokio::test]
+    async fn test_stop_ends_the_completion_hook_retries() {
+        let mock = HeadMockService::new(1, vec![]);
+        let stop = CancellationToken::new();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let hook: CatchupCompleteHook = {
+            let entered = entered.clone();
+            Arc::new(move || {
+                entered.notify_one();
+                Box::pin(async { Err(anyhow::anyhow!("not ready")) })
+            })
+        };
+        let mut stream = LogStream::builder(mock.provider())
+            .genesis_block(11)
+            .catchup_cursor(10)
+            .realtime_cursor(11)
+            .poll_interval(Duration::from_secs(3600))
+            .before_catchup_complete(hook)
+            .stop(stop.clone())
+            .catchup()
+            .realtime()
+            .build()
+            .expect("stream builds");
+
+        let cancel = async {
+            entered.notified().await;
+            stop.cancel();
+        };
+        tokio::join!(ends_promptly(&mut stream), cancel);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database to run"]
+    async fn test_stop_ends_the_completion_write_retries() {
+        use sea_orm::ConnectionTrait;
+
+        let guard = crate::test_utils::init_db("test_stop_ends_the_completion_retries").await;
+        let db = InterchainDatabase::new(guard.client());
+        guard
+            .client()
+            .execute_unprepared("ALTER TABLE indexer_checkpoints RENAME TO checkpoints_away")
+            .await
+            .unwrap();
+        let stop = CancellationToken::new();
+        let write = persist_catchup_complete(
+            Some(&db),
+            Some(1),
+            Some(1),
+            11,
+            Some(100),
+            Duration::from_secs(3600),
+            &stop,
+        );
+        let cancel = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop.cancel();
+        };
+
+        let (persisted, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(write, cancel)
+        })
+        .await
+        .expect("the retries end at the stop");
+
+        assert!(!persisted);
+    }
+
     /// A failed completion write is retried until it lands, not logged and
     /// dropped: nothing else writes it while the process runs, and the OP
     /// expiry gate waits on it.
@@ -1188,6 +1651,7 @@ mod tests {
                     11,
                     Some(100),
                     Duration::from_millis(10),
+                    &CancellationToken::new(),
                 )
                 .await
             }

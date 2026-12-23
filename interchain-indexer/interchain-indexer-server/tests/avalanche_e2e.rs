@@ -65,7 +65,7 @@ fn parse_message_id_from_native_id(native_id: &str) -> i64 {
 
 use interchain_indexer_entity::sea_orm_active_enums::BridgeType;
 use interchain_indexer_logic::{
-    CrosschainIndexer, IndexedChains, InterchainDatabase, ListSubject, StatsService,
+    CrosschainIndexer, IndexedChains, InterchainDatabase, ListSubject, StatsService, StopMode,
     indexer::avalanche::{
         AvalancheChainConfig, AvalancheIndexer, settings::AvalancheIndexerSettings,
     },
@@ -358,7 +358,7 @@ async fn test_icm_and_ictt_are_indexed() -> Result<()> {
         Some(BigDecimal::from(21633300000000000000u128))
     );
 
-    indexer.stop().await;
+    indexer.lifecycle().stop(StopMode::Forced).await;
 
     Ok(())
 }
@@ -558,7 +558,7 @@ async fn test_receive_only_does_not_promote_message() -> Result<()> {
         "Receive-only message must not be promoted to crosschain_messages"
     );
 
-    indexer.stop().await;
+    indexer.lifecycle().stop(StopMode::Forced).await;
     Ok(())
 }
 
@@ -759,7 +759,7 @@ async fn test_send_only_creates_initiated_message() -> Result<()> {
         "last_update_timestamp must be None when only send-side was indexed"
     );
 
-    indexer.stop().await;
+    indexer.lifecycle().stop(StopMode::Forced).await;
     Ok(())
 }
 
@@ -924,7 +924,7 @@ async fn test_send_only_processes_unknown_destination_when_allowed() -> Result<(
             .is_none()
     );
 
-    indexer.stop().await;
+    indexer.lifecycle().stop(StopMode::Forced).await;
     Ok(())
 }
 
@@ -1160,7 +1160,7 @@ async fn test_unknown_source_consolidates_with_destination_timestamp() -> Result
          absent from pending_messages"
     );
 
-    indexer.stop().await;
+    indexer.lifecycle().stop(StopMode::Forced).await;
     Ok(())
 }
 
@@ -1308,7 +1308,7 @@ async fn test_unknown_source_consolidates_when_allowed_without_home_chain() -> R
     assert_eq!(message.dst_chain_id, Some(chain_id_dest as i64));
     assert_eq!(message.status, MessageStatus::Completed);
 
-    indexer.stop().await;
+    indexer.lifecycle().stop(StopMode::Forced).await;
     Ok(())
 }
 
@@ -1472,7 +1472,7 @@ async fn test_home_chain_does_not_override_strict_unknown_filter() -> Result<()>
         "filtered message must not enter pending_messages"
     );
 
-    indexer.stop().await;
+    indexer.lifecycle().stop(StopMode::Forced).await;
     Ok(())
 }
 
@@ -1670,7 +1670,7 @@ async fn test_configured_source_waits_for_send() -> Result<()> {
         "Message from configured source must NOT be consolidated without send event"
     );
 
-    indexer.stop().await;
+    indexer.lifecycle().stop(StopMode::Forced).await;
     Ok(())
 }
 
@@ -1823,6 +1823,6 @@ async fn test_home_chain_filters_unknown_source() -> Result<()> {
         "message to primary chain should be consolidated and completed"
     );
 
-    indexer.stop().await;
+    indexer.lifecycle().stop(StopMode::Forced).await;
     Ok(())
 }

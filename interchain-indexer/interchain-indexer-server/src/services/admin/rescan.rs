@@ -39,7 +39,7 @@ pub(crate) struct ReplayProfile {
 }
 
 /// Config-only: the same `(bridge_type, indexer_type)` -> settings mapping as
-/// `spawn_configured_indexers`. Enabled bridges only; other combinations get no
+/// `build_indexer`. Enabled bridges only; other combinations get no
 /// entry.
 pub(crate) fn build_replay_profiles(
     bridges: &[BridgeConfig],

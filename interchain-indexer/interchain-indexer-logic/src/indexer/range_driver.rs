@@ -8,6 +8,7 @@ use std::{
 use alloy::{network::Ethereum, providers::DynProvider, rpc::types::Filter};
 use anyhow::bail;
 use futures::{Stream, StreamExt};
+use tokio_util::sync::CancellationToken;
 use tonic::async_trait;
 
 use crate::{
@@ -17,6 +18,7 @@ use crate::{
             interval::{BlockRange, FailedInterval},
             settings::FailureRetrySettings,
         },
+        lifecycle::run_alongside,
         metrics,
         retry_scheduler::{RetryChunkOutcome, RetryScheduler, ScheduledRetryChunk},
     },
@@ -116,6 +118,7 @@ pub struct RangeDriver<P: RangeProcessor> {
     processor: P,
     ledger: Arc<FailureLedger>,
     settings: FailureRetrySettings,
+    stop: CancellationToken,
 }
 
 impl<P: RangeProcessor> RangeDriver<P> {
@@ -124,12 +127,21 @@ impl<P: RangeProcessor> RangeDriver<P> {
             processor,
             ledger,
             settings,
+            stop: CancellationToken::new(),
         }
+    }
+
+    /// The token of a graceful stop: the driver then finishes the units in
+    /// progress and returns `Ok`. The default is never cancelled.
+    pub fn with_stop_token(mut self, stop: CancellationToken) -> Self {
+        self.stop = stop;
+        self
     }
 
     /// Drives one sequential handler future per chain, concurrently with the
     /// bridge-wide retry pass, until either every chain's stream ends
-    /// (`Ok(())`) or the escalation path fires (`Err`).
+    /// (`Ok(())`) or the escalation path fires (`Err`). After a stop both
+    /// sides are joined, so no unit is cut.
     pub async fn run<S>(self, streams: Vec<(i64, S)>) -> anyhow::Result<()>
     where
         S: Stream<Item = (i64, LogBatch)> + Unpin + Send,
@@ -167,6 +179,18 @@ impl<P: RangeProcessor> RangeDriver<P> {
                         stream_chain_id, chain_id,
                         "per-chain stream tagged with the wrong chain id"
                     );
+                    // Keep polling to the end: dropping the stream could
+                    // cut a database write its catch-up half is in.
+                    if this.stop.is_cancelled() {
+                        tracing::debug!(
+                            bridge_id,
+                            chain_id,
+                            from_block = batch.from_block,
+                            to_block = batch.to_block,
+                            "discarding a batch after the stop signal"
+                        );
+                        continue;
+                    }
                     let (direction, from_block, to_block) =
                         (batch.direction, batch.from_block, batch.to_block);
                     this.handle_batch(bridge_id, chain_id, batch).await?;
@@ -174,7 +198,9 @@ impl<P: RangeProcessor> RangeDriver<P> {
                         .range_processed(chain_id, direction, from_block, to_block)
                         .await;
                 }
-                tracing::warn!(bridge_id, chain_id, "per-chain log stream ended");
+                if !this.stop.is_cancelled() {
+                    tracing::warn!(bridge_id, chain_id, "per-chain log stream ended");
+                }
                 anyhow::Ok(())
             },
         ));
@@ -188,7 +214,14 @@ impl<P: RangeProcessor> RangeDriver<P> {
             // immediately after a long retry pass.
             retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                retry_tick.tick().await;
+                if self
+                    .stop
+                    .run_until_cancelled(retry_tick.tick())
+                    .await
+                    .is_none()
+                {
+                    break;
+                }
                 // Only the replay work is gated by the kill switch;
                 // recording still happens when `enabled` is `false`
                 // (README-documented). The failed-blocks / oldest-open-hole
@@ -207,13 +240,8 @@ impl<P: RangeProcessor> RangeDriver<P> {
             }
         };
 
-        tokio::select! {
-            result = chains => result.map(|_| ()),
-            // `retry` is an unconditional `loop` and cannot complete; this
-            // arm exists only so that it is polled alongside the chain
-            // handlers.
-            () = retry => Ok(()),
-        }
+        let chains = async { chains.await.map(|_| ()) };
+        run_alongside(chains, retry, &self.stop).await
     }
 
     async fn handle_batch(
@@ -396,6 +424,9 @@ impl<P: RangeProcessor> RangeDriver<P> {
 
         let mut targets: HashMap<i64, Option<(DynProvider<Ethereum>, Filter)>> = HashMap::new();
         for _ in 0..self.settings.max_chunks_per_pass {
+            if self.stop.is_cancelled() {
+                break;
+            }
             let Some(chunk) = scheduler.next_chunk(decision_time) else {
                 break;
             };
@@ -439,7 +470,12 @@ impl<P: RangeProcessor> RangeDriver<P> {
             size = chunk.range.width(),
             "scanning RETRY logs"
         );
-        match fetch_logs(provider.clone(), filter, chunk.range.from, chunk.range.to).await {
+        let fetch = fetch_logs(provider.clone(), filter, chunk.range.from, chunk.range.to);
+        // A dropped fetch leaves the ledger row as it is.
+        let Some(fetched) = self.stop.run_until_cancelled(fetch).await else {
+            return RetryChunkOutcome::NotResolved;
+        };
+        match fetched {
             Ok(mut logs) => {
                 logs.sort_by_key(|log| (log.block_number, log.log_index));
                 let batch = LogBatch {
@@ -599,6 +635,7 @@ mod tests {
             transports::{TransportError, TransportErrorKind, TransportFut},
         };
         use alloy_json_rpc::{Id, RequestPacket, Response, ResponsePacket, ResponsePayload};
+        use blockscout_service_launcher::test_database::TestDbGuard;
         use parking_lot::Mutex;
         use sea_orm::{ActiveValue, EntityTrait};
         use tower::Service;
@@ -2215,6 +2252,196 @@ mod tests {
                 "replaying an already-persisted interval must not reset stats_processed — \
                  it is excluded from crosschain_messages_on_conflict's update set"
             );
+        }
+
+        /// A forward stream that yields `batches` and then, like a
+        /// `LogStream`, ends at the stop.
+        fn stream_until(
+            stop: &CancellationToken,
+            batches: Vec<LogBatch>,
+        ) -> futures::stream::BoxStream<'static, (i64, LogBatch)> {
+            let stop = stop.clone().cancelled_owned();
+            futures::stream::iter(batches.into_iter().map(|batch| (1, batch)))
+                .chain(futures::stream::once(stop).filter_map(|()| async { None }))
+                .boxed()
+        }
+
+        async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !condition() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+        }
+
+        /// A ledger with one open failure of `[0, 9]` on chain 1.
+        async fn ledger_with_one_hole(db_name: &str) -> (TestDbGuard, Arc<FailureLedger>) {
+            let db = init_db(db_name).await;
+            fill_mock_interchain_database(&db).await;
+            let interchain_db = Arc::new(InterchainDatabase::new(db.client()));
+            interchain_db
+                .record_indexer_failures(
+                    1,
+                    1,
+                    &[(BlockRange { from: 0, to: 9 }, "boom".to_string())],
+                )
+                .await
+                .unwrap();
+            (db, Arc::new(FailureLedger::new(interchain_db)))
+        }
+
+        fn fast_retry(enabled: bool) -> FailureRetrySettings {
+            FailureRetrySettings {
+                enabled,
+                scan_interval: Duration::from_millis(1),
+                // The tick reads the real clock: a fresh row is due at once.
+                backoff_base: Duration::from_millis(1),
+                backoff_cap: Duration::from_millis(1),
+                ..Default::default()
+            }
+        }
+
+        #[tokio::test]
+        #[ignore = "needs database to run"]
+        async fn stop_during_a_batch_completes_and_resolves_it() {
+            let (_db, ledger) = ledger_with_one_hole("range_driver_stop_during_a_batch").await;
+            let processor = TestRangeProcessor::new(1, vec![1], 10).slow_chain(1);
+            let gate = processor.slow_gate.clone();
+            let entries = processor.process_entries.clone();
+            let stop = CancellationToken::new();
+            let driver = RangeDriver::new(processor, ledger.clone(), fast_retry(false))
+                .with_stop_token(stop.clone());
+            let streams = vec![(
+                1,
+                stream_until(&stop, vec![empty_batch(0, 9), empty_batch(10, 19)]),
+            )];
+            let run = tokio::spawn(driver.run(streams));
+            wait_until("the batch", || entries.load(Ordering::SeqCst) == 1).await;
+
+            stop.cancel();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!run.is_finished(), "the batch in progress is not cut");
+            gate.notify_one();
+
+            tokio::time::timeout(Duration::from_secs(10), run)
+                .await
+                .expect("the driver returns")
+                .unwrap()
+                .unwrap();
+            assert!(ledger.open(&[(1, 1)]).await.unwrap().is_empty());
+            assert_eq!(
+                entries.load(Ordering::SeqCst),
+                1,
+                "the batch after the stop is discarded"
+            );
+        }
+
+        #[tokio::test]
+        #[ignore = "needs database to run"]
+        async fn stop_polls_the_stream_to_its_end() {
+            let (_db, ledger) = ledger_with_one_hole("range_driver_stop_stream_end").await;
+            let stop = CancellationToken::new();
+            let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stream = {
+                let (stop, written) = (stop.clone(), written.clone());
+                async_stream::stream! {
+                    stop.cancel();
+                    yield (1, empty_batch(10, 19));
+                    // Stands for the completion write of the catch-up half.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    written.store(true, Ordering::SeqCst);
+                }
+                .boxed()
+            };
+
+            RangeDriver::new(
+                TestRangeProcessor::new(1, vec![1], 10),
+                ledger,
+                fast_retry(false),
+            )
+            .with_stop_token(stop)
+            .run(vec![(1, stream)])
+            .await
+            .unwrap();
+
+            assert!(written.load(Ordering::SeqCst));
+        }
+
+        #[tokio::test]
+        #[ignore = "needs database to run"]
+        async fn stop_during_a_retried_chunk_waits_for_it() {
+            let (_db, ledger) = ledger_with_one_hole("range_driver_stop_during_a_retry").await;
+            let service = MockLogsService::new();
+            service.push_logs(vec![]);
+            let processor = TestRangeProcessor::new(1, vec![1], 10)
+                .with_provider(1, mock_provider(service))
+                .slow_chain(1);
+            let gate = processor.slow_gate.clone();
+            let entries = processor.process_entries.clone();
+            let stop = CancellationToken::new();
+            let driver = RangeDriver::new(processor, ledger.clone(), fast_retry(true))
+                .with_stop_token(stop.clone());
+            let run = tokio::spawn(driver.run(vec![(1, stream_until(&stop, vec![]))]));
+            wait_until("the retried chunk", || entries.load(Ordering::SeqCst) == 1).await;
+
+            stop.cancel();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!run.is_finished(), "the chunk in progress is not cut");
+            gate.notify_one();
+
+            tokio::time::timeout(Duration::from_secs(10), run)
+                .await
+                .expect("the driver returns")
+                .unwrap()
+                .unwrap();
+            assert!(ledger.open(&[(1, 1)]).await.unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        #[ignore = "needs database to run"]
+        async fn stop_during_a_retry_fetch_keeps_the_ledger_row() {
+            let (_db, ledger) = ledger_with_one_hole("range_driver_stop_during_a_fetch").await;
+            let service = MockLogsService::new();
+            service.push_block();
+            let processor = TestRangeProcessor::new(1, vec![1], 10)
+                .with_provider(1, mock_provider(service.clone()));
+            let stop = CancellationToken::new();
+            let driver = RangeDriver::new(processor, ledger.clone(), fast_retry(true))
+                .with_stop_token(stop.clone());
+            let run = tokio::spawn(driver.run(vec![(1, stream_until(&stop, vec![]))]));
+            wait_until("the parked fetch", || service.actions.lock().is_empty()).await;
+
+            stop.cancel();
+
+            tokio::time::timeout(Duration::from_secs(10), run)
+                .await
+                .expect("the driver returns")
+                .unwrap()
+                .unwrap();
+            let open = ledger.open(&[(1, 1)]).await.unwrap();
+            assert_eq!(open.len(), 1);
+            assert_eq!(open[0].2.attempts, 1);
+        }
+
+        #[tokio::test]
+        #[ignore = "needs database to run"]
+        async fn a_stream_ending_without_a_stop_returns_at_once() {
+            let db = init_db("range_driver_stream_ends_without_a_stop").await;
+            fill_mock_interchain_database(&db).await;
+            let ledger = Arc::new(FailureLedger::new(Arc::new(InterchainDatabase::new(
+                db.client(),
+            ))));
+            let processor = TestRangeProcessor::new(1, vec![1], 10);
+            let driver = RangeDriver::new(processor, ledger, fast_retry(true))
+                .with_stop_token(CancellationToken::new());
+            let finite = futures::stream::iter(vec![(1, empty_batch(0, 9))]);
+
+            tokio::time::timeout(Duration::from_secs(10), driver.run(vec![(1, finite)]))
+                .await
+                .expect("the retry loop is not joined without a stop")
+                .unwrap();
         }
     }
 }
