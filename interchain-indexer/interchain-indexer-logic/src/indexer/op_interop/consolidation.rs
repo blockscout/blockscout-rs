@@ -72,8 +72,10 @@ fn expiry_revoked(
 /// | none | any | not ready: the source chain is always configured, so its `SentMessage` can still arrive |
 /// | all retracted | any | `invalidated`, flushed and kept |
 /// | an active one | none active | `initiated`, flushed and kept |
-/// | active, confirmed | none active, and the entry's clock fact is past the deadline, or the entry holds a confirmed on-chain `MessageExpired` | `expired`, flushed and evicted when the proof is confirmed (a confirmed clock fact or the on-chain event); with only a provisional clock fact, flushed and kept |
-/// | active, confirmed | active, confirmed | `completed`, flushed and evicted |
+/// | active, confirmed and final | none active, and the entry's clock fact is past the deadline, or the entry holds a confirmed on-chain `MessageExpired` | `expired`, flushed and evicted when the proof is confirmed (a confirmed clock fact or the on-chain event); with only a provisional clock fact, flushed and kept |
+/// | active, confirmed, not final | none active | `initiated`, whatever the proof |
+/// | active, confirmed | active, confirmed, one of them not final | `completed` with `final: false`, flushed and **kept**, not counted |
+/// | active, final | active, final | `completed` with `final: true`, flushed and evicted |
 /// | active | active, one of them provisional | `pending_finality`, flushed and kept |
 ///
 /// Waiting for the source before the first flush is what makes the row
@@ -138,7 +140,9 @@ impl Consolidate for Message {
         let active_destination =
             lifecycle::active(&relay_views).map(|index| &self.destinations[index]);
         let is_final = match status {
-            MessageStatus::Completed => true,
+            MessageStatus::Completed => [&source_views, &relay_views]
+                .iter()
+                .all(|views| lifecycle::active(views).is_some_and(|index| views[index].finalized)),
             MessageStatus::Expired => self.expiry_is_final(),
             _ => false,
         };
@@ -208,7 +212,8 @@ impl Consolidate for Message {
             );
         }
 
-        if status == MessageStatus::Completed
+        if is_final
+            && status == MessageStatus::Completed
             && let Some(relay) = destination
             && expiry_revoked(
                 self.clock_expiry.is_some_and(|fact| fact.provisional),
@@ -285,6 +290,9 @@ impl Consolidate for Message {
             EthPayload::NotBridgeMessage | EthPayload::Unrecognized => Vec::new(),
         };
 
+        // The marker is written only with `completed`.
+        let settled = (status == MessageStatus::Completed).then_some(is_final);
+
         let message = crosschain_messages::ActiveModel {
             id: ActiveValue::Set(key.message_id),
             bridge_id: ActiveValue::Set(key.bridge_id as i32),
@@ -317,6 +325,7 @@ impl Consolidate for Message {
                         executing,
                         self.expired_onchain.as_ref(),
                         self.refund.as_ref(),
+                        settled,
                     )),
                     ..Default::default()
                 }
@@ -389,7 +398,7 @@ impl Consolidate for Message {
 }
 
 /// The consolidation-time anomalies to report: only for the consolidation
-/// that completes the message, so provisional re-flushes do not count the
+/// that settles the message, so provisional re-flushes do not count the
 /// same pair again. Kinds: `identifier_mismatch` (`OP_INTEROP_LEG_CONFLICTS_TOTAL`),
 /// `relay_eth_missing` / `relay_eth_mismatch`
 /// (`OP_INTEROP_ETH_TRANSFER_ANOMALIES_TOTAL`).
@@ -834,6 +843,7 @@ fn metadata(
     executing: Option<&ExecutingLeg>,
     expired: Option<&ExpiryFact>,
     refund: Option<&RefundFact>,
+    settled: Option<bool>,
 ) -> OpInterop {
     OpInterop {
         nonce: source.nonce.to_string(),
@@ -853,6 +863,7 @@ fn metadata(
         expiry_deadline: source.expiry_deadline.map(rfc3339_millis_z),
         message_expired: expired.map(message_expired_ref),
         refund: refund.map(refund_ref),
+        settled,
     }
 }
 
@@ -933,7 +944,10 @@ mod tests {
         let plan = plan_transaction(&registry(), &configured_chains(), SOURCE_CHAIN_ID, &refs)
             .expect("send fixture plans");
         match plan.actions.into_iter().next() {
-            Some(TxAction::Send(leg)) => leg,
+            Some(TxAction::Send(mut leg)) => {
+                leg.finalized = true;
+                leg
+            }
             other => panic!("expected a send, got {other:?}"),
         }
     }
@@ -949,7 +963,10 @@ mod tests {
         )
         .expect("relay fixture plans");
         match plan.actions.into_iter().next() {
-            Some(TxAction::Relay(leg)) => leg,
+            Some(TxAction::Relay(mut leg)) => {
+                leg.finalized = true;
+                leg
+            }
             other => panic!("expected a relay, got {other:?}"),
         }
     }
@@ -1243,6 +1260,7 @@ mod tests {
                         "log_index": 1,
                         "safety": "confirmed"
                     },
+                    "final": true,
                     "destination": {
                         "block_number": 895701,
                         "block_hash": "0x7ea9e26557b70150ae7360da608f0f231e30397b4e5b4c98f4edd431d6630c73",
@@ -1692,6 +1710,79 @@ mod tests {
                 is_final: true,
                 unsettled: false,
             },
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::source(false, true)]
+    #[case::relay(true, false)]
+    #[case::both(false, false)]
+    fn test_consolidate_completed_with_a_non_final_leg_is_kept(
+        #[case] source_final: bool,
+        #[case] relay_final: bool,
+    ) {
+        let consolidated = check(
+            &Message {
+                sources: vec![SourceLeg {
+                    finalized: source_final,
+                    ..fixture_source()
+                }],
+                destinations: vec![DestinationLeg {
+                    finalized: relay_final,
+                    ..fixture_destination()
+                }],
+                ..Default::default()
+            },
+            Expect {
+                status: MessageStatus::Completed,
+                is_final: false,
+                unsettled: true,
+            },
+        );
+        assert_eq!(op_interop_of(&consolidated)["final"], false);
+    }
+
+    #[test]
+    fn test_consolidate_writes_the_marker_only_with_completed() {
+        let marker = |message: &Message| {
+            let consolidated = consolidated(message);
+            (
+                value(&consolidated.message.status),
+                op_interop_of(&consolidated).get("final").cloned(),
+            )
+        };
+        let entry = |sources, destinations| Message {
+            sources,
+            destinations,
+            ..Default::default()
+        };
+
+        for (message, status) in [
+            (
+                entry(vec![fixture_source()], vec![]),
+                MessageStatus::Initiated,
+            ),
+            (
+                entry(vec![fixture_source()], vec![relay_in(P, 0x7E)]),
+                MessageStatus::PendingFinality,
+            ),
+            (
+                entry(vec![fixture_source_in(R)], vec![]),
+                MessageStatus::Invalidated,
+            ),
+            (
+                expiring(OpInteropEventState::Confirmed, 1_000_001),
+                MessageStatus::Expired,
+            ),
+        ] {
+            assert_eq!(marker(&message), (status, None));
+        }
+        assert_eq!(
+            marker(&entry(vec![fixture_source()], vec![fixture_destination()])),
+            (
+                MessageStatus::Completed,
+                Some(serde_json::Value::Bool(true))
+            )
         );
     }
 

@@ -111,7 +111,16 @@ pub struct OpInterop {
     /// status stays `expired`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refund: Option<OpInteropRefund>,
+    /// `false` while a `completed` message can still move back (a leg is not
+    /// final), `true` once it settled (ADR-025). Written only with `completed`;
+    /// missing means settled. Internal: not rendered in `extra`.
+    #[serde(default, rename = "final", skip_serializing_if = "Option::is_none")]
+    pub settled: Option<bool>,
 }
+
+/// SQL over the stored row: an OP interop `completed` that has not settled
+/// (ADR-025). Never NULL: a row without the marker is settled.
+pub(crate) const OP_INTEROP_NOT_SETTLED_SQL: &str = "COALESCE(crosschain_messages.protocol_metadata @> '{\"op_interop\": {\"final\": false}}'::jsonb, false)";
 
 /// The `MessageExpired` log of the source chain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -482,7 +491,8 @@ impl OpInteropRefund {
 impl PublicMetadata for OpInterop {
     const EXTRA_KEY: &'static str = "op_interop";
 
-    /// Every stored field is public. Absent parts are omitted, never `null`.
+    /// Every stored field is public except the `final` marker. Absent parts are
+    /// omitted, never `null`.
     fn extra_value(&self) -> Value {
         let mut out = Map::new();
         out.insert("nonce".to_string(), self.nonce.clone().into());
@@ -845,6 +855,7 @@ mod tests {
                 expiry_deadline: None,
                 message_expired: None,
                 refund: None,
+                settled: None,
             }),
             ..Default::default()
         }
@@ -879,6 +890,7 @@ mod tests {
                 expiry_deadline: Some("2026-11-25T10:00:00.000Z".to_string()),
                 message_expired: None,
                 refund: None,
+                settled: Some(true),
             }),
             ..Default::default()
         }
@@ -912,6 +924,7 @@ mod tests {
                     "timestamp": "1794670098"
                 }
             },
+            "final": true,
             "expiry_deadline": "2026-11-25T10:00:00.000Z"
         })
     }
@@ -1180,6 +1193,7 @@ mod tests {
                 expiry_deadline: completed.expiry_deadline,
                 message_expired: expired.message_expired,
                 refund: expired.refund,
+                settled: completed.settled,
             }),
         };
         let extra = Value::Object(metadata.render_extra());
@@ -1203,6 +1217,11 @@ mod tests {
                 "{part} is rendered"
             );
         }
+
+        assert!(
+            extra["op_interop"].get("final").is_none(),
+            "the marker is internal"
+        );
 
         let mut found = Vec::new();
         numbers_at(&extra, "extra".to_string(), &mut found);

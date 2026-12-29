@@ -14054,6 +14054,110 @@ mod tests {
         assert_counts(20_000, "backfill").await;
     }
 
+    #[rstest::rstest]
+    #[case::every_chain_indexed("test_stats_gate_unsettled_indexed", &[(1, 1i64), (1, 100i64)])]
+    #[case::destination_not_indexed("test_stats_gate_unsettled_unindexed", &[(1, 1i64)])]
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_stats_gate_never_counts_an_unsettled_op_interop_message(
+        #[case] name: &str,
+        #[case] pairs: &[(i32, i64)],
+    ) {
+        use sea_orm::ConnectionTrait;
+
+        let _db = init_db(name).await;
+        let conn = _db.client();
+        let db = conn.as_ref();
+        chains::Entity::insert_many([
+            chains::ActiveModel {
+                id: Set(1),
+                name: Set("A".into()),
+                ..Default::default()
+            },
+            chains::ActiveModel {
+                id: Set(100),
+                name: Set("B".into()),
+                ..Default::default()
+            },
+        ])
+        .exec(db)
+        .await
+        .unwrap();
+        bridges::Entity::insert(bridges::ActiveModel {
+            id: Set(1),
+            name: Set("op-interop".into()),
+            r#type: Set(Some(BridgeType::OpInterop)),
+            ..Default::default()
+        })
+        .exec(db)
+        .await
+        .unwrap();
+        let indexed = IndexedChains::from_pairs(pairs.iter().copied());
+
+        // Marker `false`, `true`, absent, and no metadata at all.
+        let metadata = [
+            Some(r#"{"op_interop":{"final":false}}"#),
+            Some(r#"{"op_interop":{"final":true}}"#),
+            Some(r#"{"op_interop":{"nonce":"0"}}"#),
+            None,
+        ];
+        let seed = |base: i64| async move {
+            for (id, metadata) in (base..).zip(metadata) {
+                insert_status_gate_row(db, id, 1, MessageStatus::Completed, 0).await;
+                if let Some(metadata) = metadata {
+                    db.execute_unprepared(&format!(
+                        "UPDATE crosschain_messages SET protocol_metadata = '{metadata}'::jsonb \
+                         WHERE id = {id} AND bridge_id = 1"
+                    ))
+                    .await
+                    .unwrap();
+                }
+            }
+        };
+        let assert_counts = |base: i64, phase: &'static str| async move {
+            for (id, counted) in (base..).zip([0, 1, 1, 1]) {
+                let message = crosschain_messages::Entity::find_by_id((id, 1))
+                    .one(db)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(message.stats_processed, counted, "{phase}: message {id}");
+                let transfer = crosschain_transfers::Entity::find_by_id(id)
+                    .one(db)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(transfer.stats_processed, counted, "{phase}: transfer {id}");
+            }
+        };
+
+        // Live projection.
+        seed(10_000).await;
+        let ids: Vec<i64> = (10_000..10_004).collect();
+        let pks: Vec<(i64, i32)> = ids.iter().map(|id| (*id, 1)).collect();
+        db.transaction(|tx| {
+            let indexed = indexed.clone();
+            Box::pin(async move {
+                crate::stats::projection::project_messages_batch(tx, &pks, &indexed).await?;
+                crate::stats::projection::project_transfers_batch(tx, &ids, &indexed).await?;
+                Ok::<(), sea_orm::DbErr>(())
+            })
+        })
+        .await
+        .unwrap();
+        assert_counts(10_000, "live").await;
+
+        // Backfill.
+        seed(20_000).await;
+        let report = InterchainDatabase::new(conn.clone())
+            .backfill_stats_projection_round(&indexed, 19_999, 10_000, 19_999, 10_000)
+            .await
+            .unwrap();
+        assert_eq!(report.messages_scanned, 3, "all but the unsettled one");
+        assert_eq!(report.transfers_scanned, 3, "all but the unsettled one");
+        assert_counts(20_000, "backfill").await;
+    }
+
     #[tokio::test]
     #[ignore = "needs database to run"]
     async fn test_backfill_and_live_projection_agree() {

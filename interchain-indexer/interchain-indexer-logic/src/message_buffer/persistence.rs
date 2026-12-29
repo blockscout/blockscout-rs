@@ -22,8 +22,8 @@ use crate::{
     bulk::{self, batched_upsert, run_in_chunks},
     message_buffer::cursor::{BridgeId, Cursor, CursorBlocksBuilder, Cursors},
     protocol_metadata::{
-        AdditionalExecution, MultipleExecutions, MultipleExecutionsProtocol, ProtocolMetadata,
-        XDaiMultipleExecutions, rfc3339_millis_z,
+        AdditionalExecution, MultipleExecutions, MultipleExecutionsProtocol,
+        OP_INTEROP_NOT_SETTLED_SQL, ProtocolMetadata, XDaiMultipleExecutions, rfc3339_millis_z,
     },
     stats::metrics::STATS_TRANSFER_ASSET_LINKAGE_UNSET_TOTAL,
 };
@@ -312,10 +312,12 @@ fn amb_message_anomalies_on_conflict() -> OnConflict {
 
 /// Conflict policy for an unsettled entry (ADR-022, ADR-021 decision 9):
 /// overwrite every mutable column with the entry's value, but only while the
-/// stored row is neither terminal (`MessageStatus::is_terminal`) nor counted
-/// (`stats_processed = 0`). A refused row is left exactly as it is: no merge
-/// either, so a stale or leftover entry never touches a settled row. With no
-/// stored row it is a plain insert.
+/// stored row is not counted (`stats_processed = 0`) and is either not
+/// terminal (`MessageStatus::is_terminal`) or an OP interop `completed` that
+/// has not settled (ADR-021 decision 10's dedicated statement, ADR-025). A
+/// stored `expired` and a counted row are refused. A refused row is left
+/// exactly as it is: no merge either, so a stale or leftover entry never
+/// touches a settled row. With no stored row it is a plain insert.
 ///
 /// This is what clears `dst_tx_hash` and `last_update_timestamp` after a
 /// relay retraction, moves `init_timestamp` to a revived source (the merge
@@ -338,9 +340,12 @@ fn crosschain_messages_overwrite_unsettled() -> OnConflict {
             Column::ProtocolMetadata,
         ])
         .action_and_where(Expr::cust(format!(
-            "crosschain_messages.status::text NOT IN ({}) \
+            "(crosschain_messages.status::text NOT IN ({terminal}) \
+             OR (crosschain_messages.status::text = '{completed}' \
+             AND {OP_INTEROP_NOT_SETTLED_SQL})) \
              AND crosschain_messages.stats_processed = 0",
-            terminal_statuses_sql()
+            terminal = terminal_statuses_sql(),
+            completed = MessageStatus::Completed.to_value(),
         )))
         .to_owned()
 }
@@ -4178,6 +4183,117 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs database"]
+    async fn test_overwrite_unsettled_moves_back_an_unsettled_completed_row() {
+        let test_db = init_db("overwrite_unsettled_completed").await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+        flush(
+            &db,
+            overwrite_row(
+                MessageStatus::Completed,
+                Some(vec![0xD5; 32]),
+                1_000,
+                serde_json::json!({"op_interop": {"nonce": "0", "final": false}}),
+            ),
+        )
+        .await;
+
+        flush(
+            &db,
+            unsettled(overwrite_row(
+                MessageStatus::Initiated,
+                None,
+                2_000,
+                serde_json::json!({"op_interop": {"nonce": "0"}}),
+            )),
+        )
+        .await;
+
+        let row = load(&db).await;
+        assert_eq!(row.status, MessageStatus::Initiated);
+        assert_eq!(row.dst_tx_hash, None);
+        assert_eq!(row.last_update_timestamp, None);
+        assert_eq!(
+            row.protocol_metadata,
+            Some(serde_json::json!({"op_interop": {"nonce": "0"}})),
+            "the metadata is replaced whole"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::settled(
+        "overwrite_refuses_settled",
+        "completed",
+        Some(r#"{"op_interop":{"final":true}}"#),
+        0
+    )]
+    #[case::no_marker(
+        "overwrite_refuses_no_marker",
+        "completed",
+        Some(r#"{"op_interop":{}}"#),
+        0
+    )]
+    #[case::no_metadata("overwrite_refuses_no_metadata", "completed", None, 0)]
+    #[case::counted(
+        "overwrite_refuses_counted",
+        "completed",
+        Some(r#"{"op_interop":{"final":false}}"#),
+        1
+    )]
+    #[case::expired(
+        "overwrite_refuses_expired",
+        "expired",
+        Some(r#"{"op_interop":{"final":false}}"#),
+        0
+    )]
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_overwrite_unsettled_refuses_settled_counted_and_expired_rows(
+        #[case] name: &str,
+        #[case] status: &str,
+        #[case] metadata: Option<&str>,
+        #[case] stats_processed: i16,
+    ) {
+        let test_db = init_db(name).await;
+        let db = InterchainDatabase::new(test_db.client());
+        seed_fk_prerequisites(&db).await;
+        flush(
+            &db,
+            overwrite_row(
+                MessageStatus::Completed,
+                Some(vec![0xD5; 32]),
+                1_000,
+                serde_json::json!({}),
+            ),
+        )
+        .await;
+        let metadata = metadata.map_or("NULL".to_string(), |json| format!("'{json}'::jsonb"));
+        db.db
+            .execute_unprepared(&format!(
+                "UPDATE crosschain_messages SET status = '{status}', \
+                 protocol_metadata = {metadata}, stats_processed = {stats_processed} \
+                 WHERE id = {MESSAGE_ID} AND bridge_id = {BRIDGE_ID}"
+            ))
+            .await
+            .unwrap();
+        let before = load(&db).await;
+
+        flush(
+            &db,
+            unsettled(overwrite_row(
+                MessageStatus::Initiated,
+                None,
+                2_000,
+                serde_json::json!({"op_interop": {"nonce": "9"}}),
+            )),
+        )
+        .await;
+
+        assert_eq!(load(&db).await, before);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
     async fn test_overwrite_unsettled_all_refused_batch_is_ok() {
         let test_db = init_db("overwrite_unsettled_all_refused").await;
         let db = InterchainDatabase::new(test_db.client());
@@ -4248,7 +4364,10 @@ mod tests {
             .expect("the policy updates on conflict");
         assert!(
             after_update.contains(
-                "WHERE crosschain_messages.status::text NOT IN ('completed', 'failed', 'expired') \
+                "WHERE (crosschain_messages.status::text NOT IN ('completed', 'failed', 'expired') \
+                 OR (crosschain_messages.status::text = 'completed' \
+                 AND COALESCE(crosschain_messages.protocol_metadata @> \
+                 '{\"op_interop\": {\"final\": false}}'::jsonb, false))) \
                  AND crosschain_messages.stats_processed = 0"
             ),
             "{sql}"

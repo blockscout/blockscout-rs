@@ -243,8 +243,8 @@ pub(super) fn backoff_for(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DueView {
     pub(super) fold: Option<MessageStatus>,
-    /// The active source's state is `Confirmed`.
-    pub(super) source_confirmed: bool,
+    /// The active source is `Confirmed` and final.
+    pub(super) source_final: bool,
     /// The active source's stored `expiry_deadline`.
     pub(super) deadline: Option<NaiveDateTime>,
     /// The active source's `log.block_timestamp`.
@@ -254,7 +254,7 @@ pub(super) struct DueView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DueDecision {
     Stale,
-    NotConfirmed,
+    NotFinal,
     NoDeadline,
     BeforeFloor,
     TryProve { deadline: NaiveDateTime },
@@ -262,9 +262,9 @@ pub(super) enum DueDecision {
 
 /// The first matching row wins.
 pub(super) fn decide_due(view: &DueView, floor: NaiveDateTime) -> DueDecision {
-    match (&view.fold, view.source_confirmed, view.deadline, view.init) {
+    match (&view.fold, view.source_final, view.deadline, view.init) {
         (fold, ..) if *fold != Some(MessageStatus::Initiated) => DueDecision::Stale,
-        (_, false, ..) => DueDecision::NotConfirmed,
+        (_, false, ..) => DueDecision::NotFinal,
         (_, _, None, _) => DueDecision::NoDeadline,
         // No send time cannot be shown to be at or after the floor.
         (_, _, _, init) if init.is_none_or(|init| init < floor) => DueDecision::BeforeFloor,
@@ -276,8 +276,9 @@ fn due_view(message: &Message) -> DueView {
     let active = message.active_source();
     DueView {
         fold: message.status(),
-        source_confirmed: active
-            .is_some_and(|source| source.state == OpInteropEventState::Confirmed),
+        source_final: active.is_some_and(|source| {
+            source.state == OpInteropEventState::Confirmed && source.finalized
+        }),
         deadline: active.and_then(|source| source.expiry_deadline),
         init: active.map(|source| source.log.block_timestamp),
     }
@@ -309,7 +310,7 @@ pub(super) fn check_due(
 ) -> (bool, QueueAdjust, CheckOutcome) {
     match decide_due(&due_view(message), inputs.floor) {
         DueDecision::Stale => (false, QueueAdjust::Follow, CheckOutcome::Dropped),
-        DueDecision::NotConfirmed => (
+        DueDecision::NotFinal => (
             false,
             QueueAdjust::Reschedule(later_by(inputs.clock_time, inputs.interval)),
             CheckOutcome::Rescheduled,
@@ -381,13 +382,16 @@ pub(super) struct StoredRow {
     pub(super) deadline: Option<NaiveDateTime>,
     /// `COALESCE(source.safety, 'confirmed')`.
     pub(super) safety: String,
+    /// The source block is at or below the final frontier of its chain; a row
+    /// without a source block counts as final.
+    pub(super) source_final: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MissingDecision {
     Stale,
     Never,
-    ProvisionalSource,
+    SourceNotFinal,
     Expire,
     ParkHeld { dst: i64, deadline: NaiveDateTime },
 }
@@ -408,8 +412,8 @@ pub(super) fn missing_entry_decision(
     };
     match () {
         _ if row.init_timestamp < floor => MissingDecision::Never,
-        _ if row.safety != OpInteropEventState::Confirmed.as_str() => {
-            MissingDecision::ProvisionalSource
+        _ if row.safety != OpInteropEventState::Confirmed.as_str() || !row.source_final => {
+            MissingDecision::SourceNotFinal
         }
         _ if ts_f.is_some_and(|ts_f| deadline < ts_f) => MissingDecision::Expire,
         _ => MissingDecision::ParkHeld { dst, deadline },
@@ -977,9 +981,9 @@ async fn resolve_missing(
                 ctx.expiry.remove(*id);
                 warned.push((*id, "never"));
             }
-            MissingDecision::ProvisionalSource => {
+            MissingDecision::SourceNotFinal => {
                 ctx.expiry.remove(*id);
-                warned.push((*id, "provisional_source"));
+                warned.push((*id, "source_not_final"));
             }
             MissingDecision::Expire => {
                 to_expire.push(*id);
@@ -1026,7 +1030,9 @@ async fn select_stored(ctx: &RunContext, ids: &[i64]) -> Result<HashMap<i64, Sto
     let sql = format!(
         r"SELECT id, status::text AS status, stats_processed, dst_chain_id, init_timestamp,
        ((protocol_metadata #>> '{{op_interop,expiry_deadline}}')::timestamptz AT TIME ZONE 'UTC') AS deadline,
-       COALESCE(protocol_metadata #>> '{{op_interop,source,safety}}', '{confirmed}') AS safety
+       COALESCE(protocol_metadata #>> '{{op_interop,source,safety}}', '{confirmed}') AS safety,
+       src_chain_id,
+       (protocol_metadata #>> '{{op_interop,source,block_number}}')::bigint AS source_block
 FROM crosschain_messages
 WHERE bridge_id = $1 AND id = ANY($2)",
         confirmed = OpInteropEventState::Confirmed.as_str(),
@@ -1051,9 +1057,23 @@ WHERE bridge_id = $1 AND id = ANY($2)",
             let id: i64 = row
                 .try_get("", "id")
                 .context("failed to read a message id")?;
+            let src_chain_id: i64 = row
+                .try_get("", "src_chain_id")
+                .context("failed to read a source chain")?;
+            let source_block: Option<i64> = row
+                .try_get("", "source_block")
+                .context("failed to read a source block")?;
+            let final_frontier = ctx
+                .progress
+                .get(&src_chain_id)
+                .map_or(0, ChainProgress::final_frontier);
+            let source_final = source_block.is_none_or(|block| {
+                u64::try_from(block).is_ok_and(|block| block <= final_frontier)
+            });
             Ok((
                 id,
                 StoredRow {
+                    source_final,
                     status: row
                         .try_get("", "status")
                         .context("failed to read a message status")?,
@@ -1079,7 +1099,8 @@ WHERE bridge_id = $1 AND id = ANY($2)",
 }
 
 /// The fallback's one direct write. The guards repeat the decision, so a row
-/// that changed concurrently is not touched.
+/// that changed concurrently is not touched. The finality of the source is
+/// decided before the call and cannot be lost: the frontier only rises.
 async fn expire_rows_directly(
     ctx: &RunContext,
     ids: &[i64],
@@ -1460,6 +1481,7 @@ mod tests {
             payload_hash: B256::repeat_byte(1),
             state,
             expiry_deadline: deadline.map(utc),
+            finalized: true,
         }
     }
 
@@ -1474,6 +1496,7 @@ mod tests {
             executing_candidates: vec![],
             relay_eth: None,
             state,
+            finalized: true,
         }
     }
 
@@ -1487,7 +1510,7 @@ mod tests {
     fn view(deadline: Option<i64>, init: i64) -> DueView {
         DueView {
             fold: Some(MessageStatus::Initiated),
-            source_confirmed: true,
+            source_final: true,
             deadline: deadline.map(utc),
             init: Some(utc(init)),
         }
@@ -1512,10 +1535,10 @@ mod tests {
         }
         // 2: a provisional source.
         let unconfirmed = DueView {
-            source_confirmed: false,
+            source_final: false,
             ..view(Some(2_000), 1_000)
         };
-        assert_eq!(decide_due(&unconfirmed, floor), DueDecision::NotConfirmed);
+        assert_eq!(decide_due(&unconfirmed, floor), DueDecision::NotFinal);
         // 3: no deadline.
         assert_eq!(
             decide_due(&view(None, 1_000), floor),
@@ -1535,7 +1558,7 @@ mod tests {
         // 1 beats 2, 2 beats 3, 3 beats 4.
         let all = DueView {
             fold: Some(MessageStatus::Completed),
-            source_confirmed: false,
+            source_final: false,
             deadline: None,
             init: Some(utc(1)),
         };
@@ -1546,10 +1569,10 @@ mod tests {
         };
         assert_eq!(
             decide_due(&unconfirmed_no_deadline, floor),
-            DueDecision::NotConfirmed
+            DueDecision::NotFinal
         );
         let confirmed_no_deadline = DueView {
-            source_confirmed: true,
+            source_final: true,
             ..unconfirmed_no_deadline
         };
         assert_eq!(
@@ -1709,6 +1732,7 @@ mod tests {
             init_timestamp: utc(1_000),
             deadline: Some(utc(2_000)),
             safety: "confirmed".to_string(),
+            source_final: true,
         }
     }
 
@@ -1758,7 +1782,17 @@ mod tests {
         };
         assert_eq!(
             decide(Some(&provisional), ts_f),
-            MissingDecision::ProvisionalSource
+            MissingDecision::SourceNotFinal
+        );
+
+        // U2: a confirmed source that is not final.
+        let not_final = StoredRow {
+            source_final: false,
+            ..stored("initiated")
+        };
+        assert_eq!(
+            decide(Some(&not_final), ts_f),
+            MissingDecision::SourceNotFinal
         );
 
         // U3: strictly before `ts(F')`.
@@ -1932,7 +1966,8 @@ mod tests {
         ctx.chains = stand.ctx.chains.clone();
         ctx.settings = stand.ctx.settings.clone();
         if let Some(window) = queue_window {
-            ctx.expiry = Arc::new(ExpiryQueue::new(BRIDGE_ID, window).unwrap());
+            ctx.expiry =
+                Arc::new(ExpiryQueue::new(BRIDGE_ID, window, ctx.progress.clone()).unwrap());
         }
         ctx.progress[&DESTINATION]
             .sweep_frontier
@@ -2197,6 +2232,34 @@ mod tests {
     }
 
     // --- DB tests: the critical ones ---
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_expiry_a_non_final_source_is_rescheduled_and_not_versioned() {
+        let stand = stand("op_expiry_non_final_source", DEADLINE + 1).await;
+        let send_block = send_batch()[0].block_number.unwrap();
+        stand.ctx.progress[&SOURCE].set_final_frontier(send_block - 1);
+        feed_send(&stand).await;
+        let id = message_0_id(&stand).await;
+        let version = pending_version(&stand.db, id).await;
+        let interval =
+            i64::try_from(stand.ctx.settings.expiry_check_interval_secs.as_secs()).unwrap();
+
+        let mut clock = DEADLINE + 1;
+        for _ in 0..3 {
+            stand.mock.set_block_timestamp(FRONTIER, clock as u64);
+            assert_eq!(expired_of(check(&stand).await), 0);
+            assert_eq!(placement_of(&stand, id), Some(due_at(clock + interval)));
+            assert_eq!(pending_version(&stand.db, id).await, version);
+            assert_eq!(status_of(&stand.db, id).await, MessageStatus::Initiated);
+            clock += interval + 1;
+        }
+
+        stand.ctx.progress[&SOURCE].set_final_frontier(send_block);
+        stand.mock.set_block_timestamp(FRONTIER, clock as u64);
+        assert_eq!(expired_of(check(&stand).await), 1);
+        assert_eq!(status_of(&stand.db, id).await, MessageStatus::Expired);
+    }
 
     #[tokio::test]
     #[ignore = "needs database"]

@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use crate::protocol_metadata::OP_INTEROP_NOT_SETTLED_SQL;
 use interchain_indexer_entity::{crosschain_messages, crosschain_transfers};
 use sea_orm::{
     Condition,
@@ -363,21 +364,26 @@ pub(crate) fn chain_unindexed_condition(
 }
 
 /// Parent-message side of eligibility: the message is confirmed, or its
-/// destination confirmation can never arrive.
+/// destination confirmation can never arrive; and it is not an OP interop
+/// `completed` that has not settled (ADR-025).
 pub(crate) fn message_countable_condition(indexed: &IndexedChains) -> Condition {
-    Condition::any()
-        .add(super::projection::finalized_message_stats_condition())
-        .add(chain_unindexed_condition(
-            indexed,
-            (
-                crosschain_messages::Entity,
-                crosschain_messages::Column::BridgeId,
-            ),
-            (
-                crosschain_messages::Entity,
-                crosschain_messages::Column::DstChainId,
-            ),
-        ))
+    Condition::all()
+        .add(
+            Condition::any()
+                .add(super::projection::finalized_message_stats_condition())
+                .add(chain_unindexed_condition(
+                    indexed,
+                    (
+                        crosschain_messages::Entity,
+                        crosschain_messages::Column::BridgeId,
+                    ),
+                    (
+                        crosschain_messages::Entity,
+                        crosschain_messages::Column::DstChainId,
+                    ),
+                )),
+        )
+        .add(Expr::cust(format!("NOT {OP_INTEROP_NOT_SETTLED_SQL}")))
 }
 
 /// Transfer side: every unknown token endpoint sits on a chain this bridge

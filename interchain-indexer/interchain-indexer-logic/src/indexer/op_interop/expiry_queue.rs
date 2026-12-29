@@ -5,14 +5,15 @@
 //! time (`init_timestamp + expiry_window`) and every provisional expiry at its
 //! stored deadline, and follows the buffer entries: every mutation of an OP
 //! entry goes through one of the three wrappers below, which call
-//! [`ExpiryQueue::sync`] inside the buffer's mutator.
+//! [`ExpiryQueue::sync`] inside the buffer's mutator. The wrappers also apply
+//! the final flag (`Message::mark_final`, ADR-025).
 //!
 //! The wall clock is never an expiry proof: the times here are block times
 //! plus a window, and only schedule.
 
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use alloy::primitives::ChainId;
@@ -22,7 +23,10 @@ use interchain_indexer_entity::sea_orm_active_enums::MessageStatus;
 
 use crate::message_buffer::{Key, MessageBuffer};
 
-use super::types::Message;
+use super::{
+    indexer::{ChainProgress, ProgressMap},
+    types::Message,
+};
 
 /// Which ordered set an item is in: `Due` items are checked against the
 /// destination's covered time; `Held` items (provisional expiries waiting for
@@ -54,6 +58,8 @@ pub(super) enum QueueAdjust {
 pub(super) struct ExpiryQueue {
     bridge_id: i32,
     window: chrono::Duration,
+    /// The final frontiers, read by the final flag rule.
+    progress: Arc<ProgressMap>,
     /// A leaf lock: no other lock is taken and no `.await` happens while it
     /// is held (`sync` runs inside the buffer mutators, under the entry's
     /// `DashMap` guard).
@@ -116,12 +122,17 @@ impl QueueState {
 }
 
 impl ExpiryQueue {
-    pub(super) fn new(bridge_id: i32, window: std::time::Duration) -> Result<Self> {
+    pub(super) fn new(
+        bridge_id: i32,
+        window: std::time::Duration,
+        progress: Arc<ProgressMap>,
+    ) -> Result<Self> {
         let window = chrono::Duration::from_std(window)
             .context("expiry_window_secs does not fit a chrono duration")?;
         Ok(Self {
             bridge_id,
             window,
+            progress,
             state: Mutex::new(QueueState::default()),
         })
     }
@@ -237,7 +248,19 @@ impl ExpiryQueue {
         }
     }
 
-    /// `MessageBuffer::alter` with the queue kept in step.
+    /// Applies the final flag rule to `message` with the current frontiers.
+    fn mark_final(&self, message: &mut Message) -> bool {
+        message.mark_final(|chain_id| {
+            i64::try_from(chain_id)
+                .ok()
+                .and_then(|chain_id| self.progress.get(&chain_id))
+                .map_or(0, ChainProgress::final_frontier)
+        })
+    }
+
+    /// `MessageBuffer::alter` with the queue kept in step and the final flag
+    /// applied: before `f`, so it sees an up-to-date entry, and after it, so
+    /// a leg it added at or below the frontier is final at once.
     ///
     /// Why the order is safe: `sync` runs under the entry's `DashMap` guard,
     /// so two mutations of one key are serialized together with their queue
@@ -254,7 +277,9 @@ impl ExpiryQueue {
         let result = buffer
             .alter(key, chain_id, block_number, |message| {
                 before = Some(self.placement(key.message_id));
+                self.mark_final(message);
                 f(message);
+                self.mark_final(message);
                 self.sync(message);
                 Ok(())
             })
@@ -263,7 +288,8 @@ impl ExpiryQueue {
         result
     }
 
-    /// `MessageBuffer::alter_unrecorded` with the queue kept in step.
+    /// `MessageBuffer::alter_unrecorded` with the queue kept in step and the
+    /// final flag applied (see [`Self::alter`]).
     pub(super) async fn alter_unrecorded(
         &self,
         buffer: &MessageBuffer<Message>,
@@ -274,7 +300,9 @@ impl ExpiryQueue {
         let result = buffer
             .alter_unrecorded(key, |message| {
                 before = Some(self.placement(key.message_id));
+                self.mark_final(message);
                 f(message);
+                self.mark_final(message);
                 self.sync(message);
                 Ok(())
             })
@@ -300,7 +328,9 @@ impl ExpiryQueue {
         }
     }
 
-    /// `MessageBuffer::alter_existing_durably` with the queue kept in step.
+    /// `MessageBuffer::alter_existing_durably` with the queue kept in step and
+    /// the final flag applied (see [`Self::alter`]). A flag set by the rule
+    /// alone counts as a change, so it bumps the version and is flushed.
     ///
     /// Why the order is safe: `sync` runs under the entry's `DashMap` guard
     /// (see `alter`); `alter_existing_durably` holds the maintenance lock, so
@@ -315,7 +345,9 @@ impl ExpiryQueue {
     ) -> Result<Vec<Key>> {
         buffer
             .alter_existing_durably(keys, |message| {
+                let flagged_before = self.mark_final(message);
                 let (changed, adjust) = f(message);
+                let flagged_after = self.mark_final(message);
                 self.sync(message);
                 if let Some(id) = message.message_id(self.bridge_id) {
                     match adjust {
@@ -324,7 +356,7 @@ impl ExpiryQueue {
                         QueueAdjust::Remove => self.remove(id),
                     }
                 }
-                changed
+                changed || flagged_before || flagged_after
             })
             .await
     }
@@ -336,11 +368,13 @@ mod tests {
 
     use alloy::primitives::{B256, U256};
     use chrono::DateTime;
-    use interchain_indexer_entity::sea_orm_active_enums::MessageStatus;
+    use interchain_indexer_entity::{pending_messages, sea_orm_active_enums::MessageStatus};
     use pretty_assertions::assert_eq;
+    use sea_orm::{ConnectionTrait, EntityTrait};
 
     use super::*;
     use crate::{
+        InterchainDatabase,
         indexer::op_interop::{
             indexer::tests::{
                 BRIDGE_ID, DESTINATION, SOURCE, feed, feed_overlay, in_block, late_expire,
@@ -363,7 +397,12 @@ mod tests {
     }
 
     fn queue() -> ExpiryQueue {
-        ExpiryQueue::new(BRIDGE_ID, Duration::from_secs(WINDOW_SECS)).unwrap()
+        ExpiryQueue::new(
+            BRIDGE_ID,
+            Duration::from_secs(WINDOW_SECS),
+            Arc::new(ProgressMap::new()),
+        )
+        .unwrap()
     }
 
     fn log_ref(byte: u8, timestamp: NaiveDateTime) -> LogRef {
@@ -391,6 +430,7 @@ mod tests {
             state,
             expiry_deadline: with_deadline
                 .then(|| timestamp + chrono::Duration::seconds(WINDOW_SECS as i64)),
+            finalized: true,
         }
     }
 
@@ -405,6 +445,7 @@ mod tests {
             executing_candidates: vec![],
             relay_eth: None,
             state,
+            finalized: true,
         }
     }
 
@@ -574,7 +615,7 @@ mod tests {
 
     #[test]
     fn test_new_rejects_a_window_that_does_not_fit() {
-        assert!(ExpiryQueue::new(BRIDGE_ID, Duration::MAX).is_err());
+        assert!(ExpiryQueue::new(BRIDGE_ID, Duration::MAX, Arc::new(ProgressMap::new())).is_err());
     }
 
     // --- DB tests ---
@@ -597,6 +638,83 @@ mod tests {
 
     fn id0() -> i64 {
         message_0_key().message_id
+    }
+
+    /// The persisted payload of message 0: `(version, the source's flag)`.
+    async fn stored_source(db: &InterchainDatabase) -> (u64, serde_json::Value) {
+        let row = pending_messages::Entity::find_by_id((id0(), BRIDGE_ID))
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .expect("the entry is persisted");
+        (
+            row.payload["version"].as_u64().expect("a version"),
+            row.payload["inner"]["sources"][0]["finalized"].clone(),
+        )
+    }
+
+    async fn touch(ctx: &crate::indexer::op_interop::indexer::RunContext) {
+        ctx.expiry
+            .alter_existing_durably(&ctx.buffer, &[message_0_key()], |_| {
+                (false, QueueAdjust::Follow)
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_wrappers_flag_final_legs() {
+        let (_guard, db) = setup("op_queue_flag_final").await;
+        let buffer = new_buffer(&db, Duration::from_secs(60));
+        let ctx = run_context(&db, buffer.clone());
+        ctx.progress[&SOURCE].set_final_frontier(498_900);
+
+        feed(&ctx, SOURCE, send_batch()).await;
+        buffer.run().await.unwrap();
+        let (version, flag) = stored_source(&db).await;
+        assert_eq!(flag, false);
+
+        ctx.progress[&SOURCE].set_final_frontier(498_922);
+        touch(&ctx).await;
+        let (flagged_version, flag) = stored_source(&db).await;
+        assert_eq!(flag, true);
+        assert!(flagged_version > version, "the rule alone is a change");
+
+        touch(&ctx).await;
+        assert_eq!(stored_source(&db).await.0, flagged_version);
+    }
+
+    #[rstest::rstest]
+    #[case::below("op_queue_legacy_below", 498_922, true)]
+    #[case::above("op_queue_legacy_above", 498_900, false)]
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_queue_a_legacy_payload_below_the_frontier_becomes_final_when_touched(
+        #[case] name: &str,
+        #[case] frontier: u64,
+        #[case] expected: bool,
+    ) {
+        let (_guard, db) = setup(name).await;
+        let buffer = new_buffer(&db, Duration::from_secs(60));
+        let ctx = run_context(&db, buffer.clone());
+        ctx.progress[&SOURCE].set_final_frontier(498_900);
+        feed(&ctx, SOURCE, send_batch()).await;
+        buffer.run().await.unwrap();
+        db.db
+            .execute_unprepared(
+                "UPDATE pending_messages SET payload = payload #- '{inner,sources,0,finalized}'",
+            )
+            .await
+            .unwrap();
+        assert_eq!(stored_source(&db).await.1, serde_json::Value::Null);
+
+        let buffer = new_buffer(&db, Duration::from_secs(60));
+        let ctx = run_context(&db, buffer);
+        ctx.progress[&SOURCE].set_final_frontier(frontier);
+        touch(&ctx).await;
+
+        assert_eq!(stored_source(&db).await.1, expected);
     }
 
     #[tokio::test]
@@ -875,6 +993,7 @@ mod tests {
             ExpiryQueue::new(
                 BRIDGE_ID,
                 OpInteropIndexerSettings::default().expiry_window_secs,
+                ctx.progress.clone(),
             )
             .unwrap(),
         );

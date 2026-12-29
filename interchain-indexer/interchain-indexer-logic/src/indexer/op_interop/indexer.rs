@@ -79,12 +79,13 @@ pub struct OpInteropIndexer {
     settings: OpInteropIndexerSettings,
     buffer: Arc<MessageBuffer<Message>>,
     expiry: Arc<ExpiryQueue>,
+    progress: Arc<ProgressMap>,
     init_timestamp: chrono::NaiveDateTime,
     lifecycle: InstanceLifecycle,
 }
 
-/// Per-chain progress of the confirmed stream, shared with the overlay loop
-/// (ADR-022).
+/// Per-chain progress of one indexer, shared with the overlay loop, the expiry
+/// job and the expiry queue (ADR-022).
 pub(super) struct ChainProgress {
     /// The highest block of any realtime batch the confirmed stream has
     /// started to apply. Raised under this lock before the batch's ledger
@@ -94,6 +95,10 @@ pub(super) struct ChainProgress {
     /// The end of the last realtime range that is fully handled: processed,
     /// its failures recorded. The sweep never looks above it.
     pub(super) sweep_frontier: AtomicU64,
+    /// The highest block of the final chain this indexer has checked and applied
+    /// (`finality_cursor - 1`). Every confirmed leg at or below it is final
+    /// (ADR-025). Only rises while a run lasts.
+    final_frontier: AtomicU64,
     /// The block time (naive UTC) of the chain's configured `start_block`,
     /// the lower bound of what the confirmed stream's catch-up reads. Fetched
     /// by the expiry job on first use; it never changes for the life of a run.
@@ -105,10 +110,11 @@ pub(super) struct ChainProgress {
 }
 
 impl ChainProgress {
-    pub(super) fn new(start: u64) -> Self {
+    pub(super) fn new(start: u64, final_frontier: u64) -> Self {
         Self {
             confirmed_reach: tokio::sync::Mutex::new(start),
             sweep_frontier: AtomicU64::new(start),
+            final_frontier: AtomicU64::new(final_frontier),
             floor_time: tokio::sync::OnceCell::new(),
             overlay_run: std::sync::Mutex::new(None),
         }
@@ -118,6 +124,15 @@ impl ChainProgress {
         *self.confirmed_reach.lock().await = start;
         self.sweep_frontier.store(start, Ordering::SeqCst);
         self.update_overlay_run(|_| None);
+    }
+
+    pub(super) fn final_frontier(&self) -> u64 {
+        self.final_frontier.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_final_frontier(&self, block: u64) {
+        self.final_frontier.store(block, Ordering::SeqCst);
     }
 
     pub(super) fn overlay_run(&self) -> Option<OverlayRun> {
@@ -190,6 +205,9 @@ async fn initial_progress(db: &InterchainDatabase, bridge_id: i32, chain_id: i64
     Ok(checkpoint.map_or(0, |cp| cp.validated_realtime_cursor().saturating_sub(1)))
 }
 
+/// The progress of every chain of one indexer, by chain id.
+pub(super) type ProgressMap = HashMap<i64, ChainProgress>;
+
 #[derive(Clone)]
 pub(super) struct RunContext {
     pub(super) db: Arc<InterchainDatabase>,
@@ -200,7 +218,7 @@ pub(super) struct RunContext {
     pub(super) settings: OpInteropIndexerSettings,
     pub(super) buffer: Arc<MessageBuffer<Message>>,
     pub(super) expiry: Arc<ExpiryQueue>,
-    pub(super) progress: Arc<HashMap<i64, ChainProgress>>,
+    pub(super) progress: Arc<ProgressMap>,
     /// Cancelled by a graceful stop; the loops leave at their boundaries.
     pub(super) stop: CancellationToken,
 }
@@ -267,8 +285,14 @@ impl OpInteropIndexer {
         );
         let db = stats.interchain_db_arc();
         let buffer = MessageBuffer::new_with_stats(stats, buffer_settings.clone());
+        let progress: Arc<ProgressMap> = Arc::new(
+            chains
+                .iter()
+                .map(|chain| (chain.chain_id, ChainProgress::new(0, u64::MAX)))
+                .collect(),
+        );
         let expiry = Arc::new(
-            ExpiryQueue::new(bridge_id, settings.expiry_window_secs)
+            ExpiryQueue::new(bridge_id, settings.expiry_window_secs, progress.clone())
                 .context("invalid OP interop expiry_window_secs")?,
         );
 
@@ -281,6 +305,7 @@ impl OpInteropIndexer {
             settings: settings.clone(),
             buffer,
             expiry,
+            progress,
             init_timestamp: chrono::Utc::now().naive_utc(),
             lifecycle: InstanceLifecycle::new(bridge_id),
         })
@@ -297,12 +322,7 @@ impl OpInteropIndexer {
             buffer: self.buffer.clone(),
             expiry: self.expiry.clone(),
             stop: self.lifecycle.stop_token(),
-            progress: Arc::new(
-                self.chains
-                    .iter()
-                    .map(|chain| (chain.chain_id, ChainProgress::new(0)))
-                    .collect(),
-            ),
+            progress: self.progress.clone(),
         }
     }
 
@@ -869,7 +889,7 @@ pub(super) mod tests {
     };
     use serde_json::json;
 
-    use super::*;
+    use super::{super::expiry_queue::QueueAdjust, *};
     use crate::{
         IndexedChains,
         indexer::{
@@ -969,6 +989,12 @@ pub(super) mod tests {
                 contracts: contracts(0),
             },
         ];
+        let progress: Arc<ProgressMap> = Arc::new(
+            [SOURCE, DESTINATION]
+                .into_iter()
+                .map(|chain_id| (chain_id, ChainProgress::new(0, u64::MAX)))
+                .collect(),
+        );
         RunContext {
             db: Arc::new(db.clone()),
             bridge_id: BRIDGE_ID,
@@ -982,15 +1008,11 @@ pub(super) mod tests {
                 ExpiryQueue::new(
                     BRIDGE_ID,
                     OpInteropIndexerSettings::default().expiry_window_secs,
+                    progress.clone(),
                 )
                 .unwrap(),
             ),
-            progress: Arc::new(
-                [SOURCE, DESTINATION]
-                    .into_iter()
-                    .map(|chain_id| (chain_id, ChainProgress::new(0)))
-                    .collect(),
-            ),
+            progress,
         }
     }
 
@@ -1086,6 +1108,7 @@ pub(super) mod tests {
                 "log_index": 3,
                 "safety": "confirmed",
             },
+            "final": true,
             "executing_message": {
                 "msg_hash": "0xbb39b9f3ce34b43c1ae2bcc42aa7a2ceb451b20cdd22f2396d2ea6ce16bf31fb",
                 "log_index": 0,
@@ -1721,6 +1744,59 @@ pub(super) mod tests {
                 .parse::<sea_orm::prelude::BigDecimal>()
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_completed_above_the_final_frontier_is_kept_persisted_and_uncounted() {
+        let (_guard, db) = setup("op_interop_completed_not_final").await;
+        seed_native_tokens_into(&db, BRIDGE_ID, &[SOURCE, DESTINATION]).await;
+        let buffer = new_buffer(&db, Duration::from_secs(60));
+        let ctx = run_context(&db, buffer.clone());
+        ctx.progress[&SOURCE].set_final_frontier(SOURCE_BLOCK - 22);
+        ctx.progress[&DESTINATION].set_final_frontier(895_690);
+
+        feed(&ctx, SOURCE, send_batch()).await;
+        feed(&ctx, DESTINATION, relay_logs()).await;
+        buffer.run().await.unwrap();
+
+        let uncounted = |phase: &'static str| {
+            let db = db.clone();
+            async move {
+                let row = message_0(&db).await.unwrap();
+                assert_eq!(row.status, MessageStatus::Completed, "{phase}");
+                assert_eq!(op_interop(&row)["final"], false, "{phase}");
+                assert_eq!(row.stats_processed, 0, "{phase}");
+                assert_eq!(transfers(&db).await[0].stats_processed, 0, "{phase}");
+                assert_eq!(pending_count(&db).await, 1, "{phase}");
+            }
+        };
+        uncounted("live").await;
+        db.backfill_stats_until_idle(&IndexedChains::from_pairs([
+            (BRIDGE_ID, SOURCE),
+            (BRIDGE_ID, DESTINATION),
+        ]))
+        .await
+        .unwrap();
+        uncounted("backfill").await;
+
+        let buffer = new_buffer(&db, Duration::from_secs(60));
+        let ctx = run_context(&db, buffer.clone());
+        ctx.progress[&SOURCE].set_final_frontier(SOURCE_BLOCK);
+        ctx.progress[&DESTINATION].set_final_frontier(895_701);
+        ctx.expiry
+            .alter_existing_durably(&ctx.buffer, &[message_0_key()], |_| {
+                (false, QueueAdjust::Follow)
+            })
+            .await
+            .unwrap();
+        buffer.run().await.unwrap();
+
+        let row = message_0(&db).await.unwrap();
+        assert_eq!(op_interop(&row)["final"], true);
+        assert_eq!(row.stats_processed, 1);
+        assert_counted_once(&db).await;
+        assert_eq!(pending_count(&db).await, 0);
     }
 
     #[tokio::test]
@@ -3172,6 +3248,10 @@ pub(super) mod tests {
 
         assert!(Arc::ptr_eq(&indexer.expiry, &indexer.run_context().expiry));
         assert!(Arc::ptr_eq(&indexer.expiry, &indexer.run_context().expiry));
+        assert!(Arc::ptr_eq(
+            &indexer.progress,
+            &indexer.run_context().progress
+        ));
     }
 
     fn entry_is_buffered(buffer: &MessageBuffer<Message>) -> bool {

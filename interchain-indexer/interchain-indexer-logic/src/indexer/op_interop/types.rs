@@ -57,6 +57,11 @@ pub(crate) struct SourceLeg {
     /// `exec_ts <= expiry_deadline`. Payloads stored before slice 7 have none.
     #[serde(default)]
     pub(crate) expiry_deadline: Option<NaiveDateTime>,
+    /// The leg's block is final and checked against the final chain (ADR-025).
+    /// Set by `Message::mark_final`, meaningful only with `Confirmed`. Absent
+    /// in payloads stored before ADR-025: they read as not final.
+    #[serde(default)]
+    pub(crate) finalized: bool,
 }
 
 /// A `MessageExpired` log of the source chain: the on-chain proof of the
@@ -168,6 +173,9 @@ pub(crate) struct DestinationLeg {
     /// Journal state of this log; see [`SourceLeg::state`].
     #[serde(default)]
     pub(crate) state: OpInteropEventState,
+    /// See [`SourceLeg::finalized`].
+    #[serde(default)]
+    pub(crate) finalized: bool,
 }
 
 impl DestinationLeg {
@@ -272,6 +280,8 @@ trait Leg {
     fn log(&self) -> &LogRef;
     fn state(&self) -> OpInteropEventState;
     fn set_state(&mut self, state: OpInteropEventState);
+    fn finalized(&self) -> bool;
+    fn set_finalized(&mut self, finalized: bool);
     fn message_hash(&self) -> B256;
 }
 
@@ -284,6 +294,12 @@ impl Leg for SourceLeg {
     }
     fn set_state(&mut self, state: OpInteropEventState) {
         self.state = state;
+    }
+    fn finalized(&self) -> bool {
+        self.finalized
+    }
+    fn set_finalized(&mut self, finalized: bool) {
+        self.finalized = finalized;
     }
     fn message_hash(&self) -> B256 {
         self.message_hash
@@ -299,6 +315,12 @@ impl Leg for DestinationLeg {
     }
     fn set_state(&mut self, state: OpInteropEventState) {
         self.state = state;
+    }
+    fn finalized(&self) -> bool {
+        self.finalized
+    }
+    fn set_finalized(&mut self, finalized: bool) {
+        self.finalized = finalized;
     }
     fn message_hash(&self) -> B256 {
         self.message_hash
@@ -318,6 +340,8 @@ fn apply_leg<L: Leg>(candidates: &mut Vec<L>, mut leg: L) -> LegOutcome {
             settled => settled,
         };
         leg.set_state(state);
+        // A replay never clears the final flag.
+        leg.set_finalized(held.finalized());
         *held = leg;
         return if held_state == OpInteropEventState::Provisional
             && state == OpInteropEventState::Confirmed
@@ -374,8 +398,9 @@ fn retract_legs<L: Leg>(candidates: &mut [L], logs: &[(B256, u64)]) -> bool {
                 changed = true;
             }
             OpInteropEventState::Confirmed => {
-                // Unreachable: the confirmed stream writes the ledger before the
-                // buffer, and the sweep selects only provisional rows.
+                // Rare: the row was confirmed after the sweep selected it (a
+                // retry, or the finality reader). The sweep's ledger step skips
+                // it too.
                 tracing::warn!(
                     block_hash = %leg.log().block_hash,
                     log_index = leg.log().log_index,
@@ -388,7 +413,30 @@ fn retract_legs<L: Leg>(candidates: &mut [L], logs: &[(B256, u64)]) -> bool {
     changed
 }
 
+fn mark_final_legs<L: Leg>(candidates: &mut [L], final_frontier: &impl Fn(ChainId) -> u64) -> bool {
+    let mut changed = false;
+    for leg in candidates
+        .iter_mut()
+        .filter(|leg| leg.state() == OpInteropEventState::Confirmed && !leg.finalized())
+    {
+        if leg.log().block_number <= final_frontier(leg.log().chain_id) {
+            leg.set_finalized(true);
+            changed = true;
+        }
+    }
+    changed
+}
+
 impl Message {
+    /// The one rule of the final flag (ADR-025): a confirmed leg at or below the
+    /// final frontier of its own chain is final. Returns whether a flag was set.
+    /// Never clears one.
+    pub(super) fn mark_final(&mut self, final_frontier: impl Fn(ChainId) -> u64) -> bool {
+        let sources = mark_final_legs(&mut self.sources, &final_frontier);
+        let destinations = mark_final_legs(&mut self.destinations, &final_frontier);
+        sources || destinations
+    }
+
     /// The buffer key's `message_id` of this entry, from the hash of any leg it
     /// holds; `None` for an entry with no leg (it never had a source, so it
     /// never had an expiry item).
@@ -454,6 +502,7 @@ impl Message {
     /// | `expired` by a provisional fact only | confirmed, does not prove yet | unchanged, `false` |
     /// | `expired` by a provisional fact only | provisional | unchanged, `false` (no re-versioning every tick) |
     /// | `expired` by a confirmed fact or an on-chain `MessageExpired` | any | unchanged, `false` (never a downgrade) |
+    /// | source not final | any | unchanged, `false` |
     pub(crate) fn prove_clock_expiry(&mut self, fact: ClockExpiry) -> bool {
         if self.expiry_is_final()
             || (fact.provisional && self.status() == Some(MessageStatus::Expired))
@@ -479,13 +528,12 @@ impl Message {
         apply_fact(&mut self.refund, fact, |fact| &fact.log)
     }
 
-    /// Any candidate on either side is not confirmed.
+    /// Any candidate on either side is not both confirmed and final.
     pub(crate) fn is_unsettled(&self) -> bool {
-        self.sources
-            .iter()
-            .map(Leg::state)
-            .chain(self.destinations.iter().map(Leg::state))
-            .any(|state| state != OpInteropEventState::Confirmed)
+        fn open(leg: &impl Leg) -> bool {
+            leg.state() != OpInteropEventState::Confirmed || !leg.finalized()
+        }
+        self.sources.iter().any(open) || self.destinations.iter().any(open)
     }
 }
 
@@ -659,6 +707,7 @@ mod tests {
             payload_hash: B256::repeat_byte(0xEE),
             state: OpInteropEventState::Confirmed,
             expiry_deadline: None,
+            finalized: true,
         }
     }
 
@@ -685,6 +734,7 @@ mod tests {
             }],
             relay_eth: None,
             state: OpInteropEventState::Confirmed,
+            finalized: true,
         }
     }
 
@@ -1013,6 +1063,13 @@ mod tests {
         assert!(!message.prove_clock_expiry(fact(11)));
         assert_eq!(message.clock_expiry, None);
 
+        // Nor a confirmed source that is not final.
+        let mut message = Message::default();
+        message.apply_source(not_final(source(10, OpInteropEventState::Confirmed)));
+        assert!(!message.prove_clock_expiry(fact(11)));
+        assert!(!message.prove_clock_expiry(pfact(11)));
+        assert_eq!(message.clock_expiry, None);
+
         // Neither can an entry holding a relay.
         let mut message = Message::default();
         message.apply_source(source(10, OpInteropEventState::Confirmed));
@@ -1158,6 +1215,68 @@ mod tests {
         assert_eq!(message.sources[1].state, OpInteropEventState::Confirmed);
     }
 
+    /// `leg` with the final flag cleared.
+    fn not_final<L: Leg>(mut leg: L) -> L {
+        leg.set_finalized(false);
+        leg
+    }
+
+    #[test]
+    fn test_mark_final_flags_confirmed_legs_at_or_below_their_own_chains_frontier() {
+        let frontiers = |source: u64, destination: u64| {
+            move |chain_id: ChainId| {
+                if chain_id == SOURCE_CHAIN_ID {
+                    source
+                } else {
+                    destination
+                }
+            }
+        };
+        // Blocks 101 (source chain) and 102 (destination chain).
+        let mut message = Message::default();
+        message.apply_source(not_final(source_leg(MESSAGE_0_HASH, 1, 1)));
+        message.apply_destination(not_final(destination_leg(MESSAGE_0_HASH, 2, 3)));
+
+        assert!(message.mark_final(frontiers(100, 200)));
+        assert!(!message.sources[0].finalized);
+        assert!(message.destinations[0].finalized);
+
+        assert!(message.mark_final(frontiers(101, 200)));
+        assert!(message.sources[0].finalized);
+        assert!(!message.mark_final(frontiers(101, 200)), "nothing new");
+
+        let mut message = Message::default();
+        message.apply_source(not_final(with_state(
+            source_leg(MESSAGE_0_HASH, 1, 1),
+            OpInteropEventState::Provisional,
+        )));
+        message.apply_destination(not_final(DestinationLeg {
+            state: OpInteropEventState::Retracted,
+            ..destination_leg(MESSAGE_0_HASH, 2, 3)
+        }));
+        assert!(!message.mark_final(frontiers(u64::MAX, u64::MAX)));
+        assert!(!message.sources[0].finalized);
+        assert!(!message.destinations[0].finalized);
+    }
+
+    #[test]
+    fn test_apply_leg_keeps_the_final_flag() {
+        let mut message = Message::default();
+        message.apply_source(source_leg(MESSAGE_0_HASH, 1, 1));
+
+        for state in [
+            OpInteropEventState::Confirmed,
+            OpInteropEventState::Provisional,
+        ] {
+            let outcome = message.apply_source(not_final(with_state(
+                source_leg(MESSAGE_0_HASH, 1, 1),
+                state,
+            )));
+            assert_eq!(outcome, LegOutcome::Unchanged);
+            assert!(message.sources[0].finalized, "replayed as {state:?}");
+        }
+    }
+
     #[test]
     fn test_is_unsettled() {
         let mut message = Message::default();
@@ -1168,6 +1287,10 @@ mod tests {
         message.apply_source(source_leg(MESSAGE_0_HASH, 1, 1));
         message.apply_destination(destination_leg(MESSAGE_0_HASH, 2, 3));
         assert!(!message.is_unsettled());
+
+        let mut open = Message::default();
+        open.apply_source(not_final(source_leg(MESSAGE_0_HASH, 1, 1)));
+        assert!(open.is_unsettled(), "a confirmed, non-final leg");
 
         message.apply_destination(DestinationLeg {
             state: OpInteropEventState::Provisional,

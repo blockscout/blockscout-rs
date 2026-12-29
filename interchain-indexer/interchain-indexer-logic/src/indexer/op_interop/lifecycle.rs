@@ -25,6 +25,8 @@ pub(super) struct LegView {
     /// The relay deadline of a source; `None` for a relay and for a source
     /// stored before slice 7. It does not enter `order_key`.
     pub(super) expiry_deadline: Option<NaiveDateTime>,
+    /// The leg's block is final (ADR-025). It does not enter `order_key`.
+    pub(super) finalized: bool,
 }
 
 impl LegView {
@@ -35,6 +37,7 @@ impl LegView {
             block_hash: leg.log.block_hash,
             log_index: leg.log.log_index,
             expiry_deadline: leg.expiry_deadline,
+            finalized: leg.finalized,
         }
     }
 
@@ -45,11 +48,14 @@ impl LegView {
             block_hash: leg.log.block_hash,
             log_index: leg.log.log_index,
             expiry_deadline: None,
+            finalized: leg.finalized,
         }
     }
 
     /// Test oracle: the view of a ledger row; `None` for an unknown state or a
-    /// value that does not fit.
+    /// value that does not fit. The ledger does not store finality; the oracle
+    /// assumes every confirmed row is final, which holds for the test
+    /// `run_context`.
     #[cfg(test)]
     pub(super) fn of_ledger(
         row: &interchain_indexer_entity::op_interop_events::Model,
@@ -60,6 +66,7 @@ impl LegView {
             block_hash: B256::try_from(row.block_hash.as_slice()).ok()?,
             log_index: u64::try_from(row.log_index).ok()?,
             expiry_deadline: None,
+            finalized: true,
         })
     }
 
@@ -110,10 +117,11 @@ pub(super) struct ExpiryEvidence {
 
 /// The message status the candidates imply; `None` means no canonical row.
 ///
-/// Expiry is proven by `evidence`: a confirmed active source whose deadline is
-/// strictly before the clock frontier (a relay at exactly the deadline is
-/// still valid), or an on-chain `MessageExpired`. Either needs no active
-/// relay: an active relay still wins.
+/// Expiry is proven by `evidence`: a confirmed **and final** active source
+/// whose deadline is strictly before the clock frontier (a relay at exactly the
+/// deadline is still valid), or a confirmed and final active source with an
+/// on-chain `MessageExpired` (ADR-025: a message cannot expire before its send
+/// is final). Either needs no active relay: an active relay still wins.
 pub(super) fn status(
     sources: &[LegView],
     relays: &[LegView],
@@ -127,6 +135,7 @@ pub(super) fn status(
     };
     let Some(relay) = active(relays).map(|index| relays[index]) else {
         let expired = source.state == OpInteropEventState::Confirmed
+            && source.finalized
             && (evidence.onchain
                 || evidence.clock_frontier.is_some_and(|frontier| {
                     source
@@ -188,6 +197,7 @@ mod tests {
             block_hash: B256::repeat_byte(hash),
             log_index,
             expiry_deadline: None,
+            finalized: true,
         }
     }
 
@@ -269,6 +279,24 @@ mod tests {
         assert_eq!(expired(C, deadline - 1), Some(MessageStatus::Initiated));
         // A provisional source is never expired.
         assert_eq!(expired(P, deadline + 1), Some(MessageStatus::Initiated));
+        // Nor a confirmed one that is not final.
+        let open = |state| LegView {
+            finalized: false,
+            ..with_deadline(state, deadline)
+        };
+        assert_eq!(
+            status(&[open(C)], &[], clock(deadline + 1)),
+            Some(MessageStatus::Initiated)
+        );
+        // `completed` does not need finality.
+        let open_relay = LegView {
+            finalized: false,
+            ..view(C, 20, 1, 2)
+        };
+        assert_eq!(
+            status(&[open(C)], &[open_relay], ExpiryEvidence::default()),
+            Some(MessageStatus::Completed)
+        );
         // No clock fact: the deadline alone changes nothing.
         assert_eq!(
             status(&source(C), &[], ExpiryEvidence::default()),
@@ -314,7 +342,15 @@ mod tests {
             status(&source(C), &[], ONCHAIN),
             Some(MessageStatus::Expired)
         );
-        // The source must be active and confirmed.
+        // The source must be active, confirmed and final.
+        let open = LegView {
+            finalized: false,
+            ..view(C, 10, 1, 1)
+        };
+        assert_eq!(
+            status(&[open], &[], ONCHAIN),
+            Some(MessageStatus::Initiated)
+        );
         assert_eq!(
             status(&source(P), &[], ONCHAIN),
             Some(MessageStatus::Initiated)

@@ -474,6 +474,7 @@ pub(super) fn plan_transaction(
                             payload_hash,
                             state: OpInteropEventState::Confirmed,
                             expiry_deadline: None,
+                            finalized: false,
                         }));
                     }
                     ChainRef::NotConfigured => plan
@@ -510,6 +511,7 @@ pub(super) fn plan_transaction(
                             executing_candidates,
                             relay_eth,
                             state: OpInteropEventState::Confirmed,
+                            finalized: false,
                         }));
                     }
                     ChainRef::NotConfigured => plan
