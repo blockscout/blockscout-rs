@@ -193,6 +193,11 @@ do not reintroduce it from a stale snapshot. Source NOT NULL is unchanged.
   `completed` ↔ `failed` only for a protocol-defined retry (Avalanche
   `failed → completed`). A stored `completed` never becomes `expired`: the
   upsert guard refuses that one terminal move (ADR-023, decision 10).
+- **The exceptions to "never rewrite a terminal row":** `replace_existing`
+  (AMB only, predates ADR-021), and the OP guarded overwrite, which also
+  rewrites a `completed` that has not settled, while it is uncounted
+  (`protocol_metadata.op_interop.final = false`, ADR-025). Such a row is not
+  countable either (`message_countable_condition`).
 - **Terminal is relative to the confirmation boundary.** Store a terminal
   status only for data the indexer treats as final. A reorg below that
   boundary is outside the model and is never handled by relaxing the guard

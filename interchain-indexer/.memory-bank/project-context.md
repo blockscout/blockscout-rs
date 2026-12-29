@@ -96,7 +96,8 @@ current production logic is concentrated in the Avalanche path.
     (`cross_l2_inbox`, `l2_to_l2_messenger`, `superchain_eth_bridge`,
     `undelivered_message_exporter`); ETH
     transfers are derived from the message payload in `eth_transfer.rs`; an
-    optimistic overlay above `safe`, always on
+    optimistic overlay above `safe`, always on; a second read at `finalized`
+    corrects reorged data and settles messages
   - source: `interchain-indexer-logic/src/indexer/op_interop/`
 - `LogStream`
   - catchup + realtime log streaming with checkpoint-aware cursors

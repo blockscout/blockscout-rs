@@ -71,12 +71,49 @@ The overlay read above the tag is no longer optional either: it always runs
 *Amended 2026-12-14:* the overlay's coverage also drives a provisional
 `expired`, which the confirmed frontier confirms (ADR-023 decision 3).
 
+*Amended 2026-12-16:* the "Not closed" L1-reorg case above was reproduced
+twice on a local op-supernode devnet
+(`research/op-interop-protocol-and-indexing-fit.md`, update 2026-12-16):
+once with L2 `finalized` still at genesis, and once (2026-12-17) with
+`finalized` 69 blocks below the first changed block. It is wider than
+written:
+
+- **A leg that the reorg re-includes below the realtime cursor is never
+  read.** The confirmed stream resumes above its cursor, and the overlay
+  never re-reads a height it has passed. A send re-included one or two
+  blocks lower was missed.
+- **The stale state can be a false `completed`.** The relay no longer
+  existed. The message was still counted in stats, and its ledger rows stayed
+  `confirmed` on orphaned block hashes.
+- **Nothing reports it.** There is no WARN and no `indexer_failures` row. A
+  restart does not change it, because the stored cursor is above the
+  re-included leg.
+
+The trigger is an L1 reorg deeper than the derivation conf depth, so that L2
+`safe` moves back. To change the L2 blocks it must also be deeper than the
+sequencer conf depth. Around the reset, the EL `safe` stepped back block by
+block and then fell to the finalized head for 11–16 s, while `finalized`
+never moved back. The "head behind cursor means wait" rule held.
+
+*Amended 2026-12-29:* closed by ADR-025 for every block above `finalized`.
+A second read at `finalized` applies the re-included legs and moves the
+orphaned rows `confirmed → retracted`. It needs no stats decrement, because a
+message is counted only once both legs are final, and no cursor rewind,
+because the reader has its own cursor. A reorg below `finalized` stays outside
+the model.
+
 ### 2. Fetch logs only
 
 No receipts and no block headers. Block hash and block timestamp come from the
 `eth_getLogs` rows. A log row without a block hash, timestamp, index or
 transaction hash is a processing failure attributed to its block, so it lands
 in `indexer_failures` and is retried; it is never skipped silently.
+
+*Amended 2026-12-29:* headers are also fetched to check hashes, never for log
+data: the finality reader and late confirmed batches compare an `eth_getLogs`
+answer with the node's block hash, and the reader can read a range by
+`blockHash` (ADR-025). The overlay and the expiry job already read block times
+from headers (ADR-022, ADR-023, amendments 2026-12-14).
 
 ### 3. Grammar pinned in code, versioned by `(address, block)`
 

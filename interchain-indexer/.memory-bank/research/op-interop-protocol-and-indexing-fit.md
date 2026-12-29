@@ -355,6 +355,10 @@ docs still describe them.
     writes no ledger row (only `expiry_deadline` is kept); `relayable` is
     never stored; a reindex rebuilds confirmed rows only; and a replay applies
     the current fold, not the rules that were in force at the time.
+    *Update 2026-12-29:* the finality reader can also move a row
+    `confirmed → retracted` and `retracted → confirmed` (ADR-025). Only the
+    last retraction time is kept, so such a timeline can no longer be rebuilt
+    in full.
   - `anvil_reorg` mines its replacement blocks with a single timestamp, so a
     stand built on it cannot show an `init_timestamp` change.
   - Supersim has no op-node, batcher, derivation or supernode: its `safe` is
@@ -468,6 +472,7 @@ docs still describe them.
       deeper than the sequencer conf depth (`sequencer.l1-confs`, default 4),
       because their L1 origins have to change. A shallower reorg re-includes
       the batches, and the same blocks are derived again.
+    - *Update 2026-12-29:* closed by ADR-025 for blocks above `finalized`.
 - **[V] Update 2026-12-01:** `sepolia-devnet-2` (420130015), `-3`
   (420130018) and `-6` (420130021) activated Lagoon at the same time (blocks
   6259153, 4705993, 1114123), but they were not migrated into an interop set.
@@ -1017,6 +1022,7 @@ never expire; messages to non-member chains stay pending forever.
   replaced blocks stay. A leg re-included below the realtime cursor is never
   read. On the op-supernode devnet this left a false `completed`, counted in
   stats. Nothing logs it, and a restart does not change it (ADR-018).
+  *Update 2026-12-29:* closed by ADR-025 for blocks above `finalized`.
 - **Late events without a row.** `MessageExpired` or `RefundETH` for a message
   not indexed (before the scan floor) must not create phantom messages; same
   rule as ADR-015.

@@ -163,7 +163,7 @@ re-scanned. Together, `catchup_min_cursor` and `catchup_max_cursor` delimit the
 | `catchup_min_cursor` | lowest block not yet scanned | **up by progress, down by config** | `GREATEST` on the scan path; assignment on the startup reconciliation |
 | `catchup_max_cursor` | highest block not yet scanned | only falls | `LEAST` |
 | `realtime_cursor` | next block the forward scan will request | only rises | `GREATEST` |
-| `finality_cursor` | intended confirmed-block boundary | — | unused |
+| `finality_cursor` | next block the OP finality reader reads; `0` = never seeded | only rises | `GREATEST`, its own `UPDATE`; `0` and unused for the other indexers |
 
 Consequences worth internalizing:
 
@@ -211,9 +211,11 @@ literal `catchup_max_cursor < catchup_min_cursor` is wrong for a row written
 before seeding existed (`min = 0`, `max = start_block - 1`), which it would
 report as unfinished forever.
 
-`finality_cursor` remains *dormant, not dead* — written as `0` and read nowhere,
-but that one has no implementation behind it at all — there is no
-confirmation-depth or reorg logic (see
+*Update 2026-12-29:* `finality_cursor` is used by OP interop only (ADR-025). The
+finality reader raises it with its own `UPDATE`
+(`InterchainDatabase::raise_finality_cursor`); no other checkpoint write
+touches it on conflict. For the other indexers it remains *dormant*: written as
+`0`, read nowhere, with no confirmation-depth or reorg logic behind it (see
 `indexing-gaps-retries-and-checkpoint-safety.md`).
 
 #### 3. Buffer mutation via `alter()`
@@ -667,9 +669,9 @@ Update this note when:
 - `buffer.alter()` API or cold-tier restore behavior changes
 - maintenance transaction step ordering changes
 - cursor derivation logic (cold/hot classification, extend/bootstrap) changes
-- `catchup_min_cursor` or `finality_cursor` gains a real runtime writer or reader
-  (both are currently written as constant `0`; the cursor semantics table in
-  Layer 1 step 2 must then be updated to describe behaviour rather than intent)
+- `catchup_min_cursor` gains a real runtime writer or reader, or an indexer
+  other than OP interop starts to use `finality_cursor` (the cursor semantics
+  table in Layer 1 step 2 must then be updated)
 - catchup gains an upward scanning direction, making the two-ended unscanned
   interval real rather than latent
 - new post-commit hooks are added to the maintenance pipeline

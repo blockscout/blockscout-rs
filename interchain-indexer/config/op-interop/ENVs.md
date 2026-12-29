@@ -499,7 +499,11 @@ The two endpoints do not share a budget. A caught-up chain at the default
 ~60 overlay `eth_blockNumber`, ~60 pool health probes (`eth_blockNumber`,
 outside `max_rps`; see the gotcha "`max_rps` Does Not Cover The Pool's Health
 Probes"), one overlay `eth_getLogs` per new block (~30 on OP Sepolia, ~60 on
-Unichain Sepolia) and one realtime `eth_getLogs` per `safe` advance. That is
+Unichain Sepolia) and one realtime `eth_getLogs` per `safe` advance. The
+finality reader adds ~5 `eth_getBlockByNumber("finalized")` a minute, and per advance of
+`finalized` one `eth_getLogs` and at most one header request (more while it
+catches up, and one request pair per block if it has to re-read a range by
+hash). That is
 ~210 of OP Sepolia's 300 calls and ~60 of Unichain Sepolia's 100 `eth_getLogs`;
 a 12.75-hour stand run on these files drew no HTTP 429 on either chain. A
 catch-up adds up to 60 `eth_getLogs` a minute (one window per pull interval),
@@ -652,7 +656,7 @@ message stays `pending_finality`.
 
 The overlay also drives `expired`. At the head a message with no valid relay
 expires within seconds of its deadline (about one destination block plus two
-`PULL_INTERVAL_MS` ticks). The row is provisional until `safe` passes the
+`PULL_INTERVAL_MS` ticks). The row is provisional until `finalized` passes the
 deadline; a valid relay read meanwhile completes the message. The expiry job
 ticks every `PULL_INTERVAL_MS`; `EXPIRY_CHECK_INTERVAL_SECS` is its slow
 cadence (how often the confirmed frontier's block time is refreshed, and the
@@ -660,7 +664,8 @@ backoff after a failed step). `EXPIRY_WINDOW_SECS` is the protocol's expiry
 window: it schedules the job and sets the deadline of messages read afterwards.
 On Lagoon, whose tags have stalled for days, held provisional expiries
 accumulate in `pending_messages` (and in the
-`interchain_indexer_op_interop_expiry_held_items` gauge) until `safe` moves.
+`interchain_indexer_op_interop_expiry_held_items` gauge) until `finalized`
+moves.
 
 The confirmation tag is `safe` and is not configurable. Neither it nor the
 overlay is a setting any more: a leftover `CONFIRMATION_BLOCK_TAG` or

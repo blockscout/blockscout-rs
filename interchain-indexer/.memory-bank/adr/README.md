@@ -38,6 +38,7 @@ An ADR captures the context, decision, and consequences of an architectural choi
 | [022](./022-op-interop-optimistic-overlay-and-retraction.md) | OP Interop Optimistic Overlay: Provisional Legs, Confirmation By Ledger Key, Retraction By Sweep | Accepted | 2026-11-26 |
 | [023](./023-op-interop-expiry-is-a-terminal-status.md) | OP Interop Expiry Is A Terminal Status, Proven By The Destination Frontier | Accepted | 2026-12-02 |
 | [024](./024-bridge-indexer-lifecycle.md) | Bridge Indexer Lifecycle: Supervisor, Fence, Stop, Start And Wipe | Accepted | 2026-12-23 |
+| [025](./025-op-interop-settles-at-finalized.md) | OP Interop Settles At `finalized`: Status At `safe`, A Final Re-Read, And Retraction Of Confirmed Legs | Accepted | 2026-12-29 |
 
 ## Creating a New ADR
 

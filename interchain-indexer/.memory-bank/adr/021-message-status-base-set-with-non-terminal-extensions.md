@@ -46,6 +46,10 @@
 
    *Amended 2026-12-14:* one exception: OP interop `expired` may be stored
    provisionally (decision 10, same date).
+
+   *Amended 2026-12-29:* OP interop `completed` is terminal before it is final.
+   It is stored when both legs are confirmed at `safe`, and until it settles at
+   `finalized` it may move back (ADR-025).
 4. **`is_final` implies a terminal status**, not the converse. Maintenance
    (`classify_item`) evicts an entry as finalized only when it is final
    **and** terminal. (xDai's reconciliation channels, ADR-014 / ADR-015,
@@ -74,6 +78,9 @@
    `replace_existing` predates this rule and stays as it is.
    *Amended 2026-11-26:* its first user is the OP guarded overwrite
    (`crosschain_messages_overwrite_unsettled`, ADR-022).
+   *Amended 2026-12-29:* the OP overwrite also rewrites an uncounted
+   `completed` whose `op_interop.final` marker is `false`. A counted row is
+   still refused (ADR-025).
 10. **Terminal is relative to the indexer's confirmation boundary.** An
     indexer stores a terminal status only for data it treats as final (for
     OP interop: every leg at or below the confirmation tag, ADR-018). A
@@ -100,6 +107,12 @@
       destination's confirmed frontier passes the deadline.
     - A confirmed relay read meanwhile completes the message.
     - It is the only terminal status stored ahead of the boundary.
+
+    *Amended 2026-12-29:* closed for OP interop above `finalized` (ADR-025). An
+    OP interop message settles only when both legs are final, so a reorg of
+    confirmed blocks is corrected before the message is counted. No guard was
+    relaxed for settled or counted rows, and there is no stats subtraction.
+    `completed` is now stored ahead of the final boundary too.
 
 ### Enforcement
 
@@ -175,7 +188,8 @@ covered with no edit.
     catches;
   - frontend release ordering, which is discipline, not code;
   - a reorg below the confirmation boundary leaves a wrong `completed` row
-    and its stats in place (decision 10);
+    and its stats in place (decision 10). *Amended 2026-12-29:* for OP
+    interop, only below `finalized` (ADR-025);
   - a provisional OP interop `expired` (decision 10, *amended 2026-12-14*) can
     be shown as `expired` and then flip to `completed` (`expired → completed`)
     when a valid relay is read later, for up to one `safe` lag. The named cases
