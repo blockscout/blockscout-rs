@@ -99,8 +99,10 @@ service InterchainAdminService {
   // `GET /api/v1/status/indexers` is `wiping`; another dry run tells how it
   // ended, see `last_wipe`. The deletion is one transaction: when it fails,
   // nothing is deleted and the indexer goes on with the old data. A restart or
-  // shutdown of the service during the deletion abandons the wipe; request it
-  // again.
+  // shutdown of the service during the deletion normally abandons the wipe, but
+  // a commit that was already sent can still take effect. Look for the
+  // `operation_id` in `write_api_audit_log` before you request the wipe again: a
+  // row means that the data was deleted.
   //
   // Do not call it while more than one process of the service runs, for example
   // during a rollout.
