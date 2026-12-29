@@ -265,6 +265,14 @@ pub(super) async fn tick(ctx: &RunContext, chain_id: i64, state: &mut ReaderStat
         return TickOutcome::Idle;
     }
     let to = ready.min(from.saturating_add(state.window.max(1) - 1));
+    tracing::info!(
+        bridge_id,
+        chain_id,
+        from_block = from,
+        to_block = to,
+        size =? (to - from + 1),
+        "scanning FINALITY logs"
+    );
 
     match settle_range(ctx, chain, from, to).await {
         Ok(true) => {
