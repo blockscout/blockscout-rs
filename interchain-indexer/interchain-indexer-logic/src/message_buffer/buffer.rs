@@ -154,8 +154,10 @@ impl<T: Consolidate + Default> MessageBuffer<T> {
 
     /// Like `alter`, but records no block. For a mutation that is not an
     /// observation of a block at or below the confirmation tag (ADR-022): an
-    /// overlay leg. Never for confirmed data: an unrecorded block cannot hold
-    /// `realtime_cursor` back, so a lost hot entry would not be re-read.
+    /// overlay leg. Never for confirmed data, unless the caller persists the
+    /// entry itself before its own cursor moves (the OP finality reader,
+    /// ADR-025): an unrecorded block cannot hold `realtime_cursor` back, so a
+    /// lost hot entry would not be re-read.
     pub async fn alter_unrecorded(
         &self,
         key: Key,

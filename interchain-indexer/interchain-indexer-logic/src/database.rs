@@ -2947,6 +2947,49 @@ impl InterchainDatabase {
         Ok(result.rows_affected)
     }
 
+    /// Moves the finality reader's cursor (the next block it will read, ADR-025)
+    /// forward. It never moves back. A missing checkpoint row is an error: the
+    /// caller must not believe a cursor that is not stored.
+    pub async fn raise_finality_cursor(
+        &self,
+        bridge_id: i32,
+        chain_id: i64,
+        next_block: u64,
+    ) -> anyhow::Result<()> {
+        let next_block_i64 =
+            i64::try_from(next_block).context("next_block does not fit into i64")?;
+
+        let result = indexer_checkpoints::Entity::update_many()
+            .col_expr(
+                indexer_checkpoints::Column::FinalityCursor,
+                Expr::cust_with_values("GREATEST(finality_cursor, $1)", [next_block_i64]),
+            )
+            .col_expr(
+                indexer_checkpoints::Column::UpdatedAt,
+                Expr::current_timestamp().into(),
+            )
+            .filter(indexer_checkpoints::Column::BridgeId.eq(bridge_id))
+            .filter(indexer_checkpoints::Column::ChainId.eq(chain_id))
+            .exec(self.db.as_ref())
+            .await
+            .inspect_err(|e| {
+                tracing::error!(
+                    err = ?e,
+                    bridge_id,
+                    chain_id,
+                    next_block,
+                    "failed to raise the finality cursor in database"
+                )
+            })?;
+        anyhow::ensure!(
+            result.rows_affected == 1,
+            "no checkpoint row for bridge {bridge_id}, chain {chain_id}: \
+             the finality cursor was not stored"
+        );
+
+        Ok(())
+    }
+
     // INDEXER TABLE: indexer_failures
     //
     // `indexer_failures` stores a disjoint, non-adjacent set of failed block

@@ -203,8 +203,9 @@ pub struct OpInteropIdentifier {
 
 /// The journal state of an `op_interop_events` row and, from the overlay on,
 /// of a buffered message leg; rendered as a leg's `safety` in
-/// `extra.op_interop`. A state only moves away from `Provisional`:
-/// `Provisional -> Confirmed | Retracted`.
+/// `extra.op_interop`. Ingestion moves a state only away from `Provisional`
+/// (`Provisional -> Confirmed | Retracted`); the final re-read may also move
+/// `Confirmed -> Retracted` and `Retracted -> Confirmed` (ADR-025).
 ///
 /// `Confirmed` is the default: every row and leg stored before the overlay
 /// existed was read at or below the confirmation tag.
@@ -216,8 +217,7 @@ pub enum OpInteropEventState {
     /// Delivered by the confirmed stream of the log's own chain.
     #[default]
     Confirmed,
-    /// Provisional, and the confirmed stream passed its height without
-    /// delivering it: its block was replaced.
+    /// The canonical chain does not hold the log: its block was replaced.
     Retracted,
 }
 

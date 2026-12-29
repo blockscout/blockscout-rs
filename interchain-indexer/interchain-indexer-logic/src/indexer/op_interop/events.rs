@@ -47,9 +47,10 @@ use super::{
 pub(super) enum TxAction {
     Send(SourceLeg),
     Relay(DestinationLeg),
-    /// An on-chain `MessageExpired`; applied from confirmed reads only.
+    /// An on-chain `MessageExpired`; enters the entry only when its block is
+    /// final (ADR-025).
     Expire(ExpiryFact),
-    /// A `RefundETH`; applied from confirmed reads only.
+    /// A `RefundETH`; enters the entry only when its block is final.
     Refund(RefundFact),
 }
 
@@ -60,8 +61,8 @@ impl TxAction {
         match self {
             Self::Send(leg) => leg.state = state,
             Self::Relay(leg) => leg.state = state,
-            // A fact carries no state: the overlay never applies it, and the
-            // confirmed read is confirmed by definition.
+            // A fact carries no state: it enters an entry only from a final
+            // block.
             Self::Expire(_) | Self::Refund(_) => {}
         }
     }
@@ -83,16 +84,19 @@ impl TxAction {
 
 /// How a batch was read. `Confirmed`: at or below the confirmation tag
 /// (realtime, catch-up, retry, rescan). `Overlay`: above it (ADR-022).
+/// `Final`: at or below `finalized`, read again by the finality reader
+/// (ADR-025).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReadMode {
     Confirmed,
     Overlay,
+    Final,
 }
 
 impl ReadMode {
     pub(super) fn state(self) -> OpInteropEventState {
         match self {
-            Self::Confirmed => OpInteropEventState::Confirmed,
+            Self::Confirmed | Self::Final => OpInteropEventState::Confirmed,
             Self::Overlay => OpInteropEventState::Provisional,
         }
     }
@@ -572,12 +576,15 @@ pub(super) struct EventContext<'a> {
     pub(super) buffer: &'a Arc<MessageBuffer<Message>>,
     pub(super) expiry: &'a ExpiryQueue,
     pub(super) mode: ReadMode,
+    /// The final frontier of the scanned chain, loaded while
+    /// `confirmed_writes` is held.
+    pub(super) final_frontier: u64,
 }
 
 /// Phase 1 plus its reporting: plans the transaction and emits the metrics
 /// and logs of what it observed (in `Confirmed` mode only: the confirmed read
-/// reports every log once, the overlay would count each log twice). Touches
-/// neither the buffer nor the database.
+/// reports every log once; the overlay and the final read would count each log
+/// again). Touches neither the buffer nor the database.
 pub(super) fn plan_and_report(ctx: &EventContext<'_>, logs: &[&Log]) -> Result<TxPlan> {
     let plan = plan_transaction(ctx.registry, ctx.configured_chains, ctx.chain_id, logs)?;
     let tx_hash = logs.first().and_then(|log| log.transaction_hash);
@@ -633,11 +640,23 @@ pub(super) async fn apply_actions(
 
 async fn apply_action(ctx: &EventContext<'_>, action: TxAction) -> Result<()> {
     // A terminal status must never come from a block that can still be
-    // replaced (ADR-021 decision 10): the overlay writes the provisional
-    // ledger row of a fact and nothing else.
-    if matches!(action, TxAction::Expire(_) | TxAction::Refund(_)) && ctx.mode == ReadMode::Overlay
-    {
-        return Ok(());
+    // replaced (ADR-021 decision 10, ADR-025): a fact of a block above the
+    // final frontier writes its ledger row and nothing else. The finality
+    // reader applies it.
+    let fact_block = match &action {
+        TxAction::Expire(fact) => Some(fact.log.block_number),
+        TxAction::Refund(fact) => Some(fact.log.block_number),
+        TxAction::Send(_) | TxAction::Relay(_) => None,
+    };
+    if let Some(block) = fact_block {
+        let applies = match ctx.mode {
+            ReadMode::Overlay => false,
+            ReadMode::Confirmed => block <= ctx.final_frontier,
+            ReadMode::Final => true,
+        };
+        if !applies {
+            return Ok(());
+        }
     }
     let (message_hash, log) = match &action {
         TxAction::Send(leg) => (leg.message_hash, leg.log.clone()),
@@ -658,14 +677,17 @@ async fn apply_action(ctx: &EventContext<'_>, action: TxAction) -> Result<()> {
         });
     };
     // Only a confirmed observation records its block: an overlay block must
-    // never hold `realtime_cursor` (ADR-022).
+    // never hold `realtime_cursor` (ADR-022), and the finality reader has its
+    // own cursor and persists the entries itself before it moves.
     let altered = match ctx.mode {
         ReadMode::Confirmed => {
             ctx.expiry
                 .alter(ctx.buffer, key, ctx.chain_id, log.block_number, mutator)
                 .await
         }
-        ReadMode::Overlay => ctx.expiry.alter_unrecorded(ctx.buffer, key, mutator).await,
+        ReadMode::Overlay | ReadMode::Final => {
+            ctx.expiry.alter_unrecorded(ctx.buffer, key, mutator).await
+        }
     };
     altered.map_err(|err| anyhow!(err)).with_context(|| {
         format!(

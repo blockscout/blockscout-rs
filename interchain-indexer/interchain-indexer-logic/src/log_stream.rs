@@ -86,6 +86,30 @@ pub(crate) async fn block_timestamp(
         .transpose()
 }
 
+/// The hash of block `number`, or `None` when the node has no such block.
+pub(crate) async fn block_hash(
+    provider: &DynProvider<Ethereum>,
+    number: u64,
+) -> anyhow::Result<Option<B256>> {
+    let block: Option<HeadBlock> = provider
+        .raw_request(
+            "eth_getBlockByNumber".into(),
+            (format!("{number:#x}"), false),
+        )
+        .await
+        .with_context(|| format!("failed to fetch block {number}"))?;
+    block
+        .map(|block| {
+            anyhow::ensure!(
+                block.number.to::<u64>() == number,
+                "node answered block {} for a request of block {number}",
+                block.number
+            );
+            Ok(block.hash)
+        })
+        .transpose()
+}
+
 /// Resolves the head block number for `tag`.
 ///
 /// - `Latest` is `eth_blockNumber`, the call every stream made before tags
@@ -561,7 +585,7 @@ pub(crate) async fn fetch_logs(
 /// The window after a successful request: double, up to `batch_size`. A
 /// forward stream walks the whole chain and a dense patch ends, so it widens
 /// again, unlike a retry session, whose range stays the failed one.
-fn widened_width(window: u64, batch_size: u64) -> u64 {
+pub(crate) fn widened_width(window: u64, batch_size: u64) -> u64 {
     window.saturating_mul(2).min(batch_size)
 }
 
@@ -708,8 +732,9 @@ fn safe_catchup_completion_realtime_cursor(
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::{
-        collections::{HashMap, VecDeque},
+        collections::{BTreeMap, HashMap, VecDeque},
         future,
+        ops::RangeInclusive,
         sync::{
             Arc, Mutex,
             atomic::{AtomicBool, AtomicU64, Ordering},
@@ -719,7 +744,7 @@ pub(crate) mod test_support {
 
     use alloy::{
         network::Ethereum,
-        primitives::B256,
+        primitives::{B256, U256},
         providers::{DynProvider, Provider, ProviderBuilder},
         rpc::{client::RpcClient, types::Log},
         transports::{TransportError, TransportErrorKind, TransportFut},
@@ -767,6 +792,18 @@ pub(crate) mod test_support {
         }
     }
 
+    /// The hash of a height that holds no logs.
+    pub(crate) fn filler_hash(number: u64) -> B256 {
+        B256::from(U256::from(number))
+    }
+
+    /// One block of the mock's canonical chain.
+    #[derive(Clone, Debug)]
+    struct MockBlock {
+        hash: B256,
+        logs: Vec<Log>,
+    }
+
     /// `eth_blockNumber` always answers `latest`. `eth_getBlockByNumber("latest")`
     /// answers the `latest` block, with a scripted or default timestamp, and
     /// does not touch the tagged-head queue. Any other tagged
@@ -775,6 +812,11 @@ pub(crate) mod test_support {
     /// (`with_logs`), front first; once it is empty, one dummy log per call,
     /// because a `LogStream` yields only non-empty batches unless it is built with
     /// `yield_empty_realtime`.
+    ///
+    /// A canonical chain (`set_blocks`) answers by-number headers with its
+    /// hashes, `eth_getLogs` by `blockHash` with the block's logs (never from
+    /// the script; an unknown hash is an error), and `eth_getLogs` over a range
+    /// with the range's logs once the script is empty.
     #[derive(Clone)]
     pub(crate) struct HeadMockService {
         latest: Arc<AtomicU64>,
@@ -788,6 +830,7 @@ pub(crate) mod test_support {
         block_error: Arc<AtomicBool>,
         /// `eth_getBlockByNumber("latest", false)` fails while set.
         latest_error: Arc<AtomicBool>,
+        chain: Arc<Mutex<BTreeMap<u64, MockBlock>>>,
         dense_blocks: Option<DenseBlocks>,
     }
 
@@ -811,8 +854,38 @@ pub(crate) mod test_support {
                 block_timestamps: Arc::new(Mutex::new(HashMap::new())),
                 block_error: Arc::new(AtomicBool::new(false)),
                 latest_error: Arc::new(AtomicBool::new(false)),
+                chain: Arc::new(Mutex::new(BTreeMap::new())),
                 dense_blocks: None,
             }
+        }
+
+        /// Replaces the heights of `range` of the canonical chain. A log goes
+        /// to the height it names and gives the block its hash; a height
+        /// without logs gets `filler_hash`. A second call over the same range
+        /// is a reorg.
+        pub(crate) fn set_blocks(&self, range: RangeInclusive<u64>, logs: Vec<Log>) {
+            let mut chain = self.chain.lock().expect("lock poisoned");
+            for number in range {
+                let logs: Vec<Log> = logs
+                    .iter()
+                    .filter(|log| log.block_number == Some(number))
+                    .cloned()
+                    .collect();
+                let hash = logs
+                    .first()
+                    .and_then(|log| log.block_hash)
+                    .unwrap_or_else(|| filler_hash(number));
+                assert!(
+                    logs.iter().all(|log| log.block_hash == Some(hash)),
+                    "logs of one height disagree on the block hash at {number}"
+                );
+                chain.insert(number, MockBlock { hash, logs });
+            }
+        }
+
+        /// Replaces the tagged-head queue.
+        pub(crate) fn set_tagged_head(&self, head: TaggedHead) {
+            *self.tagged_heads.lock().expect("lock poisoned") = vec![head].into();
         }
 
         /// `eth_getBlockByNumber("latest", false)` fails while `error` is set.
@@ -928,27 +1001,42 @@ pub(crate) mod test_support {
                                     u64::from_str_radix(block.trim_start_matches("0x"), 16).ok()
                                 })
                                 .unwrap_or_default();
-                            let timestamp = self
+                            let block = self
+                                .chain
+                                .lock()
+                                .expect("lock poisoned")
+                                .get(&number)
+                                .cloned();
+                            let scripted = self
                                 .block_timestamps
                                 .lock()
                                 .expect("lock poisoned")
                                 .get(&number)
                                 .copied();
+                            let header = (block.is_some() || scripted.is_some()).then(|| {
+                                let hash = block
+                                    .as_ref()
+                                    .map_or(B256::with_last_byte(1), |block| block.hash);
+                                let timestamp = scripted
+                                    .or_else(|| {
+                                        block
+                                            .as_ref()
+                                            .and_then(|block| block.logs.first())
+                                            .and_then(|log| log.block_timestamp)
+                                    })
+                                    .unwrap_or(number);
+                                json!({
+                                    "number": format!("{number:#x}"),
+                                    "hash": hash,
+                                    "timestamp": format!("{timestamp:#x}"),
+                                })
+                            });
                             if self.block_error.load(Ordering::SeqCst) {
                                 Err(TransportErrorKind::custom_str(
                                     "HeadMockService: scripted block error",
                                 ))
                             } else {
-                                Ok(json_response(
-                                    id,
-                                    &timestamp.map(|timestamp| {
-                                        json!({
-                                            "number": format!("{number:#x}"),
-                                            "hash": B256::with_last_byte(1),
-                                            "timestamp": format!("{timestamp:#x}"),
-                                        })
-                                    }),
-                                ))
+                                Ok(json_response(id, &header))
                             }
                         }
                         "eth_getBlockByNumber"
@@ -997,6 +1085,27 @@ pub(crate) mod test_support {
                                 "HeadMockService: scripted head error",
                             )),
                         },
+                        "eth_getLogs"
+                            if params.get(0).is_some_and(|f| f.get("blockHash").is_some()) =>
+                        {
+                            let hash: Option<B256> = params
+                                .get(0)
+                                .and_then(|filter| filter.get("blockHash"))
+                                .and_then(|hash| serde_json::from_value(hash.clone()).ok());
+                            let logs = self
+                                .chain
+                                .lock()
+                                .expect("lock poisoned")
+                                .values()
+                                .find(|block| Some(block.hash) == hash)
+                                .map(|block| block.logs.clone());
+                            match logs {
+                                Some(logs) => Ok(json_response(id, &logs)),
+                                None => Err(TransportErrorKind::custom_str(
+                                    "HeadMockService: unknown block hash",
+                                )),
+                            }
+                        }
                         "eth_getLogs" if self.exceeds_dense_cap(&params) => {
                             Err(TransportErrorKind::custom_str(
                                 "HeadMockService: query exceeds max results",
@@ -1015,13 +1124,20 @@ pub(crate) mod test_support {
                                     Err(TransportErrorKind::custom_str("unreachable"))
                                 }
                                 None => {
-                                    let log: Log = Log {
-                                        block_number: requested_range(&params)
-                                            .map(|(from, _)| from),
-                                        log_index: Some(0),
-                                        ..Default::default()
+                                    let chain = self.chain.lock().expect("lock poisoned");
+                                    let range = requested_range(&params);
+                                    let logs: Vec<Log> = match range {
+                                        Some((from, to)) if !chain.is_empty() => chain
+                                            .range(from..=to)
+                                            .flat_map(|(_, block)| block.logs.clone())
+                                            .collect(),
+                                        _ => vec![Log {
+                                            block_number: range.map(|(from, _)| from),
+                                            log_index: Some(0),
+                                            ..Default::default()
+                                        }],
                                     };
-                                    Ok(json_response(id, &vec![log]))
+                                    Ok(json_response(id, &logs))
                                 }
                             }
                         }
@@ -1068,9 +1184,75 @@ mod tests {
     use anyhow::Context;
 
     use super::{
-        test_support::{HeadMockService, LogsGate, ScriptedLogs, TaggedHead, requested_range},
+        test_support::{
+            HeadMockService, LogsGate, ScriptedLogs, TaggedHead, filler_hash, requested_range,
+        },
         *,
     };
+
+    #[tokio::test]
+    async fn test_head_mock_serves_its_canonical_chain() {
+        let mock = HeadMockService::new(100, vec![]);
+        let log = Log {
+            block_number: Some(11),
+            block_hash: Some(B256::repeat_byte(0xAB)),
+            block_timestamp: Some(77),
+            log_index: Some(0),
+            ..Default::default()
+        };
+        mock.set_blocks(10..=12, vec![log.clone()]);
+        let provider = mock.provider();
+
+        assert_eq!(
+            block_hash(&provider, 10).await.unwrap(),
+            Some(filler_hash(10))
+        );
+        assert_eq!(
+            block_hash(&provider, 11).await.unwrap(),
+            Some(B256::repeat_byte(0xAB))
+        );
+        assert_eq!(block_hash(&provider, 13).await.unwrap(), None);
+        assert_eq!(block_timestamp(&provider, 11).await.unwrap(), Some(77));
+        assert_eq!(block_timestamp(&provider, 12).await.unwrap(), Some(12));
+
+        let by_range = fetch_logs(provider.clone(), &Filter::new(), 10, 12)
+            .await
+            .unwrap();
+        assert_eq!(by_range, vec![log.clone()]);
+        let by_hash = provider
+            .get_logs(&Filter::new().at_block_hash(B256::repeat_byte(0xAB)))
+            .await
+            .unwrap();
+        assert_eq!(by_hash, vec![log]);
+        assert!(
+            provider
+                .get_logs(&Filter::new().at_block_hash(B256::repeat_byte(0xCD)))
+                .await
+                .is_err()
+        );
+
+        // A second call over the same range is a reorg.
+        mock.set_blocks(10..=12, vec![]);
+        assert_eq!(
+            block_hash(&provider, 11).await.unwrap(),
+            Some(filler_hash(11))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_block_hash_reads_the_minimal_block() {
+        let mock = HeadMockService::new(100, vec![]);
+        mock.set_block_timestamp(5, 1);
+        let provider = mock.provider();
+
+        assert_eq!(
+            block_hash(&provider, 5).await.unwrap(),
+            Some(B256::with_last_byte(1))
+        );
+        assert_eq!(block_hash(&provider, 6).await.unwrap(), None);
+        mock.set_block_error(true);
+        assert!(block_hash(&provider, 5).await.is_err());
+    }
 
     /// A stream that only does realtime work: catch-up starts below its own
     /// floor and finishes at once, without a database. The poll interval is a

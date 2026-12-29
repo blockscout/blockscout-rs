@@ -14,7 +14,8 @@ lazy_static! {
     /// `undelivered_message_exported`.
     ///
     /// Counted per processing attempt, so a retried or rescanned block counts
-    /// again. On one chain, `relayed_message` should grow together with
+    /// again. A log that only the finality reader saw is not counted. On one
+    /// chain, `relayed_message` should grow together with
     /// `raw_executions_total{origin="messenger"}`; a persistent gap means the
     /// inbox event changed shape.
     pub static ref OP_INTEROP_EVENTS_TOTAL: IntCounterVec = register_int_counter_vec!(
@@ -80,7 +81,8 @@ lazy_static! {
     /// Observations that contradict what the buffer already holds. `kind` is
     /// a closed set: `duplicate_leg` (a second **confirmed** log for a side
     /// that already holds a confirmed one; impossible on a canonical chain, both
-    /// are kept), `key_collision` (two message hashes under one 64-bit buffer
+    /// are kept; also counted after an L1 reorg, until the finality reader
+    /// retracts the orphan), `key_collision` (two message hashes under one 64-bit buffer
     /// key; the later leg is dropped) and `identifier_mismatch` (a relay has
     /// candidates but none points at the indexed source log; nothing is nested
     /// or linked; counted once per completing consolidation). Zero is the
@@ -110,6 +112,36 @@ lazy_static! {
         "interchain_indexer_op_interop_sweep_frontier",
         "OP interop confirmation sweep frontier per chain",
         &["bridge_id", "chain_id"],
+    )
+    .unwrap();
+
+    /// The finality reader's frontier per chain: every block at or below it was
+    /// read again at `finalized` and applied (ADR-025). A frontier that stands
+    /// still while the `finalized` head moves is the alert.
+    pub static ref OP_INTEROP_FINALITY_FRONTIER: IntGaugeVec = register_int_gauge_vec!(
+        "interchain_indexer_op_interop_finality_frontier",
+        "OP interop finality reader frontier per chain",
+        &["bridge_id", "chain_id"],
+    )
+    .unwrap();
+
+    /// Ledger rows the finality reader retracted because their log is not on
+    /// the final chain (ADR-025). `event_kind` is the ledger's closed set. Zero
+    /// is the expected value.
+    pub static ref OP_INTEROP_LEGS_ORPHANED_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "interchain_indexer_op_interop_legs_orphaned_total",
+        "OP interop confirmed ledger rows that are not on the final chain",
+        &["bridge_id", "chain_id", "event_kind"],
+    )
+    .unwrap();
+
+    /// Finality reader ticks that failed, by `stage`: `head` (the `finalized`
+    /// head), `fetch` (`eth_getLogs` and its hash check), `strict` (the read by
+    /// block hash), `compare`, `apply`, `settle`, `flush`, `retract`, `cursor`.
+    pub static ref OP_INTEROP_FINALITY_ERRORS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "interchain_indexer_op_interop_finality_errors_total",
+        "OP interop finality reader failures, by stage",
+        &["bridge_id", "chain_id", "stage"],
     )
     .unwrap();
 

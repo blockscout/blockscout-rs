@@ -171,7 +171,7 @@ pub(super) fn status_of_ledger(
             .filter_map(LegView::of_ledger)
             .collect()
     };
-    // Facts enter the entry from confirmed reads only: a provisional
+    // Facts enter the entry from final blocks only: a provisional
     // `message_expired` row proves nothing yet.
     let onchain = views("message_expired")
         .iter()

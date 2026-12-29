@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Blockscout
 
+use std::collections::HashSet;
+
 use alloy::{
     primitives::{Address, B256, Bytes, ChainId, U256, keccak256},
     sol_types::SolValue,
@@ -58,8 +60,9 @@ pub(crate) struct SourceLeg {
     #[serde(default)]
     pub(crate) expiry_deadline: Option<NaiveDateTime>,
     /// The leg's block is final and checked against the final chain (ADR-025).
-    /// Set by `Message::mark_final`, meaningful only with `Confirmed`. Absent
-    /// in payloads stored before ADR-025: they read as not final.
+    /// Set by `Message::mark_final` or `Message::settle_range`, meaningful only
+    /// with `Confirmed`. Absent in payloads stored before ADR-025: they read as
+    /// not final.
     #[serde(default)]
     pub(crate) finalized: bool,
 }
@@ -210,10 +213,12 @@ pub(crate) struct Message {
     /// one (the upgrade); never cleared.
     #[serde(default)]
     pub(crate) clock_expiry: Option<ClockExpiry>,
-    /// The on-chain `MessageExpired` of this message, from the confirmed read.
+    /// The on-chain `MessageExpired` of this message, from a read at or below
+    /// the final frontier.
     #[serde(default)]
     pub(crate) expired_onchain: Option<ExpiryFact>,
-    /// The `RefundETH` of this message, from the confirmed read.
+    /// The `RefundETH` of this message, from a read at or below the final
+    /// frontier.
     #[serde(default)]
     pub(crate) refund: Option<RefundFact>,
 }
@@ -269,7 +274,8 @@ pub(crate) enum LegOutcome {
     Added,
     /// A second confirmed log for a side that already holds a confirmed one.
     /// Impossible on a canonical chain (nonces are unique per source, the
-    /// messenger rejects a second relay). Added and reported.
+    /// messenger rejects a second relay). Also seen after an L1 reorg, until
+    /// the finality reader retracts the orphan. Added and reported.
     DuplicateLeg,
     /// A leg with another message hash under the same 64-bit key. Dropped.
     KeyCollision,
@@ -328,7 +334,8 @@ impl Leg for DestinationLeg {
 }
 
 /// The apply rule of one side. The state only moves forward: a provisional
-/// candidate takes the incoming state; confirmed and retracted never change.
+/// candidate takes the incoming state; confirmed and retracted never change
+/// here; only `Message::settle_range` moves them.
 fn apply_leg<L: Leg>(candidates: &mut Vec<L>, mut leg: L) -> LegOutcome {
     if let Some(held) = candidates
         .iter_mut()
@@ -427,7 +434,51 @@ fn mark_final_legs<L: Leg>(candidates: &mut [L], final_frontier: &impl Fn(ChainI
     changed
 }
 
+/// The final chain's verdict on one range of one chain (ADR-025).
+pub(super) struct FinalRange<'a> {
+    pub(super) chain_id: ChainId,
+    pub(super) from: u64,
+    pub(super) to: u64,
+    /// `(block_hash, log_index)` of every log of the range on the final chain.
+    pub(super) canonical: &'a HashSet<(B256, u64)>,
+}
+
+fn settle_legs<L: Leg>(candidates: &mut [L], range: &FinalRange<'_>) -> bool {
+    let mut changed = false;
+    for leg in candidates.iter_mut().filter(|leg| {
+        leg.log().chain_id == range.chain_id
+            && (range.from..=range.to).contains(&leg.log().block_number)
+    }) {
+        let (state, finalized) = if range
+            .canonical
+            .contains(&(leg.log().block_hash, leg.log().log_index))
+        {
+            (OpInteropEventState::Confirmed, true)
+        } else {
+            (OpInteropEventState::Retracted, false)
+        };
+        if leg.state() != state || leg.finalized() != finalized {
+            leg.set_state(state);
+            leg.set_finalized(finalized);
+            changed = true;
+        }
+    }
+    changed
+}
+
 impl Message {
+    /// Applies the final chain's verdict to every leg of `range.chain_id` with
+    /// a block in the range, from any state: a canonical log is `Confirmed` and
+    /// final, any other is `Retracted`. Facts and the clock fact are untouched.
+    /// One mutation of the whole entry, so a moved source is never seen as
+    /// `invalidated`. Unlike [`Self::retract`], it moves confirmed legs.
+    /// Returns whether anything changed.
+    pub(super) fn settle_range(&mut self, range: &FinalRange<'_>) -> bool {
+        let sources = settle_legs(&mut self.sources, range);
+        let destinations = settle_legs(&mut self.destinations, range);
+        sources || destinations
+    }
+
     /// The one rule of the final flag (ADR-025): a confirmed leg at or below the
     /// final frontier of its own chain is final. Returns whether a flag was set.
     /// Never clears one.
@@ -1257,6 +1308,53 @@ mod tests {
         assert!(!message.mark_final(frontiers(u64::MAX, u64::MAX)));
         assert!(!message.sources[0].finalized);
         assert!(!message.destinations[0].finalized);
+    }
+
+    #[test]
+    fn test_settle_range_verdicts() {
+        use OpInteropEventState::{Confirmed, Provisional, Retracted};
+
+        let canonical_log = log_of(&source_leg(MESSAGE_0_HASH, 1, 1));
+        let canonical = HashSet::from([canonical_log]);
+        // Blocks 100 + byte; the range is 100..=105 of the source chain.
+        let range = FinalRange {
+            chain_id: SOURCE_CHAIN_ID,
+            from: 100,
+            to: 105,
+            canonical: &canonical,
+        };
+
+        for state in [Provisional, Confirmed, Retracted] {
+            let mut message = Message {
+                sources: vec![
+                    not_final(with_state(source_leg(MESSAGE_0_HASH, 1, 1), state)),
+                    not_final(with_state(source_leg(MESSAGE_0_HASH, 2, 1), state)),
+                    // Outside the range.
+                    not_final(with_state(source_leg(MESSAGE_0_HASH, 9, 1), state)),
+                ],
+                // The other chain.
+                destinations: vec![not_final(DestinationLeg {
+                    state,
+                    ..destination_leg(MESSAGE_0_HASH, 3, 3)
+                })],
+                ..Default::default()
+            };
+
+            assert!(message.settle_range(&range), "from {state:?}");
+            let verdicts: Vec<_> = message
+                .sources
+                .iter()
+                .map(|leg| (leg.state, leg.finalized))
+                .collect();
+            assert_eq!(
+                verdicts,
+                vec![(Confirmed, true), (Retracted, false), (state, false)],
+                "from {state:?}"
+            );
+            assert_eq!(message.destinations[0].state, state);
+            assert!(!message.destinations[0].finalized);
+            assert!(!message.settle_range(&range), "nothing left to change");
+        }
     }
 
     #[test]

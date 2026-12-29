@@ -766,6 +766,8 @@ mod tests {
         let (_guard, db) = setup("op_overlay_loop_holds_reach_lock").await;
         let mock =
             HeadMockService::new(895_800, vec![]).with_logs(vec![ScriptedLogs::Logs(relay_logs())]);
+        // The confirmed batch below is checked against the node's block.
+        mock.set_blocks(895_701..=895_701, relay_logs());
         let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock).await;
         let mut state = OverlayState {
             next_from: Some(895_690),

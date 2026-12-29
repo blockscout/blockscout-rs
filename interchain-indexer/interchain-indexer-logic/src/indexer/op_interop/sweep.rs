@@ -11,8 +11,9 @@ use std::collections::HashMap;
 use alloy::primitives::B256;
 use anyhow::{Context, Result};
 
-use crate::message_buffer::{
-    Key, ProvisionalEvent, provisional_op_interop_events, retract_op_interop_events,
+use crate::{
+    message_buffer::{Key, LedgerEvent, provisional_op_interop_events, retract_op_interop_events},
+    protocol_metadata::OpInteropEventState,
 };
 
 use super::{
@@ -85,7 +86,7 @@ pub(super) async fn select(
     ctx: &RunContext,
     chain_id: i64,
     frontier: u64,
-) -> Result<Vec<ProvisionalEvent>> {
+) -> Result<Vec<LedgerEvent>> {
     let frontier = i64::try_from(frontier).context("sweep frontier does not fit i64")?;
     provisional_op_interop_events(
         ctx.db.db.as_ref(),
@@ -107,10 +108,7 @@ pub(super) async fn select(
 /// rows that carry a `message_id`, retracted and persisted by
 /// `alter_existing_durably`. Executing rows follow their relay (same block);
 /// raw rows have no entry. Returns the entries that existed.
-pub(super) async fn retract_in_buffer(
-    ctx: &RunContext,
-    rows: &[ProvisionalEvent],
-) -> Result<usize> {
+pub(super) async fn retract_in_buffer(ctx: &RunContext, rows: &[LedgerEvent]) -> Result<usize> {
     let bridge_id = i16::try_from(ctx.bridge_id).context("bridge_id out of range")?;
     let leg_kinds = [
         OpInteropEvent::SentMessage.as_str(),
@@ -157,18 +155,24 @@ pub(super) async fn retract_in_buffer(
 pub(super) async fn retract_in_ledger(
     ctx: &RunContext,
     chain_id: i64,
-    rows: &[ProvisionalEvent],
+    rows: &[LedgerEvent],
 ) -> Result<u64> {
     let keys: Vec<(Vec<u8>, i64)> = rows
         .iter()
         .map(|row| (row.block_hash.clone(), row.log_index))
         .collect();
-    retract_op_interop_events(ctx.db.db.as_ref(), ctx.bridge_id, chain_id, &keys)
-        .await
-        .with_context(|| {
-            format!(
-                "failed to retract provisional OP interop rows (bridge {}, chain {chain_id})",
-                ctx.bridge_id
-            )
-        })
+    retract_op_interop_events(
+        ctx.db.db.as_ref(),
+        ctx.bridge_id,
+        chain_id,
+        OpInteropEventState::Provisional,
+        &keys,
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "failed to retract provisional OP interop rows (bridge {}, chain {chain_id})",
+            ctx.bridge_id
+        )
+    })
 }

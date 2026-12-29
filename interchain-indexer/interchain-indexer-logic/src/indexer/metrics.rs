@@ -131,8 +131,10 @@ lazy_static! {
     // a stream that reads to `latest` has no series here.
 
     /// The last head block the realtime stream resolved for its tag, per
-    /// bridge and chain. `tag` is a closed set: `safe`, `finalized`. The
-    /// realtime cursor never exceeds this value.
+    /// bridge and chain. `tag` is a closed set: `safe`, `finalized`. For
+    /// `safe` the realtime cursor never exceeds this value. For `finalized` the
+    /// gauge is set by the OP finality reader, and the realtime cursor can
+    /// exceed it.
     pub static ref LOG_STREAM_HEAD_BLOCK: GaugeVec = register_gauge_vec!(
         "interchain_indexer_log_stream_head_block",
         "last head block resolved by a log stream that reads to a confirmed block tag",
