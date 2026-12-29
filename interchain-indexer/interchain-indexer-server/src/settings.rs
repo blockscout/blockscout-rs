@@ -222,6 +222,27 @@ impl Settings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApiSettings {
+    pub default_page_size: u32,
+    /// Non-zero by type: list handlers clamp `page_size` to `1..=max_page_size`,
+    /// and `clamp(1, 0)` panics, so a zero maximum fails at config load
+    /// instead of on every list request.
+    pub max_page_size: NonZeroU32,
+}
+
+const DEFAULT_MAX_PAGE_SIZE: NonZeroU32 = NonZeroU32::new(100).unwrap();
+
+impl Default for ApiSettings {
+    fn default() -> Self {
+        Self {
+            default_page_size: 50,
+            max_page_size: DEFAULT_MAX_PAGE_SIZE,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,26 +358,5 @@ mod tests {
             api.default_page_size,
             ApiSettings::default().default_page_size
         );
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct ApiSettings {
-    pub default_page_size: u32,
-    /// Non-zero by type: list handlers clamp `page_size` to `1..=max_page_size`,
-    /// and `clamp(1, 0)` panics, so a zero maximum fails at config load
-    /// instead of on every list request.
-    pub max_page_size: NonZeroU32,
-}
-
-const DEFAULT_MAX_PAGE_SIZE: NonZeroU32 = NonZeroU32::new(100).unwrap();
-
-impl Default for ApiSettings {
-    fn default() -> Self {
-        Self {
-            default_page_size: 50,
-            max_page_size: DEFAULT_MAX_PAGE_SIZE,
-        }
     }
 }
