@@ -215,9 +215,10 @@ itself, unless an operator stopped the bridge.
 
 ### If The Service Restarted
 
-`last_wipe` is lost on restart, and a restart during the deletion abandons the
-wipe. Starting a bridge ends every session that the old process left, so first
-check that the new process did that: the state of the bridge is not
+`last_wipe` is lost on restart. A restart during the deletion normally abandons
+the wipe, but a commit that was already sent can still take effect. Starting a
+bridge ends every session that the old process left, so first check that the new
+process did that: the state of the bridge is not
 `failed: database sessions of the indexer are still open`. Then read the audit
 log:
 
