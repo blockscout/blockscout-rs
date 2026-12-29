@@ -2,7 +2,8 @@ use std::{sync::Arc, time::Duration};
 
 use alloy::{network::Ethereum, providers::DynProvider, rpc::types::Filter};
 use anyhow::{Context, Result, bail};
-use futures::{StreamExt, stream::BoxStream};
+use futures::{StreamExt, stream, stream::BoxStream};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     InterchainDatabase,
@@ -21,6 +22,7 @@ pub(crate) async fn build_log_stream_for_chain(
     db: &InterchainDatabase,
     poll_interval: Duration,
     batch_size: u64,
+    stop: &CancellationToken,
 ) -> Result<BoxStream<'static, (i64, LogBatch)>> {
     build_log_stream_for_chain_with_head(
         provider,
@@ -34,6 +36,7 @@ pub(crate) async fn build_log_stream_for_chain(
         HeadBlockTag::Latest,
         false,
         None,
+        stop,
     )
     .await
 }
@@ -54,6 +57,7 @@ pub(crate) async fn build_log_stream_for_chain_with_head(
     head_tag: HeadBlockTag,
     yield_empty_realtime: bool,
     before_catchup_complete: Option<CatchupCompleteHook>,
+    stop: &CancellationToken,
 ) -> Result<BoxStream<'static, (i64, LogBatch)>> {
     let checkpoint = db.get_checkpoint(bridge_id as u64, chain_id as u64).await?;
 
@@ -71,14 +75,16 @@ pub(crate) async fn build_log_stream_for_chain_with_head(
 
         (realtime_cursor, catchup_cursor)
     } else {
-        let head_block = resolve_head_block(&provider, head_tag)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to fetch {} block for chain {chain_id}",
-                    head_tag.as_str()
-                )
-            })?;
+        let resolve = resolve_head_block(&provider, head_tag);
+        let Some(head_block) = stop.run_until_cancelled(resolve).await else {
+            return Ok(stream::empty().boxed());
+        };
+        let head_block = head_block.with_context(|| {
+            format!(
+                "failed to fetch {} block for chain {chain_id}",
+                head_tag.as_str()
+            )
+        })?;
         let Some(head_block) = head_block else {
             bail!("chain {chain_id} has no {} block yet", head_tag.as_str());
         };
@@ -123,6 +129,7 @@ pub(crate) async fn build_log_stream_for_chain_with_head(
         .head_tag(head_tag)
         .yield_empty_realtime(yield_empty_realtime)
         .maybe_before_catchup_complete(before_catchup_complete)
+        .stop(stop.clone())
         .db(Arc::new(db.clone()))
         .catchup()
         .realtime()
@@ -163,6 +170,7 @@ mod tests {
                     head_tag,
                     false,
                     None,
+                    &CancellationToken::new(),
                 )
                 .await
             }
@@ -176,6 +184,7 @@ mod tests {
                     db,
                     poll_interval,
                     100,
+                    &CancellationToken::new(),
                 )
                 .await
             }

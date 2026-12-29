@@ -8,21 +8,21 @@ use alloy::{
 };
 use anyhow::Error;
 use chrono::{NaiveDateTime, Utc};
+use futures::FutureExt;
 use std::{
     collections::HashMap,
     str::FromStr,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
-use tokio::{task::JoinHandle, time::sleep};
+use tokio::time::sleep;
 use tonic::async_trait;
 use tracing::{info, warn};
 
 use crate::{
-    CrosschainIndexerState, CrosschainIndexerStatus, InterchainDatabase,
+    CrosschainIndexerStatus, InstanceLifecycle, InstanceTasks, InterchainDatabase,
     example::settings::ExampleIndexerSettings, indexer::crosschain_indexer::CrosschainIndexer,
 };
 
@@ -34,12 +34,7 @@ pub struct ExampleIndexer {
     providers: HashMap<u64, DynProvider<Ethereum>>,
     // Indexer-specific settings
     settings: ExampleIndexerSettings,
-    // Flag to control the indexing loop
-    is_running: Arc<AtomicBool>,
-    /// Handle to the indexing task for graceful shutdown
-    indexing_handle: parking_lot::RwLock<Option<JoinHandle<()>>>,
-
-    status: parking_lot::RwLock<CrosschainIndexerState>,
+    lifecycle: InstanceLifecycle,
     init_timestamp: NaiveDateTime,
     fake_counter: Arc<AtomicU64>,
     fake_err_counter: Arc<AtomicU64>,
@@ -63,9 +58,7 @@ impl ExampleIndexer {
             bridge_id,
             providers,
             settings,
-            is_running: Arc::new(AtomicBool::new(false)),
-            indexing_handle: parking_lot::RwLock::new(None),
-            status: parking_lot::RwLock::new(CrosschainIndexerState::Idle),
+            lifecycle: InstanceLifecycle::new(bridge_id),
             init_timestamp: Utc::now().naive_utc(),
             fake_counter: Arc::new(AtomicU64::new(0)),
             fake_err_counter: Arc::new(AtomicU64::new(0)),
@@ -93,34 +86,23 @@ impl CrosschainIndexer for ExampleIndexer {
     }
 
     async fn start(&self) -> Result<(), Error> {
-        if self
-            .is_running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            warn!(bridge_id = self.bridge_id, "Indexer is already running");
-            return Ok(());
-        }
-
         info!(bridge_id = self.bridge_id, "Starting ExampleIndexer");
-
-        self.is_running.store(true, Ordering::Release);
 
         let db = self.db.clone();
         let bridge_id = self.bridge_id;
         let providers = self.providers.clone();
-        let is_running = self.is_running.clone();
         let fake_counter = self.fake_counter.clone();
         let fake_err_counter = self.fake_err_counter.clone();
 
         let fetch_interval = self.settings.fetch_interval;
+        let stop = self.lifecycle.stop_token();
+        let maintenance_stop = stop.clone();
 
-        // Spawn the indexing task
-        let handle = tokio::spawn(async move {
+        let indexing = async move {
             info!(bridge_id = bridge_id, "Indexing task started");
 
             // Main indexing loop
-            while is_running.load(Ordering::Acquire) {
+            while !stop.is_cancelled() {
                 match Self::indexing_loop_iteration(&db, bridge_id, &providers).await {
                     Ok(_) => {
                         // Successfully processed
@@ -138,52 +120,27 @@ impl CrosschainIndexer for ExampleIndexer {
                 }
 
                 // Wait before next iteration
-                sleep(fetch_interval).await;
+                stop.run_until_cancelled(sleep(fetch_interval)).await;
             }
 
             info!(bridge_id = bridge_id, "Indexing task stopped");
-        });
+            Ok(())
+        };
 
-        // Store the handle for later cleanup
-        *self.indexing_handle.write() = Some(handle);
-        *self.status.write() = CrosschainIndexerState::Running;
-
-        Ok(())
+        self.lifecycle.start(InstanceTasks {
+            indexing: indexing.boxed(),
+            maintenance: async move { maintenance_stop.cancelled().await }.boxed(),
+            drain: async { Ok(()) }.boxed(),
+        })
     }
 
-    async fn stop(&self) {
-        if !self.is_running.load(Ordering::Acquire) {
-            warn!(bridge_id = self.bridge_id, "Indexer is not running");
-            return;
-        }
-
-        info!(bridge_id = self.bridge_id, "Stopping ExampleIndexer");
-
-        // Signal the indexing loop to stop
-        self.is_running.store(false, Ordering::Release);
-
-        // add delay to ensure the indexing loop is stopped
-        sleep(Duration::from_secs(1)).await;
-
-        // Wait for the task to finish
-        if let Some(handle) = self.indexing_handle.write().take() {
-            // Note: In a real implementation, you might want to use a timeout here
-            // For now, we just abort the task if it doesn't finish quickly
-            handle.abort();
-        }
-
-        info!(bridge_id = self.bridge_id, "ExampleIndexer stopped");
-
-        *self.status.write() = CrosschainIndexerState::Idle;
-    }
-
-    fn get_state(&self) -> CrosschainIndexerState {
-        self.status.read().clone()
+    fn lifecycle(&self) -> &InstanceLifecycle {
+        &self.lifecycle
     }
 
     fn get_status(&self) -> CrosschainIndexerStatus {
         CrosschainIndexerStatus {
-            state: self.status.read().clone(),
+            state: self.lifecycle.state(),
             init_timestamp: self.init_timestamp,
             extra_info: HashMap::from([
                 ("foo".to_string(), serde_json::json!("bar")),

@@ -32,6 +32,24 @@
 - `interchain-indexer-logic/src/log_stream.rs`
   - reusable catchup/real-time log streaming primitive that indexers can build on
 
+## If You Need to Understand Stopping, Starting Or Wiping A Bridge
+
+- `.memory-bank/adr/024-bridge-indexer-lifecycle.md`
+  - the decisions; operation is in `runbooks/bridge-lifecycle.md`
+- `interchain-indexer-logic/src/indexer/lifecycle.rs`
+  - `InstanceLifecycle`: graceful and forced stop, drain, end of an instance
+- `interchain-indexer-server/src/supervisor/mod.rs` (`slot.rs`,
+  `instance_db.rs`)
+  - `BridgeSupervisor`, bridge states and locks, per-instance pool, the fence,
+    shutdown (`run_shutdown`)
+- `interchain-indexer-server/src/services/admin/lifecycle.rs` and `wipe.rs`
+  - Stop and Start; the wipe challenge and job
+- `interchain-indexer-logic/src/write_api.rs`
+  - `BRIDGE_DELETE_SET`, `BRIDGE_KEEP_SET`, `delete_bridge_rows`
+- `interchain-indexer-logic/src/log_stream.rs`,
+  `interchain-indexer-logic/src/indexer/range_driver.rs`
+  - how the stop token ends the streams and the run loop
+
 ## If You Need to Understand Indexing Concurrency, Throughput Or Why One Chain Is Slow
 
 - `.memory-bank/research/indexing-concurrency-model.md`

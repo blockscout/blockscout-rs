@@ -177,10 +177,6 @@ Small topics may keep some sections brief.
   buffer maintenance two ways (`stack depth limit exceeded` and `too many
   arguments for query`) depending on flushed-cohort size, why it differs from
   the documented bind-limit gotcha, and the intended fix
-- Follow-up: migrate Avalanche's inline cleanup guard / EVM log orchestration
-  onto `interchain-indexer-logic/src/indexer/cleanup_guard.rs` and
-  `interchain-indexer-logic/src/indexer/evm/`.
-  cross-reference
 - `service-write-api.md` — catalogue of options and trade-offs for a write API
   on this service (operator-first, extensible to automation): reachability,
   authentication, key management, authorization by caller class, contract

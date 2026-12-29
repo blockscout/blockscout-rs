@@ -380,13 +380,82 @@ incident this was found in.
 
 ---
 
-## Indexer Cleanup Guard Runs on Panic
+## A Panicked Indexer Is `failed` And Is Not Restarted
 
-**Symptom:** Indexer state shows "Idle" after a panic, but internal state may be inconsistent.
+**Symptom:** One bridge is `failed: … task panicked: …` and indexes nothing,
+while the service and the other bridges work.
 
-**Root cause:** `IndexerCleanupGuard` implements `Drop` to ensure state transitions even on panic.
+**Root cause:** The instance ends when its indexing task or maintenance loop
+ends. It is not drained (a batch may be half applied) and nothing restarts it.
 
-**Fix:** After a panic, the indexer may need a full restart. Check logs for the panic cause before restarting.
+**Fix:** Fix the cause and call `startBridge`. A process restart is needed only
+when the fix is a configuration change (`runbooks/bridge-lifecycle.md`).
+
+---
+
+## A Drain Needs Every Buffer Mutator Stopped At A Batch Boundary
+
+`MessageBuffer::drain` writes and removes every entry, so nothing holds the
+cursors back afterwards. `alter` takes no lock: the maintenance lock does not
+exclude it. Call `drain` only after all tasks that mutate the buffer ended
+normally at the stop token. After an abort, an error or a panic a drain would
+move the cursor past events that were never processed (ADR-024).
+
+---
+
+## The Connection Fence Does Not Work Behind A Transaction-Mode Pooler
+
+The fence ends the sessions of an indexer by `application_name`
+(`supervisor/instance_db.rs`). A transaction-mode pooler such as PgBouncer
+shares server sessions between clients, so the name does not identify them: the
+fence can report success while a statement is still on its way. Connect
+directly to Postgres.
+
+---
+
+## A Dropped `BEGIN` Leaves A Pooled Connection Inside A Transaction
+
+With sqlx 0.8, dropping a future while its `BEGIN` is in flight sends no
+rollback. The connection returns to the pool with a transaction open on the
+server. Later autocommit writes on it return `Ok`, hold their locks, and vanish
+when the connection closes. This is why every indexer instance has its own pool,
+and why that pool is never used again after the instance stopped. Do not move
+instances to the main pool.
+
+---
+
+## A `LogStream` Is Not Polled While Its Consumer Processes A Batch
+
+**Symptom:** A bridge indexes nothing more and logs nothing, its state is
+`running`. In `pg_stat_activity` one session of the bridge is `idle in
+transaction`, others wait for a `Lock`.
+
+**Root cause:** The stream merges catch-up and realtime. `RangeDriver` takes a
+batch of one half and does not poll the stream until the batch is done, so an
+`await` inside the other half stands still for that time. If that half holds a
+row lock or a pooled connection the batch needs, neither goes on. Postgres sees
+no deadlock: the holder is only idle.
+
+**Fix:** Work inside the stream that touches the database runs in a task of its
+own, as `complete_catchup` in `log_stream.rs` does. Do the same for a new write
+in either half.
+
+---
+
+## A New Indexer Instance Has Empty AMB/xDai Correlation Maps
+
+**Symptom:** After a stop and start, or a restart, some messages have missing
+validator confirmations or never reach `ReadyToClaim`.
+
+**Root cause:** The correlation state of AMB and xDai is kept in memory only, and
+a graceful stop drains the buffer, so no entry holds the cursor back for it.
+After such a stop the new instance does not read those blocks again. An abort loses less: the
+entries it leaves behind keep the cursor back, and part of the blocks is read again. The loss is
+largest during catch-up, when a signature is often read long before its message.
+
+**Fix:** Rescan the blocks that were read before the stop, on both chains in one request
+(`runbooks/block-range-rescan.md`). See also "xDai Gno→Eth `messageHash` Correlation State Is
+Process-Local".
 
 ---
 
@@ -1998,8 +2067,8 @@ box. Two sinks pick this text up and persist/serve it:
 - `range_driver.rs` builds `indexer_failures.reason` from `{:#}` of the
   processing error before calling `FailureLedger::record` — a **Postgres**
   column.
-- `avalanche/mod.rs` and `amb/indexer.rs` build
-  `CrosschainIndexerState::Failed(format!("{err:#}"))` — rendered into
+- `indexer/lifecycle.rs` builds `CrosschainIndexerState::Failed` from `{:#}` of
+  the error that ended an instance — rendered into
   `IndexerStatus.state` and returned by the **public** `GetFullStatus` /
   `GetStatusByIndexerName` endpoints.
 
@@ -3756,6 +3825,9 @@ that receives an overlay relay keeps its row `expired` while the entry is
 `pending_finality`.
 
 ## Catch-Up Completion Skips The Hot-Entry Cursor Barrier
+
+This window is closed for a graceful stop, whose drain writes every hot entry
+(ADR-024). It stays open for a crash, a forced stop and an instance that failed.
 
 A hot buffer entry holds the cursors at its blocks, so a restart re-reads
 anything only memory held. The catch-up completion write is the exception:

@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -15,23 +15,24 @@ use alloy::{
     rpc::types::{Filter, Log},
 };
 use anyhow::{Context, Result, ensure};
+use futures::FutureExt;
 use interchain_indexer_entity::{sea_orm_active_enums::TokenType, tokens};
 use sea_orm::ActiveValue;
-use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tonic::async_trait;
 
 use crate::{
-    CrosschainIndexer, CrosschainIndexerState, CrosschainIndexerStatus, InterchainDatabase,
-    MessageBufferSettings, StatsService,
+    CrosschainIndexer, CrosschainIndexerStatus, InstanceLifecycle, InstanceTasks,
+    InterchainDatabase, MessageBufferSettings, StatsService,
     indexer::{
         failure_ledger::{BlockRange, FailureLedger},
+        lifecycle::run_alongside,
         range_driver::{BatchError, RangeDriver, RangeProcessor},
         xdai::NATIVE_SENTINEL,
     },
     log_stream::{CatchupCompleteHook, LogBatch, ScanDirection},
     message_buffer::MessageBuffer,
     protocol_metadata::OpInteropEventState,
-    secret::redact_urls,
 };
 
 use super::{
@@ -77,15 +78,9 @@ pub struct OpInteropIndexer {
     configured_chains: Arc<HashSet<ChainId>>,
     settings: OpInteropIndexerSettings,
     buffer: Arc<MessageBuffer<Message>>,
-    /// Lives as long as the buffer, so a `stop()` / `start()` that keeps hot
-    /// entries keeps their expiry items.
     expiry: Arc<ExpiryQueue>,
-    buffer_handle: Arc<parking_lot::RwLock<Option<JoinHandle<()>>>>,
-    is_running: Arc<AtomicBool>,
-    indexing_handle: Arc<parking_lot::RwLock<Option<JoinHandle<()>>>>,
-    state: Arc<parking_lot::RwLock<CrosschainIndexerState>>,
     init_timestamp: chrono::NaiveDateTime,
-    error_count: Arc<AtomicU64>,
+    lifecycle: InstanceLifecycle,
 }
 
 /// Per-chain progress of the confirmed stream, shared with the overlay loop
@@ -206,6 +201,8 @@ pub(super) struct RunContext {
     pub(super) buffer: Arc<MessageBuffer<Message>>,
     pub(super) expiry: Arc<ExpiryQueue>,
     pub(super) progress: Arc<HashMap<i64, ChainProgress>>,
+    /// Cancelled by a graceful stop; the loops leave at their boundaries.
+    pub(super) stop: CancellationToken,
 }
 
 impl OpInteropIndexer {
@@ -284,12 +281,8 @@ impl OpInteropIndexer {
             settings: settings.clone(),
             buffer,
             expiry,
-            buffer_handle: Arc::new(parking_lot::RwLock::new(None)),
-            is_running: Arc::new(AtomicBool::new(false)),
-            indexing_handle: Arc::new(parking_lot::RwLock::new(None)),
-            state: Arc::new(parking_lot::RwLock::new(CrosschainIndexerState::Idle)),
             init_timestamp: chrono::Utc::now().naive_utc(),
-            error_count: Arc::new(AtomicU64::new(0)),
+            lifecycle: InstanceLifecycle::new(bridge_id),
         })
     }
 
@@ -303,6 +296,7 @@ impl OpInteropIndexer {
             settings: self.settings.clone(),
             buffer: self.buffer.clone(),
             expiry: self.expiry.clone(),
+            stop: self.lifecycle.stop_token(),
             progress: Arc::new(
                 self.chains
                     .iter()
@@ -336,9 +330,14 @@ impl OpInteropIndexer {
                 CONFIRMATION_TAG,
                 true,
                 Some(persist_hot_before_catchup_complete(&ctx.buffer)),
+                &ctx.stop,
             )
             .await?;
             streams.push((chain_id, stream));
+        }
+
+        if ctx.stop.is_cancelled() {
+            return Ok(());
         }
 
         // After every stream is built: building seeds a missing checkpoint.
@@ -361,16 +360,15 @@ impl OpInteropIndexer {
                 .map(|chain| overlay::run_chain(ctx.clone(), chain.chain_id)),
         );
         let expiry = expiry::run(ctx.clone());
-        let driver = RangeDriver::new(ctx, ledger, failure_retry_settings).run(streams);
-        tokio::select! {
-            result = driver => result,
-            // `run_chain` never returns; this arm only keeps the loops polled
-            // alongside the driver, and drops them with it.
-            _ = overlays => Ok(()),
-            // `expiry::run` never returns; this arm keeps it polled and drops
-            // it with the driver.
-            _ = expiry => Ok(()),
-        }
+        let stop = ctx.stop.clone();
+        let driver = RangeDriver::new(ctx, ledger, failure_retry_settings)
+            .with_stop_token(stop.clone())
+            .run(streams);
+        // The overlay loops and the expiry job return only at the stop.
+        let background = async {
+            tokio::join!(overlays, expiry);
+        };
+        run_alongside(driver, background, &stop).await
     }
 
     /// Makes no RPC call: everything comes from the log rows. It makes one
@@ -770,78 +768,22 @@ impl CrosschainIndexer for OpInteropIndexer {
     }
 
     async fn start(&self) -> Result<()> {
-        if self
-            .is_running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            tracing::debug!(
-                bridge_id = self.bridge_id,
-                "OP interop indexer already running"
-            );
-            return Ok(());
-        }
-
-        *self.state.write() = CrosschainIndexerState::Running;
-
         let chain_ids: Vec<i64> = self.chains.iter().map(|chain| chain.chain_id).collect();
         seed_native_tokens_into(&self.db, self.bridge_id, &chain_ids).await;
 
-        let buffer_handle = match self.buffer.clone().start().await {
-            Ok(handle) => handle,
-            Err(err) => {
-                self.is_running.store(false, Ordering::Release);
-                *self.state.write() = CrosschainIndexerState::Idle;
-                return Err(err);
-            }
-        };
-        *self.buffer_handle.write() = Some(buffer_handle);
-
-        let run_ctx = self.run_context();
-        let guard = crate::indexer::cleanup_guard::CleanupGuard {
-            is_running: self.is_running.clone(),
-            state: self.state.clone(),
-            buffer_handle: self.buffer_handle.clone(),
-            indexing_handle: self.indexing_handle.clone(),
-            bridge_id: self.bridge_id,
-        };
-        let state = self.state.clone();
-        let error_count = self.error_count.clone();
-        let bridge_id = self.bridge_id;
-        let is_running = self.is_running.clone();
-
-        let handle = tokio::spawn(async move {
-            let _guard = guard;
-
-            if !is_running.load(Ordering::Acquire) {
-                return;
-            }
-
-            if let Err(err) = Self::run(run_ctx).await {
-                error_count.fetch_add(1, Ordering::Relaxed);
-                let redacted = redact_urls(&format!("{err:#}"));
-                tracing::error!(err = %redacted, bridge_id, "OP interop indexer task stopped with error");
-                *state.write() = CrosschainIndexerState::Failed(redacted);
-            }
-        });
-
-        *self.indexing_handle.write() = Some(handle);
-        Ok(())
+        let stop = self.lifecycle.stop_token();
+        self.lifecycle.start(InstanceTasks {
+            indexing: Self::run(self.run_context()).boxed(),
+            maintenance: self.buffer.clone().maintenance_loop(stop).boxed(),
+            drain: {
+                let buffer = self.buffer.clone();
+                async move { buffer.drain().await }.boxed()
+            },
+        })
     }
 
-    async fn stop(&self) {
-        self.is_running.store(false, Ordering::Release);
-        if let Some(handle) = self.indexing_handle.write().take() {
-            handle.abort();
-        }
-        if let Some(handle) = self.buffer_handle.write().take() {
-            handle.abort();
-        }
-        *self.state.write() = CrosschainIndexerState::Idle;
-    }
-
-    fn get_state(&self) -> CrosschainIndexerState {
-        self.state.read().clone()
+    fn lifecycle(&self) -> &InstanceLifecycle {
+        &self.lifecycle
     }
 
     fn get_status(&self) -> CrosschainIndexerStatus {
@@ -865,7 +807,7 @@ impl CrosschainIndexer for OpInteropIndexer {
         ]);
 
         CrosschainIndexerStatus {
-            state: self.state.read().clone(),
+            state: self.lifecycle.state(),
             init_timestamp: self.init_timestamp,
             extra_info,
         }
@@ -937,7 +879,10 @@ pub(super) mod tests {
                 relay_logs, send_calls, sent_message_logs,
             },
         },
-        log_stream::{ScanDirection, test_support::HeadMockService},
+        log_stream::{
+            ScanDirection,
+            test_support::{HeadMockService, ScriptedLogs, TaggedHead},
+        },
         test_utils::init_db,
         write_api,
     };
@@ -1030,6 +975,7 @@ pub(super) mod tests {
             registry: Arc::new(OpInteropRegistry::from_chains(&chains).unwrap()),
             configured_chains: Arc::new(HashSet::from([SOURCE_CHAIN_ID, DESTINATION_CHAIN_ID])),
             chains,
+            stop: CancellationToken::new(),
             settings: OpInteropIndexerSettings::default(),
             buffer,
             expiry: Arc::new(
@@ -3816,5 +3762,62 @@ pub(super) mod tests {
             "the refund reaches the expired row"
         );
         assert!(!entry_is_buffered(&buffer), "evicted once written");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_stop_lets_a_batch_waiting_on_the_ledger_finish() {
+        let (_guard, db) = setup("op_stop_during_a_batch").await;
+        let buffer = new_buffer(&db, Duration::from_secs(60));
+        let mut ctx = run_context(&db, buffer.clone());
+        // One realtime range `[head, head]` per chain, and nothing to catch up
+        // or for the overlay to read above the head.
+        let head = SOURCE_BLOCK;
+        for (chain, logs) in ctx.chains.iter_mut().zip([send_batch(), vec![]]) {
+            chain.start_block = head;
+            chain.provider = HeadMockService::new(head, vec![TaggedHead::Block(head)])
+                .with_logs(vec![ScriptedLogs::Logs(logs)])
+                .provider();
+        }
+        let stop = ctx.stop.clone();
+
+        let lock = lock_ledger(&db).await;
+        let run = tokio::spawn(OpInteropIndexer::run(ctx.clone()));
+        // The sweep waits for the same lock; wait for the batch's own insert.
+        let batch_insert_waits = sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock' \
+             AND query ILIKE 'INSERT INTO \"op_interop_events\"%'",
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while db
+                .db
+                .query_one(batch_insert_waits.clone())
+                .await
+                .unwrap()
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the batch reaches the ledger lock");
+
+        stop.cancel();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!run.is_finished(), "the batch in progress is not cut");
+        lock.rollback().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("run returns after the batch")
+            .unwrap()
+            .unwrap();
+        assert!(!ledger_rows_of(&db, "sent_message").await.is_empty());
+        assert!(
+            buffer.contains_hot(&key_from_message_hash(&MESSAGE_0_ID_HASH, BRIDGE_ID).unwrap()),
+            "the batch's actions were applied"
+        );
     }
 }

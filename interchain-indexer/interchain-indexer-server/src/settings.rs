@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Blockscout
 
-use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf};
+use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf, time::Duration};
 
 use blockscout_service_launcher::{
     database::{DatabaseConnectSettings, DatabaseSettings},
@@ -35,6 +35,9 @@ pub struct Settings {
 
     #[serde(default)]
     pub buffer_settings: MessageBufferSettings,
+
+    #[serde(default)]
+    pub indexer_lifecycle: IndexerLifecycleSettings,
 
     #[serde(default)]
     pub example_indexer: ExampleIndexerSettings,
@@ -134,6 +137,39 @@ impl Default for StatsSettings {
     }
 }
 
+/// How indexer instances are stopped and what each one may take from the
+/// database.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct IndexerLifecycleSettings {
+    /// Budget of a graceful stop, after which the instance is stopped by force.
+    pub drain_timeout_secs: u64,
+    /// Budget of ending the database sessions of a stopped instance. At least 1.
+    pub fence_timeout_secs: u64,
+    /// Pool size of one bridge instance. At least 1.
+    pub db_max_connections_per_bridge: u32,
+}
+
+impl Default for IndexerLifecycleSettings {
+    fn default() -> Self {
+        Self {
+            drain_timeout_secs: 15,
+            fence_timeout_secs: 5,
+            db_max_connections_per_bridge: 4,
+        }
+    }
+}
+
+impl IndexerLifecycleSettings {
+    pub fn drain_timeout(&self) -> Duration {
+        Duration::from_secs(self.drain_timeout_secs)
+    }
+
+    pub fn fence_timeout(&self) -> Duration {
+        Duration::from_secs(self.fence_timeout_secs)
+    }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct WriteApiSettings {
@@ -161,6 +197,7 @@ impl Settings {
             clusters_config: None,
             token_info: TokenInfoServiceSettings::default(),
             chain_info: ChainInfoServiceSettings::default(),
+            indexer_lifecycle: Default::default(),
             example_indexer: Default::default(),
             avalanche_indexer: Default::default(),
             amb_indexer: Default::default(),
@@ -181,6 +218,27 @@ impl Settings {
             buffer_settings: Default::default(),
             stats: StatsSettings::default(),
             write_api: Default::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApiSettings {
+    pub default_page_size: u32,
+    /// Non-zero by type: list handlers clamp `page_size` to `1..=max_page_size`,
+    /// and `clamp(1, 0)` panics, so a zero maximum fails at config load
+    /// instead of on every list request.
+    pub max_page_size: NonZeroU32,
+}
+
+const DEFAULT_MAX_PAGE_SIZE: NonZeroU32 = NonZeroU32::new(100).unwrap();
+
+impl Default for ApiSettings {
+    fn default() -> Self {
+        Self {
+            default_page_size: 50,
+            max_page_size: DEFAULT_MAX_PAGE_SIZE,
         }
     }
 }
@@ -300,26 +358,5 @@ mod tests {
             api.default_page_size,
             ApiSettings::default().default_page_size
         );
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct ApiSettings {
-    pub default_page_size: u32,
-    /// Non-zero by type: list handlers clamp `page_size` to `1..=max_page_size`,
-    /// and `clamp(1, 0)` panics, so a zero maximum fails at config load
-    /// instead of on every list request.
-    pub max_page_size: NonZeroU32,
-}
-
-const DEFAULT_MAX_PAGE_SIZE: NonZeroU32 = NonZeroU32::new(100).unwrap();
-
-impl Default for ApiSettings {
-    fn default() -> Self {
-        Self {
-            default_page_size: 50,
-            max_page_size: DEFAULT_MAX_PAGE_SIZE,
-        }
     }
 }

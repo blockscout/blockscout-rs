@@ -246,13 +246,15 @@ Runtime Membership."
 
 ### 7. Indexer Construction and Late Validation
 
-`spawn_configured_indexers` loops through enabled bridges, matches on
-`bridge_type`, and constructs indexer instances. Semantic validation happens
-here:
+`BridgeSupervisor::launch` loops through enabled bridges and calls
+`build_indexer`, which matches on `bridge_type` and constructs the instance.
+Semantic validation happens here:
 
 - `AvalancheIndexer::new()` validates `home_chain_id` is in the configured
-  chains list (`mod.rs:136-151`). Failure is caught per-bridge — the indexer is
-  skipped, not the whole process.
+  chains list. A constructor error fails the startup. A bridge with no viable
+  chain, an unsupported `indexer_type` or an unimplemented bridge type is skipped
+  with a log message. An indexer that is built but fails to start leaves its
+  bridge `failed`.
 - `build_avalanche_chain_configs` validates contract addresses are 20 bytes and
   that providers exist for referenced chains.
 
