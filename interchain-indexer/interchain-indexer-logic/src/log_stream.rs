@@ -883,6 +883,13 @@ pub(crate) mod test_support {
             }
         }
 
+        /// Replaces the logs of one height and keeps its hash, whatever block
+        /// the logs name: a node that answers for another block.
+        pub(crate) fn set_logs_of_another_block(&self, number: u64, logs: Vec<Log>) {
+            let mut chain = self.chain.lock().expect("lock poisoned");
+            chain.get_mut(&number).expect("the height is set").logs = logs;
+        }
+
         /// Replaces the tagged-head queue.
         pub(crate) fn set_tagged_head(&self, head: TaggedHead) {
             *self.tagged_heads.lock().expect("lock poisoned") = vec![head].into();

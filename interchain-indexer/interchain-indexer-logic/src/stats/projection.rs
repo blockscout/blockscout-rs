@@ -86,7 +86,7 @@ pub(crate) fn finalized_message_stats_condition() -> Condition {
 /// [`message_countable_condition`] — confirmed (`status = completed`, any
 /// bridge, or `failed` on AMB) or its destination confirmation can never
 /// arrive (`dst_chain_id` unindexed for the message's bridge), and it is not an
-/// OP interop `completed` that has not settled (ADR-025).
+/// OP interop message whose legs are not final yet (ADR-025).
 /// Returns how many message rows were updated.
 pub async fn project_messages_batch(
     tx: &DatabaseTransaction,
@@ -1592,7 +1592,8 @@ fn deferral_reason(t: &crosschain_transfers::Model, indexed: &IndexedChains) -> 
 /// endpoint is known) **and** either it was already counted
 /// (`stats_processed > 0`, the repair path) or it is newly countable
 /// (`stats_processed = 0` and [`message_countable_condition`] holds: among
-/// others, it is not an OP interop `completed` that has not settled, ADR-025).
+/// others, it is not an OP interop message whose legs are not final yet,
+/// ADR-025).
 ///
 /// Newly countable rows go through the full counting path: asset resolution
 /// (a union, possibly merging two components — see [`merge_assets`]), edge

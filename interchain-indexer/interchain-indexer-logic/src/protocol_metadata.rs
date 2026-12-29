@@ -111,15 +111,17 @@ pub struct OpInterop {
     /// status stays `expired`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refund: Option<OpInteropRefund>,
-    /// `false` while a `completed` message can still move back (a leg is not
-    /// final), `true` once it settled (ADR-025). Written only with `completed`;
-    /// missing means settled. Internal: not rendered in `extra`.
+    /// `false` while the row must stay out of the stats (ADR-025): a
+    /// `completed` with a leg that is not final, or any other status whose send
+    /// is retracted or not final. `true` after that. Missing means `true`: a
+    /// row from before the marker. Internal: not rendered in `extra`.
     #[serde(default, rename = "final", skip_serializing_if = "Option::is_none")]
     pub settled: Option<bool>,
 }
 
-/// SQL over the stored row: an OP interop `completed` that has not settled
-/// (ADR-025). Never NULL: a row without the marker is settled.
+/// SQL over the stored row: an OP interop message whose legs are not final
+/// yet (the `false` marker, ADR-025). Never NULL: a row without the marker is
+/// settled.
 pub(crate) const OP_INTEROP_NOT_SETTLED_SQL: &str = "COALESCE(crosschain_messages.protocol_metadata @> '{\"op_interop\": {\"final\": false}}'::jsonb, false)";
 
 /// The `MessageExpired` log of the source chain.
@@ -203,9 +205,9 @@ pub struct OpInteropIdentifier {
 
 /// The journal state of an `op_interop_events` row and, from the overlay on,
 /// of a buffered message leg; rendered as a leg's `safety` in
-/// `extra.op_interop`. Ingestion moves a state only away from `Provisional`
-/// (`Provisional -> Confirmed | Retracted`); the final re-read may also move
-/// `Confirmed -> Retracted` and `Retracted -> Confirmed` (ADR-025).
+/// `extra.op_interop`. A confirmed read moves any state to `Confirmed`; the
+/// sweep moves `Provisional -> Retracted`; only the final re-read moves
+/// `Confirmed -> Retracted` (ADR-025).
 ///
 /// `Confirmed` is the default: every row and leg stored before the overlay
 /// existed was read at or below the confirmation tag.

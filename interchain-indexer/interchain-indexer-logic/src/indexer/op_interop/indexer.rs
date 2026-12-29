@@ -1352,6 +1352,7 @@ pub(super) mod tests {
                 "nonce": "0",
                 "expiry_deadline": EXPIRY_DEADLINE,
                 "source": source_metadata(),
+                "final": true,
             })
         );
 

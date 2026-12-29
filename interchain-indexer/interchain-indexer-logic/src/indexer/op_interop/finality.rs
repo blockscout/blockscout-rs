@@ -363,7 +363,8 @@ pub(super) async fn read_range(
 }
 
 /// The range block by block, each by its canonical hash. A node without the
-/// block answers an error, not an empty list.
+/// block answers an error, not an empty list; logs of another block are
+/// refused.
 pub(super) async fn read_range_strictly(
     ctx: &RunContext,
     chain: &OpInteropChainConfig,
@@ -383,6 +384,11 @@ pub(super) async fn read_range_strictly(
                 .get_logs(&filter.clone().at_block_hash(hash))
                 .await
                 .with_context(|| format!("failed to fetch the logs of block {number}"))?;
+            // A node that ignores `blockHash` answers for another block.
+            ensure!(
+                block_logs.iter().all(|log| log.block_hash == Some(hash)),
+                "the node answered the logs of another block for block {number} ({hash})"
+            );
             logs.extend(block_logs);
             hashes.insert(number, hash);
         }
@@ -637,6 +643,8 @@ fn count_error(ctx: &RunContext, chain_id: i64, stage: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use alloy::primitives::B256;
     use interchain_indexer_entity::{
         crosschain_messages, indexer_checkpoints, indexer_failures, op_interop_events,
@@ -647,7 +655,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        InterchainDatabase,
+        IndexedChains, InterchainDatabase, MessageBufferSettings, StatsService,
         indexer::{
             op_interop::{
                 indexer::{
@@ -681,7 +689,7 @@ mod tests {
 
     struct Stand {
         db: InterchainDatabase,
-        buffer: std::sync::Arc<MessageBuffer<Message>>,
+        buffer: Arc<MessageBuffer<Message>>,
         ctx: RunContext,
         source: HeadMockService,
         destination: HeadMockService,
@@ -1153,6 +1161,36 @@ mod tests {
             TickOutcome::Failed { stage: "strict" }
         );
         assert_eq!(snapshot(&stand).await, before);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_finality_strict_read_refuses_the_logs_of_another_block() {
+        let mut stand = stand("op_finality_strict_stray", vec![], relay_logs()).await;
+        confirm(&stand, SOURCE, send_batch()).await;
+        confirm(&stand, DESTINATION, relay_logs()).await;
+        settle_chain(&stand, DESTINATION).await;
+        let before = snapshot(&stand).await;
+        // The final chain does not hold the send. The range answer says so, the
+        // answer by block hash holds the orphan.
+        let node = stand
+            .source
+            .clone()
+            .with_logs(vec![ScriptedLogs::Logs(vec![])]);
+        node.set_logs_of_another_block(SEND_BLOCK, send_batch());
+        stand.set_mock(SOURCE, node.clone());
+
+        assert_eq!(
+            tick_once(&stand, SOURCE).await,
+            TickOutcome::Failed { stage: "strict" }
+        );
+        assert_eq!(snapshot(&stand).await, before);
+        assert_uncounted(&stand, MessageStatus::Completed).await;
+
+        // The node is repaired: the same range is read again.
+        node.set_blocks(SEND_BLOCK..=SEND_BLOCK, vec![]);
+        settle_chain(&stand, SOURCE).await;
+        assert_uncounted(&stand, MessageStatus::Invalidated).await;
     }
 
     /// The steps of a tick up to `last`, without the stop.
@@ -1907,5 +1945,86 @@ mod tests {
         settle_chain(&stand, DESTINATION).await;
 
         assert_uncounted(&stand, MessageStatus::Invalidated).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_finality_a_confirmed_read_revives_a_swept_leg_before_it_is_final() {
+        let mut stand = stand("op_finality_flip_back", send_batch(), relay_logs()).await;
+        // The overlay saw the send, the confirmed stream passed it on another
+        // fork, and the sweep retracted it.
+        feed_overlay(&stand.ctx, SOURCE, send_batch()).await;
+        stand.buffer.run().await.unwrap();
+        sweep::sweep(&stand.ctx, SOURCE, SEND_BLOCK).await.unwrap();
+        assert_uncounted(&stand, MessageStatus::Invalidated).await;
+        // The fork flips back and a restart reads the block again.
+        restart(&mut stand).await;
+        confirm(&stand, SOURCE, send_batch()).await;
+        confirm(&stand, DESTINATION, relay_logs()).await;
+
+        assert_uncounted(&stand, MessageStatus::Completed).await;
+        assert_eq!(
+            op_interop(&row(&stand).await)["source"]["safety"],
+            "confirmed"
+        );
+
+        settle_chain(&stand, SOURCE).await;
+        settle_chain(&stand, DESTINATION).await;
+        assert_settled(&stand).await;
+    }
+
+    /// The destination leaves the bridge's config while the send is confirmed
+    /// but not final. No relay can be observed any more, so the send counts on
+    /// its own (ADR-004), but only once it is final.
+    #[rstest::rstest]
+    #[case::kept(
+        "op_finality_unindexed_kept",
+        send_batch(),
+        MessageStatus::Initiated,
+        1
+    )]
+    #[case::orphaned("op_finality_unindexed_orphan", vec![], MessageStatus::Invalidated, 0)]
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_finality_a_send_to_an_unindexed_chain_counts_once_it_is_final(
+        #[case] name: &str,
+        #[case] final_logs: Vec<Log>,
+        #[case] status: MessageStatus,
+        #[case] counted: i16,
+    ) {
+        let mut stand = stand(name, final_logs, vec![]).await;
+        confirm(&stand, SOURCE, send_batch()).await;
+        stand.buffer.drain().await.unwrap();
+
+        // A restart without the destination, with `stats.backfill_on_start`.
+        let indexed = IndexedChains::from_pairs([(BRIDGE_ID, SOURCE)]);
+        stand.db.backfill_stats_until_idle(&indexed).await.unwrap();
+        assert_uncounted(&stand, MessageStatus::Initiated).await;
+        stand.buffer = MessageBuffer::new_with_stats(
+            Arc::new(StatsService::new(
+                Arc::new(stand.db.clone()),
+                None,
+                Default::default(),
+                indexed.clone(),
+            )),
+            MessageBufferSettings {
+                hot_ttl: Duration::from_secs(60),
+                maintenance_interval: Duration::from_secs(60),
+            },
+        );
+        let mut ctx = run_context(&stand.db, stand.buffer.clone());
+        ctx.chains = vec![stand.chain(SOURCE)];
+        ctx.configured_chains = Arc::new(HashSet::from([SOURCE as u64]));
+        assert!(seed(&ctx, &ctx.chains[0]).await.unwrap());
+        ctx.progress[&SOURCE].raise_frontier(head_of(SOURCE));
+        stand.ctx = ctx;
+
+        settle_chain(&stand, SOURCE).await;
+        stand.db.backfill_stats_until_idle(&indexed).await.unwrap();
+
+        let row = row(&stand).await;
+        assert_eq!(row.status, status);
+        assert_eq!(row.stats_processed, counted);
+        assert_eq!(transfers(&stand.db).await[0].stats_processed, counted);
     }
 }

@@ -290,8 +290,16 @@ impl Consolidate for Message {
             EthPayload::NotBridgeMessage | EthPayload::Unrecognized => Vec::new(),
         };
 
-        // The marker is written only with `completed`.
-        let settled = (status == MessageStatus::Completed).then_some(is_final);
+        // `false` keeps the row out of the stats: a `completed` that can still
+        // move back, and any other status while its send can. Written at every
+        // status, because the merge replaces a stored marker but never removes
+        // one.
+        let settled = match status {
+            MessageStatus::Completed => is_final,
+            _ => self.active_source().is_some_and(|source| {
+                source.state == OpInteropEventState::Confirmed && source.finalized
+            }),
+        };
 
         let message = crosschain_messages::ActiveModel {
             id: ActiveValue::Set(key.message_id),
@@ -843,7 +851,7 @@ fn metadata(
     executing: Option<&ExecutingLeg>,
     expired: Option<&ExpiryFact>,
     refund: Option<&RefundFact>,
-    settled: Option<bool>,
+    settled: bool,
 ) -> OpInterop {
     OpInterop {
         nonce: source.nonce.to_string(),
@@ -863,7 +871,7 @@ fn metadata(
         expiry_deadline: source.expiry_deadline.map(rfc3339_millis_z),
         message_expired: expired.map(message_expired_ref),
         refund: refund.map(refund_ref),
-        settled,
+        settled: Some(settled),
     }
 }
 
@@ -1065,7 +1073,8 @@ mod tests {
                         "block_hash": "0x8580247817bcfdd8f258ebd2f9a73aeddb4b87953114a723da65206fa002c8b5",
                         "log_index": 1,
                         "safety": "confirmed"
-                    }
+                    },
+                    "final": true
                 }
             })
         );
@@ -1743,13 +1752,17 @@ mod tests {
     }
 
     #[test]
-    fn test_consolidate_writes_the_marker_only_with_completed() {
+    fn test_consolidate_marks_a_message_final_with_its_send() {
         let marker = |message: &Message| {
             let consolidated = consolidated(message);
             (
                 value(&consolidated.message.status),
-                op_interop_of(&consolidated).get("final").cloned(),
+                op_interop_of(&consolidated)["final"].as_bool(),
             )
+        };
+        let not_final = SourceLeg {
+            finalized: false,
+            ..fixture_source()
         };
         let entry = |sources, destinations| Message {
             sources,
@@ -1757,33 +1770,45 @@ mod tests {
             ..Default::default()
         };
 
-        for (message, status) in [
+        for (message, status, settled) in [
+            (
+                entry(vec![fixture_source_in(P)], vec![]),
+                MessageStatus::Initiated,
+                false,
+            ),
+            (
+                entry(vec![not_final.clone()], vec![]),
+                MessageStatus::Initiated,
+                false,
+            ),
             (
                 entry(vec![fixture_source()], vec![]),
                 MessageStatus::Initiated,
+                true,
             ),
             (
-                entry(vec![fixture_source()], vec![relay_in(P, 0x7E)]),
+                entry(vec![not_final], vec![relay_in(P, 0x7E)]),
                 MessageStatus::PendingFinality,
+                false,
             ),
             (
                 entry(vec![fixture_source_in(R)], vec![]),
                 MessageStatus::Invalidated,
+                false,
             ),
             (
                 expiring(OpInteropEventState::Confirmed, 1_000_001),
                 MessageStatus::Expired,
+                true,
+            ),
+            (
+                entry(vec![fixture_source()], vec![fixture_destination()]),
+                MessageStatus::Completed,
+                true,
             ),
         ] {
-            assert_eq!(marker(&message), (status, None));
+            assert_eq!(marker(&message), (status, Some(settled)));
         }
-        assert_eq!(
-            marker(&entry(vec![fixture_source()], vec![fixture_destination()])),
-            (
-                MessageStatus::Completed,
-                Some(serde_json::Value::Bool(true))
-            )
-        );
     }
 
     #[test]

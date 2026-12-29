@@ -365,7 +365,8 @@ pub(crate) fn chain_unindexed_condition(
 
 /// Parent-message side of eligibility: the message is confirmed, or its
 /// destination confirmation can never arrive; and it is not an OP interop
-/// `completed` that has not settled (ADR-025).
+/// message whose legs are not final yet (ADR-025). That holds for both
+/// branches: a send to an unindexed chain counts once the send is final.
 pub(crate) fn message_countable_condition(indexed: &IndexedChains) -> Condition {
     Condition::all()
         .add(
