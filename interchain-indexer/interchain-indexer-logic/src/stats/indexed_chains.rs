@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::protocol_metadata::OP_INTEROP_NOT_SETTLED_SQL;
+use crate::protocol_metadata::op_interop_not_settled_sql;
 use interchain_indexer_entity::{crosschain_messages, crosschain_transfers};
 use sea_orm::{
     Condition,
@@ -384,7 +384,10 @@ pub(crate) fn message_countable_condition(indexed: &IndexedChains) -> Condition 
                     ),
                 )),
         )
-        .add(Expr::cust(format!("NOT {OP_INTEROP_NOT_SETTLED_SQL}")))
+        .add(Expr::cust(format!(
+            "NOT {}",
+            op_interop_not_settled_sql("crosschain_messages")
+        )))
 }
 
 /// Transfer side: every unknown token endpoint sits on a chain this bridge

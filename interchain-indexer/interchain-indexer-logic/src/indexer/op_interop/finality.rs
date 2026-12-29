@@ -20,7 +20,8 @@
 //! - **I3.** The cursor moves only after every log of the range is durable in
 //!   the buffer or in a settled row, the canonical rows are flushed, and the
 //!   ledger is corrected. A ledger row is never proof that its log was applied.
-//! - **I4.** A counted row (`stats_processed > 0`) is never moved back.
+//! - **I4.** A counted row (`stats_processed > 0`) is never moved back. So it is
+//!   counted, and later changed, only from legs that are all final.
 //!
 //! The order of a tick follows I3: the range is read; under the
 //! `confirmed_writes` write lock it is compared with the ledger (a missing row
@@ -2034,5 +2035,100 @@ mod tests {
         assert_eq!(row.status, status);
         assert_eq!(row.stats_processed, counted);
         assert_eq!(transfers(&stand.db).await[0].stats_processed, counted);
+    }
+
+    /// The stats backfill of a start without the destination in the config.
+    async fn backfill_without_destination(stand: &Stand) {
+        stand.buffer.drain().await.unwrap();
+        let indexed = IndexedChains::from_pairs([(BRIDGE_ID, SOURCE)]);
+        stand.db.backfill_stats_until_idle(&indexed).await.unwrap();
+    }
+
+    /// The send was counted while its destination was out of the config, then
+    /// the destination came back. A counted row cannot be moved back, so it
+    /// shows the relay only once the relay is final.
+    #[rstest::rstest]
+    #[case::relay_kept("op_finality_counted_relay_kept", relay_logs(), true)]
+    #[case::relay_dropped("op_finality_counted_relay_drop", vec![], false)]
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_finality_a_counted_send_takes_only_a_final_relay(
+        #[case] name: &str,
+        #[case] final_logs: Vec<Log>,
+        #[case] delivered: bool,
+    ) {
+        let mut stand = stand(name, send_batch(), final_logs).await;
+        confirm(&stand, SOURCE, send_batch()).await;
+        settle_chain(&stand, SOURCE).await;
+        backfill_without_destination(&stand).await;
+        let counted = row(&stand).await;
+        assert_eq!(counted.status, MessageStatus::Initiated);
+        assert_eq!(counted.stats_processed, 1);
+
+        restart(&mut stand).await;
+        confirm(&stand, DESTINATION, relay_logs()).await;
+        let at_safe = row(&stand).await;
+        assert_eq!(at_safe.status, MessageStatus::Initiated);
+        assert_eq!(at_safe.dst_tx_hash, None);
+        assert_eq!(op_interop(&at_safe)["final"], true);
+
+        settle_chain(&stand, DESTINATION).await;
+        if delivered {
+            assert!(row(&stand).await.dst_tx_hash.is_some());
+            assert_settled(&stand).await;
+        } else {
+            let row = row(&stand).await;
+            assert_eq!(row.status, MessageStatus::Initiated);
+            assert_eq!(row.dst_tx_hash, None);
+            assert_eq!(row.stats_processed, 1);
+            assert_eq!(
+                states_of(&stand.db, "relayed_message").await,
+                state_rows(&[(RELAY_BLOCK, "retracted")])
+            );
+        }
+    }
+
+    /// The relay was still provisional when the destination left the config:
+    /// the row shows it, so the row is not counted, and the sweep can take the
+    /// relay back once the destination returns.
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_finality_a_final_send_with_a_provisional_relay_is_not_counted() {
+        let mut stand = stand("op_finality_provisional_relay", send_batch(), vec![]).await;
+        confirm(&stand, SOURCE, send_batch()).await;
+        feed_overlay(&stand.ctx, DESTINATION, relay_logs()).await;
+        settle_chain(&stand, SOURCE).await;
+
+        backfill_without_destination(&stand).await;
+        assert_uncounted(&stand, MessageStatus::PendingFinality).await;
+
+        restart(&mut stand).await;
+        sweep::sweep(&stand.ctx, DESTINATION, RELAY_BLOCK)
+            .await
+            .unwrap();
+        assert_uncounted(&stand, MessageStatus::Initiated).await;
+        assert_eq!(row(&stand).await.dst_tx_hash, None);
+    }
+
+    /// A message counted before the upgrade, whose blocks are both read again
+    /// above the frontier: the new entry is not final, the counted row is.
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_finality_a_counted_message_read_again_is_not_marked_open() {
+        let stand = stand("op_finality_counted_again", send_batch(), relay_logs()).await;
+        confirm(&stand, SOURCE, send_batch()).await;
+        confirm(&stand, DESTINATION, relay_logs()).await;
+        settle_chain(&stand, SOURCE).await;
+        settle_chain(&stand, DESTINATION).await;
+        for chain_id in [SOURCE, DESTINATION] {
+            stand.ctx.progress[&chain_id].set_final_frontier(frontier_of(chain_id));
+        }
+
+        confirm(&stand, SOURCE, send_batch()).await;
+        confirm(&stand, DESTINATION, relay_logs()).await;
+
+        let row = row(&stand).await;
+        assert_eq!(op_interop(&row)["final"], true);
+        assert_eq!(row.stats_processed, 1);
     }
 }

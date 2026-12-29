@@ -73,16 +73,20 @@ The PRD's "relayed (final)" begins at cross-safe, so `completed` must stay at
    their confirmed rows, so it would never judge that leg. A row confirmed from
    a stale read is retracted by the reader.
 7. **The marker.** `protocol_metadata.op_interop.final` is written at every
-   status. With `completed` it is `false` until the message settles. With any
-   other status it is `false` until the send is confirmed and final, and stays
-   `false` for a retracted send. After that it is `true`, never absent: the
-   merge does not remove a key. A row without the marker is from before this
-   decision and counts as settled. It is not shown in `extra`.
+   status. It is `true` when every active leg is confirmed and final
+   (`lifecycle::settled`), so nothing the row shows can move back, and `false`
+   otherwise, also for a retracted send. It is never absent: the merge does not
+   remove a key. A row without the marker is from before this decision and
+   counts as settled. It is not shown in `extra`.
    - The guarded overwrite also rewrites a stored `completed` whose marker is
      `false`, if it is not counted (ADR-021 decision 10, ADR-022).
    - The stats gate refuses a row whose marker is `false`, in the ADR-004
      branch too: a send to a chain that left the bridge's config counts on its
-     own, but only once it is final, and never when it is `invalidated`.
+     own, but only once it is final, never when it is `invalidated`, and never
+     while the row shows a relay that can still be taken back.
+   - A counted row does not take a message whose marker is `false` (I4). This
+     matters when such a chain returns to the config: the counted send stays
+     `initiated` until the relay is final, instead of `completed` at `safe`.
 8. **Late facts.** `MessageExpired` and `RefundETH` enter an entry only from
    blocks at or below the final frontier. Above it they are ledger rows only,
    and the finality reader applies them.
@@ -100,7 +104,8 @@ The PRD's "relayed (final)" begins at cross-safe, so `completed` must stay at
     - **I3.** The cursor moves only after every log of the range is durable in
       the buffer or in a settled row, the canonical rows are flushed, and the
       ledger is corrected. A ledger row is never proof that its log was applied.
-    - **I4.** A counted row (`stats_processed > 0`) is never moved back.
+    - **I4.** A counted row (`stats_processed > 0`) is never moved back. So it
+      is counted, and later changed, only from legs that are all final.
 
 ### Enforcement
 
@@ -112,7 +117,8 @@ The PRD's "relayed (final)" begins at cross-safe, so `completed` must stay at
   `test_status_table_onchain_expiry`,
   `test_message_clock_expiry_is_stored_only_when_it_proves_expiry`,
   `test_consolidate_completed_with_a_non_final_leg_is_kept`,
-  `test_consolidate_marks_a_message_final_with_its_send`,
+  `test_consolidate_marks_a_message_final_with_its_active_legs`,
+  `test_settled_needs_every_active_leg_final`,
   `test_render_extra_holds_no_json_numbers`, `test_wrappers_flag_final_legs`,
   `test_queue_a_legacy_payload_below_the_frontier_becomes_final_when_touched`.
 - Storage and stats: `test_overwrite_sql_has_the_guard`,
@@ -150,7 +156,10 @@ The PRD's "relayed (final)" begins at cross-safe, so `completed` must stay at
   `test_finality_never_passes_the_sweep_frontier`,
   `test_finality_judges_a_confirmed_leg_whose_ledger_row_is_retracted`,
   `test_finality_a_confirmed_read_revives_a_swept_leg_before_it_is_final`,
-  `test_finality_a_send_to_an_unindexed_chain_counts_once_it_is_final`.
+  `test_finality_a_send_to_an_unindexed_chain_counts_once_it_is_final`,
+  `test_finality_a_counted_send_takes_only_a_final_relay`,
+  `test_finality_a_final_send_with_a_provisional_relay_is_not_counted`,
+  `test_finality_a_counted_message_read_again_is_not_marked_open`.
 - The step order (I3): `test_finality_a_failed_step_is_followed_by_no_later_one`,
   `test_finality_a_stop_after_the_verdict_finishes_the_range`.
 - The lock (I2):
@@ -198,6 +207,8 @@ The PRD's "relayed (final)" begins at cross-safe, so `completed` must stay at
 - `message_expired` and `refund` appear in `extra` about 20 minutes later.
 - A visible `completed → initiated`, `→ invalidated`, `→ pending_finality` or
   `→ expired`.
+- A message that shows a non-final relay when its destination leaves the config
+  is not counted until the destination returns.
 - Not closed:
   - messages settled and legs confirmed before the upgrade, at blocks the
     reader never reads;
@@ -227,5 +238,6 @@ The PRD's "relayed (final)" begins at cross-safe, so `completed` must stay at
 - `interchain-indexer-logic/src/indexer/op_interop/finality.rs`, `types.rs`,
   `indexer.rs`
 - `message_buffer/persistence.rs`: `crosschain_messages_overwrite_unsettled`,
+  `crosschain_messages_merge_unsettled_terminal`,
   `op_interop_events_on_conflict`
 - `stats/indexed_chains.rs`: `message_countable_condition`

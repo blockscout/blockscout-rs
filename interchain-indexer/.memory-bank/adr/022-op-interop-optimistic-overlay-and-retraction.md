@@ -77,6 +77,8 @@ The runtime (overlay loop, frontier, setting) is described below.
    *Amended 2026-12-29:* an entry is unsettled while any candidate is not both
    confirmed and final. The guarded overwrite also rewrites an uncounted
    `completed` that has not settled (ADR-025).
+   *Amended 2026-12-30:* the regular merge after the overwrite refuses a counted
+   row while a leg of the entry is not final (ADR-025, I4).
 7. **No block recorded.** Overlay and sweep mutations record no block
    (`alter_unrecorded`, `alter_existing_durably`), so `realtime_cursor` never
    passes the confirmed head.
@@ -111,8 +113,8 @@ The runtime (overlay loop, frontier, setting) is described below.
    not.
 
    *Amended 2026-12-29:* the gate refuses an OP interop `completed` that has
-   not settled, and any other row whose send is retracted or not final
-   (ADR-025).
+   not settled, and any other row that shows a leg that is not final or a
+   retracted send (ADR-025).
 
 ### Runtime
 

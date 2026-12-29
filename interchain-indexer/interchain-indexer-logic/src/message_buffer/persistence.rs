@@ -22,8 +22,8 @@ use crate::{
     bulk::{self, batched_upsert, run_in_chunks},
     message_buffer::cursor::{BridgeId, Cursor, CursorBlocksBuilder, Cursors},
     protocol_metadata::{
-        AdditionalExecution, MultipleExecutions, MultipleExecutionsProtocol,
-        OP_INTEROP_NOT_SETTLED_SQL, ProtocolMetadata, XDaiMultipleExecutions, rfc3339_millis_z,
+        AdditionalExecution, MultipleExecutions, MultipleExecutionsProtocol, ProtocolMetadata,
+        XDaiMultipleExecutions, op_interop_not_settled_sql, rfc3339_millis_z,
     },
     stats::metrics::STATS_TRANSFER_ASSET_LINKAGE_UNSET_TOTAL,
 };
@@ -310,6 +310,19 @@ fn amb_message_anomalies_on_conflict() -> OnConflict {
     OnConflict::new().do_nothing().to_owned()
 }
 
+/// [`crosschain_messages_on_conflict`] for an unsettled entry with a terminal
+/// status. A counted row takes it only when its legs are final: the overwrite
+/// could not move the row back if a reorg dropped one (ADR-025, I4). The
+/// entry stays in the buffer until then, so nothing is lost.
+fn crosschain_messages_merge_unsettled_terminal() -> OnConflict {
+    crosschain_messages_on_conflict()
+        .action_and_where(Expr::cust(format!(
+            "crosschain_messages.stats_processed = 0 OR NOT {not_settled}",
+            not_settled = op_interop_not_settled_sql("EXCLUDED"),
+        )))
+        .to_owned()
+}
+
 /// Conflict policy for an unsettled entry (ADR-022, ADR-021 decision 9):
 /// overwrite every mutable column with the entry's value, but only while the
 /// stored row is not counted (`stats_processed = 0`) and is either not
@@ -342,8 +355,9 @@ fn crosschain_messages_overwrite_unsettled() -> OnConflict {
         .action_and_where(Expr::cust(format!(
             "(crosschain_messages.status::text NOT IN ({terminal}) \
              OR (crosschain_messages.status::text = '{completed}' \
-             AND {OP_INTEROP_NOT_SETTLED_SQL})) \
+             AND {not_settled})) \
              AND crosschain_messages.stats_processed = 0",
+            not_settled = op_interop_not_settled_sql("crosschain_messages"),
             terminal = terminal_statuses_sql(),
             completed = MessageStatus::Completed.to_value(),
         )))
@@ -660,8 +674,9 @@ pub(super) async fn settled_op_interop_messages(
         "SELECT id FROM crosschain_messages \
          WHERE bridge_id = $1 AND id = ANY($2) \
          AND status::text = '{completed}' \
-         AND NOT {OP_INTEROP_NOT_SETTLED_SQL}",
+         AND NOT {not_settled}",
         completed = MessageStatus::Completed.to_value(),
+        not_settled = op_interop_not_settled_sql("crosschain_messages"),
     );
     let mut settled = HashSet::new();
     for chunk in ids.chunks(bulk::ROW_IN_KEY_CHUNK) {
@@ -829,7 +844,12 @@ pub(super) async fn flush_to_final_storage(
         )
         .cloned()
         .collect();
-    batched_upsert(tx, &unsettled_terminal, crosschain_messages_on_conflict()).await?;
+    batched_upsert(
+        tx,
+        &unsettled_terminal,
+        crosschain_messages_merge_unsettled_terminal(),
+    )
+    .await?;
     // Empty for every indexer but OP interop: `batched_upsert` issues no
     // statement for an empty slice.
     upsert_op_interop_events(tx, op_interop_events).await?;

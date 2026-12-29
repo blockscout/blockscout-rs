@@ -139,10 +139,9 @@ impl Consolidate for Message {
         let destination = lifecycle::shown(&relay_views).map(|index| &self.destinations[index]);
         let active_destination =
             lifecycle::active(&relay_views).map(|index| &self.destinations[index]);
+        let settled = lifecycle::settled(&source_views, &relay_views);
         let is_final = match status {
-            MessageStatus::Completed => [&source_views, &relay_views]
-                .iter()
-                .all(|views| lifecycle::active(views).is_some_and(|index| views[index].finalized)),
+            MessageStatus::Completed => settled,
             MessageStatus::Expired => self.expiry_is_final(),
             _ => false,
         };
@@ -290,17 +289,6 @@ impl Consolidate for Message {
             EthPayload::NotBridgeMessage | EthPayload::Unrecognized => Vec::new(),
         };
 
-        // `false` keeps the row out of the stats: a `completed` that can still
-        // move back, and any other status while its send can. Written at every
-        // status, because the merge replaces a stored marker but never removes
-        // one.
-        let settled = match status {
-            MessageStatus::Completed => is_final,
-            _ => self.active_source().is_some_and(|source| {
-                source.state == OpInteropEventState::Confirmed && source.finalized
-            }),
-        };
-
         let message = crosschain_messages::ActiveModel {
             id: ActiveValue::Set(key.message_id),
             bridge_id: ActiveValue::Set(key.bridge_id as i32),
@@ -333,6 +321,8 @@ impl Consolidate for Message {
                         executing,
                         self.expired_onchain.as_ref(),
                         self.refund.as_ref(),
+                        // Written at every status: the merge replaces a stored
+                        // marker but never removes one.
                         settled,
                     )),
                     ..Default::default()
@@ -1752,7 +1742,7 @@ mod tests {
     }
 
     #[test]
-    fn test_consolidate_marks_a_message_final_with_its_send() {
+    fn test_consolidate_marks_a_message_final_with_its_active_legs() {
         let marker = |message: &Message| {
             let consolidated = consolidated(message);
             (
@@ -1788,6 +1778,11 @@ mod tests {
             ),
             (
                 entry(vec![not_final], vec![relay_in(P, 0x7E)]),
+                MessageStatus::PendingFinality,
+                false,
+            ),
+            (
+                entry(vec![fixture_source()], vec![relay_in(P, 0x7E)]),
                 MessageStatus::PendingFinality,
                 false,
             ),

@@ -3660,10 +3660,8 @@ Be Rebuilt By A Reindex").
 Fixed 2026-12-29 (ADR-025) for blocks above `finalized`: the finality reader
 corrects the row about one `safe → finalized` gap later, before it is counted,
 with a WARN per orphan. A message settled before that release keeps its false
-`completed`. One counted before it can end with
-`protocol_metadata.op_interop.final = false` for good, when both its blocks are
-read again after the upgrade and one leg is then orphaned. It stays counted
-once; its row is refused by the overwrite and its buffer entry stays.
+`completed`. When both its blocks are read again after the upgrade and one leg
+is then orphaned, the counted row stays as it is and the new buffer entry stays.
 
 ## The External Stats Service Counts Provisional Relays And `invalidated` Rows
 
@@ -3917,12 +3915,19 @@ entry is held, hot and then in `pending_messages`. The finality reader marks the
 legs final; the next flush sets the marker to `true`, counts the message and
 evicts the entry. See ADR-025.
 
-Every other status carries the marker too: `false` until the send is final, and
-for good on an `invalidated` row. Write `true`, never drop the key: the metadata
-merge does not remove one, so a stale `false` would keep the row out of the
-stats forever. The case that needs it is a destination that leaves the bridge's
-config: such a send counts without a relay (ADR-004), but not before it is
-final.
+Every other status carries the marker too: `true` when every active leg is
+final, `false` before that and for good on an `invalidated` row. Write `true`,
+never drop the key: the metadata merge does not remove one, so a stale `false`
+would keep the row out of the stats forever.
+
+## An OP Interop Message Can Be Counted While It Is `initiated`
+
+This needs a destination that leaves the bridge's config: such a send counts
+without a relay (ADR-004), once it is final. If the destination returns, the
+counted row shows the relay only when the relay is final. Until then the message
+stays `initiated` at `safe`, although its buffer entry holds the relay. That is
+expected: a counted row cannot be moved back, so it takes final legs only
+(ADR-025, I4).
 
 ## A Block The Finality Reader Cannot Process Stops Settling For Its Chain
 

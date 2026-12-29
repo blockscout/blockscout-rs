@@ -159,6 +159,14 @@ pub(super) fn status(
     )
 }
 
+/// Every active candidate is confirmed and final: a reorg can take back nothing
+/// the row shows (ADR-025). `false` without an active source.
+pub(super) fn settled(sources: &[LegView], relays: &[LegView]) -> bool {
+    let is_final = |leg: &LegView| leg.state == OpInteropEventState::Confirmed && leg.finalized;
+    active(sources).is_some_and(|index| is_final(&sources[index]))
+        && active(relays).is_none_or(|index| is_final(&relays[index]))
+}
+
 /// Test oracle: `status` over the `sent_message` / `relayed_message` rows of
 /// one message; `onchain` is a confirmed `message_expired` row.
 #[cfg(test)]
@@ -380,6 +388,35 @@ mod tests {
             onchain: true,
         };
         assert_eq!(status(&source(C), &[], both), Some(MessageStatus::Expired));
+    }
+
+    #[test]
+    fn test_settled_needs_every_active_leg_final() {
+        let s = |state| vec![view(state, 10, 1, 1)];
+        let open = |state| {
+            vec![LegView {
+                finalized: false,
+                ..view(state, 10, 1, 1)
+            }]
+        };
+        for (sources, relays, expected) in [
+            (vec![], s(C), false),
+            (s(R), vec![], false),
+            (s(P), vec![], false),
+            (open(C), vec![], false),
+            (s(C), vec![], true),
+            (s(C), s(R), true),
+            (s(C), s(P), false),
+            (s(C), open(C), false),
+            (open(C), s(C), false),
+            (s(C), s(C), true),
+        ] {
+            assert_eq!(
+                settled(&sources, &relays),
+                expected,
+                "{sources:?} {relays:?}"
+            );
+        }
     }
 
     #[test]

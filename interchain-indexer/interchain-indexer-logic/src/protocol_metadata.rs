@@ -111,18 +111,24 @@ pub struct OpInterop {
     /// status stays `expired`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refund: Option<OpInteropRefund>,
-    /// `false` while the row must stay out of the stats (ADR-025): a
-    /// `completed` with a leg that is not final, or any other status whose send
-    /// is retracted or not final. `true` after that. Missing means `true`: a
-    /// row from before the marker. Internal: not rendered in `extra`.
+    /// `true` when every active leg of the message is final, so nothing the row
+    /// shows can move back; `false` before that, and for a retracted send
+    /// (ADR-025). A row with `false` is not counted, and a counted row does not
+    /// take one. Missing means `true`: a row from before the marker. Internal:
+    /// not rendered in `extra`.
     #[serde(default, rename = "final", skip_serializing_if = "Option::is_none")]
     pub settled: Option<bool>,
 }
 
-/// SQL over the stored row: an OP interop message whose legs are not final
-/// yet (the `false` marker, ADR-025). Never NULL: a row without the marker is
-/// settled.
-pub(crate) const OP_INTEROP_NOT_SETTLED_SQL: &str = "COALESCE(crosschain_messages.protocol_metadata @> '{\"op_interop\": {\"final\": false}}'::jsonb, false)";
+/// SQL over the `crosschain_messages` row `row` (the table name, or `EXCLUDED`
+/// in an upsert): an OP interop message whose legs are not final yet (the
+/// `false` marker, ADR-025). Never NULL: a row without the marker is settled.
+pub(crate) fn op_interop_not_settled_sql(row: &str) -> String {
+    format!(
+        "COALESCE({row}.protocol_metadata @> \
+         '{{\"op_interop\": {{\"final\": false}}}}'::jsonb, false)"
+    )
+}
 
 /// The `MessageExpired` log of the source chain.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
