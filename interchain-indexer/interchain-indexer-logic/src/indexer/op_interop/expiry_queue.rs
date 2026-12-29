@@ -30,7 +30,8 @@ use super::{
 
 /// Which ordered set an item is in: `Due` items are checked against the
 /// destination's covered time; `Held` items (provisional expiries waiting for
-/// confirmation) against the confirmed frontier's time.
+/// confirmation) against the time of the confirmed and final frontier
+/// (ADR-025).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Slot {
     Due,

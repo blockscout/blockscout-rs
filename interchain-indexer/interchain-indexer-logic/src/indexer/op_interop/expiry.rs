@@ -8,14 +8,17 @@
 //!
 //! # Two clocks per destination `d`
 //!
-//! - **`F'`, confirmed**: the cached confirmed frontier `F =
-//!   ChainProgress.sweep_frontier` and its block time `ts(F')`. A fact proven
-//!   by it is final: the entry is flushed and evicted.
+//! - **`F'`, confirmed**: the cached frontier `F =
+//!   min(sweep_frontier, final_frontier)` (`ChainProgress::expiry_frontier`)
+//!   and its block time `ts(F')`. A fact proven by it is final: the entry is
+//!   flushed and evicted. It waits for `finalized`, because a block the
+//!   confirmed stream read at `safe` can still be replaced (ADR-025).
 //! - **`U`, provisional**: the optimistic overlay's coverage clock
-//!   (`overlay::coverage_clock`). The overlay's contiguous run joins `F` (no
-//!   block lies between `F` and the run), so every block at or below `U` was
-//!   applied by one stream or the other, and a valid relay at or below `ts(U)`
-//!   is already in its entry or in the database. A fact proven by `U` is
+//!   (`overlay::coverage_clock`). The overlay's contiguous run joins
+//!   `sweep_frontier` (no block lies between it and the run), so every block at
+//!   or below `U` was applied by one stream or the other, and a valid relay at
+//!   or below `ts(U)` is already in its entry or in the database. If the run is
+//!   cut, `expired` waits for `finalized`. A fact proven by `U` is
 //!   provisional: the row shows `expired`, but the entry stays in the buffer
 //!   (`expired` is terminal, not final), because the overlay reads unsafe
 //!   blocks that can be replaced.
@@ -32,8 +35,10 @@
 //! with no open failed block, and `F` is loaded before that check. Every
 //! destination block at or below `F` was read by the confirmed stream:
 //! realtime up to `F`, catch-up below the realtime start, no failure still
-//! open. `F` is raised only after the buffer actions of the batches up to it,
-//! so a valid relay (execution time at or below `ts(F)`) is already in its
+//! open; and it was read again by the finality reader, or checked against the
+//! final chain before it was written (ADR-025), so it cannot be replaced. `F`
+//! is raised only after the buffer actions of the batches up to it, so a valid
+//! relay (execution time at or below `ts(F)`) is already in its
 //! entry or in the database. A message whose deadline is strictly before
 //! `ts(F)` and which has no relay is therefore past its deadline for good. The
 //! gate is checked on every check that has work, and an open result is never
@@ -128,8 +133,8 @@ pub(super) struct FrontierTime {
 /// Per destination, owned by the job's loop.
 #[derive(Debug, Default)]
 pub(super) struct DestinationState {
-    /// `(F', ts(F'))`: the last confirmed frontier whose block time was
-    /// fetched.
+    /// `(F', ts(F'))`: the last confirmed and final frontier
+    /// (`ChainProgress::expiry_frontier`) whose block time was fetched.
     pub(super) frontier: Option<FrontierTime>,
     /// When `ts(F)` was last requested (success or failure). Paces the RPC;
     /// never a proof.
@@ -549,16 +554,18 @@ pub(super) async fn check_destination(
     let interval_std = ctx.settings.expiry_check_interval_secs;
     let interval = chrono::Duration::from_std(interval_std).unwrap_or(chrono::Duration::MAX);
 
-    // 1. Clocks. `F` is loaded BEFORE the gate's failure check, and the overlay
-    // run after it: the driver records a failed range first and raises
-    // `sweep_frontier` only after that, and the run joins that `F`.
+    // 1. Clocks. Both frontiers are loaded BEFORE the gate's failure check, and
+    // the overlay run after them: the driver records a failed range first and
+    // raises `sweep_frontier` only after that, and the run joins that
+    // `sweep_frontier`. `F` is its minimum with the final frontier.
     let Some(progress) = ctx.progress.get(&d) else {
         return Ok(DestinationOutcome::Gated);
     };
-    let frontier = progress
+    let sweep_frontier = progress
         .sweep_frontier
         .load(std::sync::atomic::Ordering::SeqCst);
-    let coverage = coverage_clock(frontier, progress.overlay_run());
+    let frontier = progress.expiry_frontier();
+    let coverage = coverage_clock(sweep_frontier, progress.overlay_run());
     let labels = label_pair(ctx, d);
     let label_refs = [labels[0].as_str(), labels[1].as_str()];
     let (due_count, held_count) = ctx.expiry.counts(d);
@@ -568,7 +575,7 @@ pub(super) async fn check_destination(
     OP_INTEROP_EXPIRY_HELD_ITEMS
         .with_label_values(&label_refs)
         .set(i64::try_from(held_count).unwrap_or(i64::MAX));
-    if frontier == 0 || state.backoff_until.is_some_and(|until| until > now) {
+    if sweep_frontier == 0 || state.backoff_until.is_some_and(|until| until > now) {
         return Ok(DestinationOutcome::Gated);
     }
 
@@ -2232,6 +2239,55 @@ mod tests {
     }
 
     // --- DB tests: the critical ones ---
+
+    /// A block below `FRONTIER` that is final but before the deadline.
+    const FINAL_BELOW: u64 = FRONTIER - 10;
+
+    /// The sweep frontier at `FRONTIER` (block time past the deadline), the
+    /// final one at `FINAL_BELOW`.
+    async fn unfinalized_stand(name: &str) -> Stand {
+        let stand = stand(name, DEADLINE + 1).await;
+        stand
+            .mock
+            .set_block_timestamp(FINAL_BELOW, (DEADLINE - 100) as u64);
+        stand.ctx.progress[&DESTINATION].set_final_frontier(FINAL_BELOW);
+        feed_send(&stand).await;
+        stand
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_expiry_between_the_final_and_the_sweep_frontier_is_provisional() {
+        let stand = unfinalized_stand("op_expiry_between_frontiers").await;
+        let id = message_0_id(&stand).await;
+        set_joined_run(&stand.ctx, DEADLINE + 1);
+
+        assert_eq!(expired_of(check(&stand).await), 1);
+        assert_eq!(status_of(&stand.db, id).await, MessageStatus::Expired);
+        assert!(entry_is_hot(&stand).await, "kept: not final yet");
+        assert_eq!(placement_of(&stand, id), Some(held_at(DEADLINE)));
+
+        stand.ctx.progress[&DESTINATION].set_final_frontier(FRONTIER);
+        let report = report_of(check(&stand).await);
+        assert_eq!(report.confirmed, 1);
+        assert_eq!(status_of(&stand.db, id).await, MessageStatus::Expired);
+        assert!(!entry_is_hot(&stand).await, "confirmed and evicted");
+        assert_eq!(placement_of(&stand, id), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_expiry_without_coverage_waits_for_finalized() {
+        let stand = unfinalized_stand("op_expiry_waits_for_finalized").await;
+        let id = message_0_id(&stand).await;
+
+        assert_eq!(expired_of(check(&stand).await), 0);
+        assert_untouched(&stand).await;
+
+        stand.ctx.progress[&DESTINATION].set_final_frontier(FRONTIER);
+        assert_eq!(expired_of(check(&stand).await), 1);
+        assert_eq!(status_of(&stand.db, id).await, MessageStatus::Expired);
+    }
 
     #[tokio::test]
     #[ignore = "needs database"]

@@ -206,8 +206,9 @@ pub(crate) struct Message {
     #[serde(default, alias = "destination", deserialize_with = "one_or_many")]
     pub(crate) destinations: Vec<DestinationLeg>,
     /// Proof, put in by the expiry job, that a destination clock passed this
-    /// message's deadline (ADR-023): the confirmed frontier (a confirmed
-    /// fact), or the overlay's coverage clock above it (a provisional fact).
+    /// message's deadline (ADR-023): the confirmed and final frontier (a
+    /// confirmed fact), or the overlay's coverage clock above it (a provisional
+    /// fact).
     /// The fold reads it. Stored only when it proves expiry
     /// (`prove_clock_expiry`); a provisional fact is replaced by a confirmed
     /// one (the upgrade); never cleared.
@@ -225,13 +226,14 @@ pub(crate) struct Message {
 
 /// Proof, set by the expiry job, that a destination clock passed this
 /// message's deadline with no relay in the entry: the destination's confirmed
-/// frontier, or (provisional) the overlay's coverage clock above it.
+/// and final frontier (ADR-025), or (provisional) the overlay's coverage clock
+/// above it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ClockExpiry {
     pub(crate) frontier_block: u64,
     pub(crate) frontier_timestamp: NaiveDateTime,
     /// Proven by the overlay's coverage clock, above the destination's
-    /// confirmed frontier: the entry is `expired` but not final until a
+    /// confirmed and final frontier: the entry is `expired` but not final until a
     /// confirmed fact replaces it (ADR-023). Payloads stored before this field
     /// have none and read as `false`: those facts were all proven by the
     /// confirmed frontier.

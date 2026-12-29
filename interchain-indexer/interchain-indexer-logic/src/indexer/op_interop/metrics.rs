@@ -199,11 +199,11 @@ lazy_static! {
     )
     .unwrap();
 
-    /// Provisional expiries waiting for the confirmed frontier, plus
+    /// Provisional expiries waiting for the confirmed and final frontier, plus
     /// missing-entry rows parked for it.
     pub static ref OP_INTEROP_EXPIRY_HELD_ITEMS: IntGaugeVec = register_int_gauge_vec!(
         "interchain_indexer_op_interop_expiry_held_items",
-        "OP interop provisional expiries waiting for the confirmed frontier",
+        "OP interop provisional expiries waiting for the confirmed and final frontier",
         &["bridge_id", "chain_id"],
     )
     .unwrap();
@@ -217,7 +217,8 @@ lazy_static! {
     )
     .unwrap();
 
-    /// Held entries confirmed final.
+    /// Held entries confirmed final, once `finalized` passed the deadline on the
+    /// destination.
     pub static ref OP_INTEROP_EXPIRY_CONFIRMED_TOTAL: IntCounterVec = register_int_counter_vec!(
         "interchain_indexer_op_interop_expiry_confirmed_total",
         "OP interop held provisional expiries confirmed final",
@@ -227,7 +228,7 @@ lazy_static! {
 
     /// The clock block the last expiry check selected by, `U` or `F'` after
     /// its refresh; a tick skipped by a backoff or with no clock keeps the
-    /// last value. Compare with `sweep_frontier`.
+    /// last value. Compare with `sweep_frontier` and `finality_frontier`.
     pub static ref OP_INTEROP_EXPIRY_CLOCK_BLOCK: IntGaugeVec = register_int_gauge_vec!(
         "interchain_indexer_op_interop_expiry_clock_block",
         "OP interop expiry job clock block of the last check, per destination",

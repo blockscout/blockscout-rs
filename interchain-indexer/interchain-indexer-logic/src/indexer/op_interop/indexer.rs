@@ -134,6 +134,14 @@ impl ChainProgress {
         self.final_frontier.store(block, Ordering::SeqCst);
     }
 
+    /// `F` of the confirmed expiry clock (ADR-023, ADR-025): every destination
+    /// block at or below it was handled by the confirmed stream and is final.
+    pub(super) fn expiry_frontier(&self) -> u64 {
+        self.sweep_frontier
+            .load(Ordering::SeqCst)
+            .min(self.final_frontier())
+    }
+
     /// Returns the new frontier.
     pub(super) fn raise_final_frontier(&self, block: u64) -> u64 {
         self.final_frontier
