@@ -20,20 +20,12 @@ pub(crate) fn token_keys_from_flushed_for_enrichment(
 
 /// A writer of `op_interop_events`, shared by the maintenance flush (which uses
 /// this same function) and OP interop ingestion (ADR-020). The writers of the
-/// table are the two upserts and `retract_op_interop_events`.
+/// table are this upsert and `retract_op_interop_events`.
 pub(crate) async fn upsert_op_interop_events(
     db: &impl sea_orm::ConnectionTrait,
     legs: Vec<interchain_indexer_entity::op_interop_events::ActiveModel>,
 ) -> Result<(), sea_orm::DbErr> {
     persistence::upsert_op_interop_events(db, legs).await
-}
-
-/// The finality reader's upsert: `confirmed` from any state (ADR-025).
-pub(crate) async fn upsert_final_op_interop_events(
-    db: &impl sea_orm::ConnectionTrait,
-    legs: Vec<interchain_indexer_entity::op_interop_events::ActiveModel>,
-) -> Result<(), sea_orm::DbErr> {
-    persistence::upsert_final_op_interop_events(db, legs).await
 }
 
 /// The confirmed ledger rows of a block range (the finality reader, ADR-025).

@@ -11,7 +11,9 @@
 //!
 //! - **I1.** `final_frontier(chain)` = stored `finality_cursor - 1`. Every
 //!   confirmed leg of the chain at or below it, in any buffer entry, is on the
-//!   final chain. (Exception: legs confirmed before the upgrade.)
+//!   final chain. The reader finds those legs by the confirmed ledger rows of
+//!   its range, so a confirmed write always leaves its row `confirmed`.
+//!   (Exception: legs confirmed before the upgrade.)
 //! - **I2.** After the frontier passed a block, no confirmed write at or below
 //!   it is accepted without a check against the final chain
 //!   ([`check_on_final_chain`]).
@@ -641,7 +643,7 @@ mod tests {
         pending_messages, sea_orm_active_enums::MessageStatus,
     };
     use pretty_assertions::assert_eq;
-    use sea_orm::{ConnectionTrait, EntityTrait};
+    use sea_orm::{ConnectionTrait, EntityTrait, TransactionTrait};
 
     use super::*;
     use crate::{
@@ -1693,5 +1695,217 @@ mod tests {
             state_rows(&[(SEND_BLOCK, "retracted")])
         );
         assert_eq!(row(&stand).await.status, MessageStatus::Invalidated);
+    }
+
+    // --- The lock (I2) ---
+
+    /// A stale send of another message, fetched before a reorg.
+    fn stale_retry() -> LogBatch {
+        LogBatch {
+            from_block: 498_930,
+            to_block: 498_930,
+            direction: ScanDirection::Retry,
+            logs: in_block(send_calls().remove(1), 0xE1, Some(498_930), None),
+        }
+    }
+
+    /// Blocks writes to `table` until the transaction ends; reads pass.
+    async fn block_writes(db: &InterchainDatabase, table: &str) -> sea_orm::DatabaseTransaction {
+        let blocker = db.db.begin().await.unwrap();
+        blocker
+            .execute_unprepared(&format!("LOCK TABLE {table} IN EXCLUSIVE MODE"))
+            .await
+            .unwrap();
+        blocker
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_finality_no_confirmed_write_between_the_verdict_and_the_frontier() {
+        let stand = stand("op_finality_lock_reader", vec![], vec![]).await;
+        confirm(&stand, SOURCE, send_batch()).await;
+        // The reader has its verdict and waits in the flush.
+        let blocker = block_writes(&stand.db, "crosschain_messages").await;
+        let ctx = stand.ctx.clone();
+        let reader =
+            tokio::spawn(
+                async move { tick(&ctx, SOURCE, &mut ReaderState { window: 1000 }).await },
+            );
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(!reader.is_finished());
+
+        let ctx = stand.ctx.clone();
+        let process =
+            tokio::spawn(async move { ctx.process(SOURCE, &stale_retry()).await.is_ok() });
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        blocker.commit().await.unwrap();
+
+        assert!(matches!(
+            reader.await.unwrap(),
+            TickOutcome::Advanced { .. }
+        ));
+        assert!(!process.await.unwrap(), "the stale batch is refused");
+        for row in ledger(&stand.db).await {
+            assert_eq!(row.state, "retracted", "{row:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_finality_waits_for_a_confirmed_batch_in_its_ledger_write() {
+        let stand = stand("op_finality_lock_process", vec![], vec![]).await;
+        let blocker = block_writes(&stand.db, "op_interop_events").await;
+        let ctx = stand.ctx.clone();
+        let process =
+            tokio::spawn(async move { ctx.process(SOURCE, &stale_retry()).await.is_ok() });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let ctx = stand.ctx.clone();
+        let reader =
+            tokio::spawn(
+                async move { tick(&ctx, SOURCE, &mut ReaderState { window: 1000 }).await },
+            );
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        blocker.commit().await.unwrap();
+
+        assert!(process.await.unwrap());
+        assert!(matches!(
+            reader.await.unwrap(),
+            TickOutcome::Advanced { .. }
+        ));
+        for row in ledger(&stand.db).await {
+            assert_eq!(row.state, "retracted", "{row:?}");
+        }
+    }
+
+    // --- The step order (I3) ---
+
+    #[rstest::rstest]
+    #[case::settle("settle", "pending_messages", "true")]
+    #[case::flush("flush", "crosschain_messages", "true")]
+    #[case::retract("retract", "op_interop_events", "NEW.state = 'retracted'")]
+    #[case::cursor(
+        "cursor",
+        "indexer_checkpoints",
+        "NEW.finality_cursor > OLD.finality_cursor"
+    )]
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_finality_a_failed_step_is_followed_by_no_later_one(
+        #[case] stage: &'static str,
+        #[case] table: &str,
+        #[case] condition: &str,
+    ) {
+        let mut stand = stand(
+            &format!("op_finality_failed_{stage}"),
+            moved_send(SEND_BLOCK - 1),
+            relay_logs(),
+        )
+        .await;
+        confirm(&stand, SOURCE, send_batch()).await;
+        confirm(&stand, DESTINATION, relay_logs()).await;
+        stand
+            .db
+            .db
+            .execute_unprepared(&format!(
+                "CREATE FUNCTION scripted_failure() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN RAISE EXCEPTION 'scripted failure'; END $$; \
+                 CREATE TRIGGER scripted_failure BEFORE UPDATE ON {table} FOR EACH ROW \
+                 WHEN ({condition}) EXECUTE FUNCTION scripted_failure()"
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            tick_once(&stand, SOURCE).await,
+            TickOutcome::Failed { stage }
+        );
+
+        assert_eq!(cursor_of(&stand, SOURCE).await, frontier_of(SOURCE) + 1);
+        assert_eq!(
+            stand.ctx.progress[&SOURCE].final_frontier(),
+            frontier_of(SOURCE)
+        );
+        let old = row_of(&stand.db, SOURCE, sent_hash(), 1).await;
+        let expected = if stage == "cursor" {
+            "retracted"
+        } else {
+            "confirmed"
+        };
+        assert_eq!(old.state, expected);
+
+        stand
+            .db
+            .db
+            .execute_unprepared(&format!("DROP TRIGGER scripted_failure ON {table}"))
+            .await
+            .unwrap();
+        restart(&mut stand).await;
+        settle_chain(&stand, SOURCE).await;
+        settle_chain(&stand, DESTINATION).await;
+        assert_source_moved(&stand, SEND_BLOCK - 1).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_finality_a_stop_after_the_verdict_finishes_the_range() {
+        let stand = stand(
+            "op_finality_stop_after_verdict",
+            moved_send(SEND_BLOCK - 1),
+            vec![],
+        )
+        .await;
+        confirm(&stand, SOURCE, send_batch()).await;
+        // The reader waits in the ledger write of `apply_logs`.
+        let blocker = block_writes(&stand.db, "op_interop_events").await;
+        let reader = tokio::spawn(run_chain(stand.ctx.clone(), SOURCE));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        stand.ctx.stop.cancel();
+        blocker.commit().await.unwrap();
+        reader.await.unwrap();
+
+        assert_eq!(cursor_of(&stand, SOURCE).await, head_of(SOURCE) + 1);
+        assert_eq!(
+            op_interop(&row(&stand).await)["source"]["block_number"],
+            SEND_BLOCK - 1
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_finality_never_passes_the_sweep_frontier() {
+        let stand = stand("op_finality_sweep_bound", vec![], vec![]).await;
+        stand.ctx.progress[&SOURCE]
+            .sweep_frontier
+            .store(498_910, std::sync::atomic::Ordering::SeqCst);
+
+        assert_eq!(
+            tick_once(&stand, SOURCE).await,
+            TickOutcome::Advanced {
+                from: 498_901,
+                to: 498_910,
+                behind: false
+            }
+        );
+        assert_eq!(tick_once(&stand, SOURCE).await, TickOutcome::Idle);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_finality_judges_a_confirmed_leg_whose_ledger_row_is_retracted() {
+        let mut stand = stand("op_finality_retracted_row", vec![], relay_logs()).await;
+        // The overlay saw the send, its hot entry was lost, its row was swept.
+        feed_overlay(&stand.ctx, SOURCE, send_batch()).await;
+        restart(&mut stand).await;
+        let swept = sweep::sweep(&stand.ctx, SOURCE, SEND_BLOCK).await.unwrap();
+        assert_eq!(swept.retracted, 1);
+        // The fork flips back and a restart reads the block again.
+        confirm(&stand, SOURCE, send_batch()).await;
+        confirm(&stand, DESTINATION, relay_logs()).await;
+
+        // The final chain does not hold the send.
+        settle_chain(&stand, SOURCE).await;
+        settle_chain(&stand, DESTINATION).await;
+
+        assert_uncounted(&stand, MessageStatus::Invalidated).await;
     }
 }

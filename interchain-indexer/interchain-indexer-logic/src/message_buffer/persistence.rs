@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Blockscout
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use alloy::primitives::ChainId;
 use interchain_indexer_entity::{
@@ -358,30 +358,21 @@ fn crosschain_messages_overwrite_unsettled() -> OnConflict {
 /// fix repairs it. The link is the exception: it merges with `COALESCE` and is
 /// never cleared, whichever writer comes second (ADR-020).
 ///
-/// With `Observed`, a stored `confirmed` or `retracted` row never changes state;
-/// `provisional` takes the incoming state; each `*_seen_at` is stamped once by
-/// the write that leaves `provisional`. With `Final`, the row is `confirmed`
-/// whatever it was, `confirmed_seen_at` is stamped when it was not confirmed,
-/// and `retracted_seen_at` is kept as history. A row inserted directly as
-/// `confirmed` keeps `confirmed_seen_at` NULL: confirmed when first seen.
-fn op_interop_events_on_conflict(write: LedgerWrite) -> OnConflict {
+/// A write that says `confirmed` always wins: over `retracted` too, so a buffer
+/// entry never holds a confirmed leg whose row is not confirmed, and the
+/// finality reader, which finds the legs of a range by their confirmed rows,
+/// misses none (ADR-025). Any other write moves `provisional` only.
+/// `confirmed_seen_at` is stamped by the first write that moves a stored row to
+/// `confirmed`, `retracted_seen_at` by the one that moves it to `retracted`; a
+/// row that leaves `retracted` keeps its stamp as history. A row inserted
+/// directly as `confirmed` keeps `confirmed_seen_at` NULL: confirmed when first
+/// seen.
+fn op_interop_events_on_conflict() -> OnConflict {
     use crate::protocol_metadata::OpInteropEventState;
 
     let provisional = OpInteropEventState::Provisional.as_str();
     let confirmed = OpInteropEventState::Confirmed.as_str();
-    // Stamped once: only by the write that moves the stored row out of
-    // `provisional` into `target`. `timezone('utc', now())`, not
-    // `CURRENT_TIMESTAMP`: the column is TIMESTAMP and holds UTC whatever the
-    // session time zone is.
-    let stamp_once = |target: OpInteropEventState, column: &str| {
-        Expr::cust(format!(
-            "CASE WHEN op_interop_events.state = '{provisional}' \
-                  AND EXCLUDED.state = '{}' \
-             THEN timezone('utc', now()) \
-             ELSE op_interop_events.{column} END",
-            target.as_str()
-        ))
-    };
+    let retracted = OpInteropEventState::Retracted.as_str();
     let mut conflict = OnConflict::columns([
         op_interop_events::Column::BridgeId,
         op_interop_events::Column::ChainId,
@@ -407,43 +398,35 @@ fn op_interop_events_on_conflict(write: LedgerWrite) -> OnConflict {
         Expr::cust("COALESCE(EXCLUDED.message_hash, op_interop_events.message_hash)"),
     )
     .to_owned();
-    match write {
-        LedgerWrite::Observed => {
-            conflict
-                .value(
-                    op_interop_events::Column::State,
-                    Expr::cust(format!(
-                        "CASE WHEN op_interop_events.state = '{provisional}' \
-                         THEN EXCLUDED.state ELSE op_interop_events.state END"
-                    )),
-                )
-                .value(
-                    op_interop_events::Column::ConfirmedSeenAt,
-                    stamp_once(OpInteropEventState::Confirmed, "confirmed_seen_at"),
-                )
-                .value(
-                    op_interop_events::Column::RetractedSeenAt,
-                    stamp_once(OpInteropEventState::Retracted, "retracted_seen_at"),
-                );
-        }
-        LedgerWrite::Final => {
-            conflict
-                .value(
-                    op_interop_events::Column::State,
-                    Expr::cust("EXCLUDED.state"),
-                )
-                .value(
-                    op_interop_events::Column::ConfirmedSeenAt,
-                    Expr::cust(format!(
-                        "CASE WHEN op_interop_events.state = '{confirmed}' \
-                         THEN op_interop_events.confirmed_seen_at \
-                         ELSE COALESCE(op_interop_events.confirmed_seen_at, \
-                         timezone('utc', now())) END"
-                    )),
-                );
-        }
-    }
+    // `timezone('utc', now())`, not `CURRENT_TIMESTAMP`: the columns are
+    // TIMESTAMP and hold UTC whatever the session time zone is.
     conflict
+        .value(
+            op_interop_events::Column::State,
+            Expr::cust(format!(
+                "CASE WHEN op_interop_events.state = '{provisional}' \
+                      OR EXCLUDED.state = '{confirmed}' \
+                 THEN EXCLUDED.state ELSE op_interop_events.state END"
+            )),
+        )
+        .value(
+            op_interop_events::Column::ConfirmedSeenAt,
+            Expr::cust(format!(
+                "CASE WHEN op_interop_events.state <> '{confirmed}' \
+                      AND EXCLUDED.state = '{confirmed}' \
+                 THEN COALESCE(op_interop_events.confirmed_seen_at, timezone('utc', now())) \
+                 ELSE op_interop_events.confirmed_seen_at END"
+            )),
+        )
+        .value(
+            op_interop_events::Column::RetractedSeenAt,
+            Expr::cust(format!(
+                "CASE WHEN op_interop_events.state = '{provisional}' \
+                      AND EXCLUDED.state = '{retracted}' \
+                 THEN timezone('utc', now()) \
+                 ELSE op_interop_events.retracted_seen_at END"
+            )),
+        )
         .value(
             op_interop_events::Column::UpdatedAt,
             Expr::current_timestamp(),
@@ -451,43 +434,19 @@ fn op_interop_events_on_conflict(write: LedgerWrite) -> OnConflict {
         .to_owned()
 }
 
-/// Which rule the ledger upsert applies to a stored row's state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LedgerWrite {
-    /// Confirmed and overlay ingestion, and the flush: only `provisional`
-    /// moves.
-    Observed,
-    /// The finality reader: the log is on the final chain, so its row is
-    /// `confirmed` whatever it was.
-    Final,
-}
-
-/// The only write of `op_interop_events`. Deduplicates by primary key first: two
+/// The only upsert of `op_interop_events`. Deduplicates by primary key first: two
 /// rows with one key in one statement are a statement error.
 pub(super) async fn upsert_op_interop_events(
     db: &impl ConnectionTrait,
     legs: Vec<op_interop_events::ActiveModel>,
 ) -> Result<(), DbErr> {
     let legs = dedup_op_interop_events(legs);
-    batched_upsert(
-        db,
-        &legs,
-        op_interop_events_on_conflict(LedgerWrite::Observed),
-    )
-    .await
+    batched_upsert(db, &legs, op_interop_events_on_conflict()).await
 }
 
-/// The finality reader's write: the logs are on the final chain, so their rows
-/// are `confirmed` from any state (ADR-025).
-pub(super) async fn upsert_final_op_interop_events(
-    db: &impl ConnectionTrait,
-    legs: Vec<op_interop_events::ActiveModel>,
-) -> Result<(), DbErr> {
-    let legs = dedup_op_interop_events(legs);
-    batched_upsert(db, &legs, op_interop_events_on_conflict(LedgerWrite::Final)).await
-}
-
-/// Keeps the last row per primary key, in first-appearance order.
+/// Keeps the last row per primary key, ordered by that key: the maintenance
+/// flush and ingestion upsert the same rows at the same time, and one lock
+/// order keeps them from deadlocking.
 ///
 /// Two rows with one key in a single `INSERT … ON CONFLICT DO UPDATE` is a
 /// statement error ("command cannot affect row a second time"), and a
@@ -502,8 +461,8 @@ pub(super) async fn upsert_final_op_interop_events(
 fn dedup_op_interop_events(
     legs: Vec<op_interop_events::ActiveModel>,
 ) -> Vec<op_interop_events::ActiveModel> {
-    let mut index_by_key: HashMap<(i32, i64, Vec<u8>, i64), usize> = HashMap::new();
-    let mut deduplicated: Vec<op_interop_events::ActiveModel> = Vec::with_capacity(legs.len());
+    let mut by_key: BTreeMap<(i32, i64, Vec<u8>, i64), op_interop_events::ActiveModel> =
+        BTreeMap::new();
 
     for leg in legs {
         let key = match (
@@ -537,16 +496,10 @@ fn dedup_op_interop_events(
             }
         };
 
-        match index_by_key.get(&key) {
-            Some(index) => deduplicated[*index] = leg,
-            None => {
-                index_by_key.insert(key, deduplicated.len());
-                deduplicated.push(leg);
-            }
-        }
+        by_key.insert(key, leg);
     }
 
-    deduplicated
+    by_key.into_values().collect()
 }
 
 fn consolidated_message_pk(
@@ -3053,7 +3006,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_op_interop_events_state_never_leaves_confirmed_or_retracted() {
+    async fn test_op_interop_events_provisional_never_moves_confirmed_or_retracted() {
         let test_db = init_db("op_interop_events_state_never_leaves_terminal").await;
         let db = InterchainDatabase::new(test_db.client());
         seed_fk_prerequisites(&db).await;
@@ -3073,9 +3026,9 @@ mod tests {
         assert!(retracted[1].retracted_seen_at.is_some());
         assert_eq!(retracted[1].confirmed_seen_at, None);
 
-        // A retracted row stays retracted against provisional and confirmed.
+        // A retracted row stays retracted against provisional. A confirmed
+        // write is `test_confirmed_upsert_wins_over_any_state`.
         upsert_ledger(&db, vec![state_leg(2, OpInteropEventState::Provisional)]).await;
-        upsert_ledger(&db, vec![state_leg(2, OpInteropEventState::Confirmed)]).await;
         let after = load_op_interop_events(&db).await;
         assert_eq!(after[1].state, "retracted");
         assert_eq!(after[1].retracted_seen_at, retracted[1].retracted_seen_at);
@@ -4531,13 +4484,13 @@ mod tests {
     // --- Finality reader statements ---
 
     #[rstest::rstest]
-    #[case::provisional("final_upsert_provisional", Some(OpInteropEventState::Provisional))]
-    #[case::retracted("final_upsert_retracted", Some(OpInteropEventState::Retracted))]
-    #[case::confirmed("final_upsert_confirmed", Some(OpInteropEventState::Confirmed))]
-    #[case::absent("final_upsert_absent", None)]
+    #[case::provisional("confirmed_upsert_provisional", Some(OpInteropEventState::Provisional))]
+    #[case::retracted("confirmed_upsert_retracted", Some(OpInteropEventState::Retracted))]
+    #[case::confirmed("confirmed_upsert_confirmed", Some(OpInteropEventState::Confirmed))]
+    #[case::absent("confirmed_upsert_absent", None)]
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_final_upsert_confirms_from_any_state(
+    async fn test_confirmed_upsert_wins_over_any_state(
         #[case] name: &str,
         #[case] stored: Option<OpInteropEventState>,
     ) {
@@ -4555,12 +4508,11 @@ mod tests {
         let before = load_op_interop_events(&db).await;
 
         // An unlinked row: it must not clear a link.
-        super::upsert_final_op_interop_events(
-            db.db.as_ref(),
+        upsert_ledger(
+            &db,
             vec![unlinked(state_leg(1, OpInteropEventState::Confirmed))],
         )
-        .await
-        .unwrap();
+        .await;
 
         let rows = load_op_interop_events(&db).await;
         assert_eq!(rows.len(), 1);

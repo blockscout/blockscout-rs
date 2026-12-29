@@ -708,9 +708,9 @@ fn ledger_row_blocks(planned: &[(B256, Vec<u64>, TxPlan)]) -> BTreeSet<u64> {
 /// The batch's one ledger write, before any buffer action of the batch: every
 /// execution unlinked, every planned `SentMessage` / `RelayedMessage` leg
 /// linked to its message (ADR-020). The flush writes the same rows later and
-/// links the delivering execution; the conflict rule never clears a link. In
-/// `Confirmed` and `Overlay` mode it never moves `state` back; `Final` sets
-/// `confirmed` from any state (ADR-025).
+/// links the delivering execution; the conflict rule never clears a link. A
+/// confirmed read sets `confirmed` from any state (ADR-025); an overlay read
+/// never moves `state` back.
 ///
 /// Key collision (two message hashes under one 64-bit key): the second
 /// message's leg rows are written too, linked to the shared `message_id` with
@@ -793,13 +793,9 @@ async fn write_ledger_rows(
     }
     let count = rows.len();
     let db = ctx.db.db.as_ref();
-    match mode {
-        ReadMode::Confirmed | ReadMode::Overlay => {
-            crate::message_buffer::upsert_op_interop_events(db, rows).await
-        }
-        ReadMode::Final => crate::message_buffer::upsert_final_op_interop_events(db, rows).await,
-    }
-    .with_context(|| format!("failed to write {count} OP interop ledger row(s)"))
+    crate::message_buffer::upsert_op_interop_events(db, rows)
+        .await
+        .with_context(|| format!("failed to write {count} OP interop ledger row(s)"))
 }
 
 /// Drops the legs of messages that are already settled: their entry is gone,
@@ -4061,6 +4057,48 @@ pub(super) mod tests {
             assert_eq!(checkpoint.validated_finality_cursor(), head + 1);
             assert_eq!(ctx.progress[&chain_id].final_frontier(), head);
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_run_starts_the_finality_readers() {
+        let (_guard, db) = setup("op_run_starts_finality").await;
+        let mut ctx = run_context(&db, new_buffer(&db, Duration::from_secs(60)));
+        let head = SOURCE_BLOCK;
+        for chain in &mut ctx.chains {
+            chain.start_block = head - 5;
+            let mock = HeadMockService::new(head, vec![TaggedHead::Block(head)]);
+            mock.set_blocks(head - 10..=head, vec![]);
+            chain.provider = mock.provider();
+            db.seed_catchup_floor(BRIDGE_ID, chain.chain_id, head - 5, head - 6, head - 5)
+                .await
+                .unwrap();
+            db.raise_finality_cursor(BRIDGE_ID, chain.chain_id, head - 5)
+                .await
+                .unwrap();
+        }
+        let stop = ctx.stop.clone();
+        let run = tokio::spawn(OpInteropIndexer::run(ctx));
+        // The first tick can come before realtime raised the sweep frontier;
+        // the next one is 12 s later.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for chain_id in [SOURCE, DESTINATION] {
+                while db
+                    .get_checkpoint(BRIDGE_ID as u64, chain_id as u64)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .validated_finality_cursor()
+                    != head + 1
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        })
+        .await
+        .expect("the readers move the cursors");
+        stop.cancel();
+        run.await.unwrap().unwrap();
     }
 
     #[tokio::test]
