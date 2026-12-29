@@ -4,6 +4,7 @@ pub mod account;
 pub mod bundle;
 pub mod bundler;
 pub mod factory;
+pub mod indexes;
 pub mod page_token;
 pub mod paymaster;
 #[cfg(test)]

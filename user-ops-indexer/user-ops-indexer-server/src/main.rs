@@ -2,6 +2,7 @@
 
 use blockscout_service_launcher::{database, launcher::ConfigSettings};
 use migration::Migrator;
+use user_ops_indexer_logic::repository::indexes;
 use user_ops_indexer_server::{run_indexer, run_server, Settings};
 
 const SERVICE_NAME: &str = "user_ops_indexer";
@@ -24,6 +25,12 @@ async fn main() -> Result<(), anyhow::Error> {
     let status = run_indexer(settings.clone(), db_connection).await?;
 
     let db_connection = database::initialize_postgres::<Migrator>(&settings.database).await?;
+
+    if settings.database.run_migrations {
+        tokio::spawn(indexes::create_sender_block_number_index(
+            db_connection.clone(),
+        ));
+    }
 
     run_server(settings, db_connection, status).await
 }
