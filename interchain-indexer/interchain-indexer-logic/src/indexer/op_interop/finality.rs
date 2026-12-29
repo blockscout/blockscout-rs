@@ -327,7 +327,7 @@ async fn settle_range(
         match compare(ctx, chain_id, &read).await? {
             Comparison::NeedsStrictRead => {
                 drop(guard);
-                let strict = read_range_strictly(ctx, chain, from, to);
+                let strict = read_range_strictly(ctx, chain, &read);
                 let Some(strict) = ctx.stop.run_until_cancelled(strict).await else {
                     return Ok(false);
                 };
@@ -372,14 +372,16 @@ pub(super) async fn read_range(
 }
 
 /// The range block by block, each by its canonical hash. A node without the
-/// block answers an error, not an empty list; logs of another block are
-/// refused.
+/// block answers an error, not an empty list. Logs of another block are
+/// refused, and so is an answer without a log that the range answer `read`
+/// holds for the same block: a node that ignores `blockHash` can also answer
+/// an empty list.
 pub(super) async fn read_range_strictly(
     ctx: &RunContext,
     chain: &OpInteropChainConfig,
-    from: u64,
-    to: u64,
+    read: &FinalRead,
 ) -> Result<FinalRead, FinalityError> {
+    let (from, to) = (read.from, read.to);
     let fetch = async {
         let filter = ctx.registry.filter_for_chain(chain.chain_id)?;
         let mut logs = Vec::new();
@@ -397,6 +399,15 @@ pub(super) async fn read_range_strictly(
             ensure!(
                 block_logs.iter().all(|log| log.block_hash == Some(hash)),
                 "the node answered the logs of another block for block {number} ({hash})"
+            );
+            ensure!(
+                read.logs
+                    .iter()
+                    .filter(|log| log.block_hash == Some(hash))
+                    .all(|log| block_logs
+                        .iter()
+                        .any(|other| other.log_index == log.log_index)),
+                "the node left out logs of block {number} ({hash}) that its range answer holds"
             );
             logs.extend(block_logs);
             hashes.insert(number, hash);
@@ -1186,7 +1197,7 @@ mod tests {
             .source
             .clone()
             .with_logs(vec![ScriptedLogs::Logs(vec![])]);
-        node.set_logs_of_another_block(SEND_BLOCK, send_batch());
+        node.set_answer_by_hash(SEND_BLOCK, send_batch());
         stand.set_mock(SOURCE, node.clone());
 
         assert_eq!(
@@ -1202,6 +1213,41 @@ mod tests {
         assert_uncounted(&stand, MessageStatus::Invalidated).await;
     }
 
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_finality_strict_read_refuses_an_answer_without_a_log_of_the_range() {
+        // The send moved to a height the confirmed stream has passed: only the
+        // final read can find it.
+        let stand = stand(
+            "op_finality_strict_empty",
+            moved_send(SEND_BLOCK - 1),
+            relay_logs(),
+        )
+        .await;
+        confirm(&stand, SOURCE, send_batch()).await;
+        confirm(&stand, DESTINATION, relay_logs()).await;
+        let before = snapshot(&stand).await;
+        // The range answer holds the moved send, the answer by its block hash is
+        // empty.
+        let node = stand
+            .source
+            .clone()
+            .with_logs(vec![ScriptedLogs::Logs(moved_send(SEND_BLOCK - 1))]);
+        node.set_answer_by_hash(SEND_BLOCK - 1, vec![]);
+
+        assert_eq!(
+            tick_once(&stand, SOURCE).await,
+            TickOutcome::Failed { stage: "strict" }
+        );
+        assert_eq!(snapshot(&stand).await, before);
+
+        // The node is repaired: the same range is read again.
+        node.set_answer_by_hash(SEND_BLOCK - 1, moved_send(SEND_BLOCK - 1));
+        settle_chain(&stand, SOURCE).await;
+        settle_chain(&stand, DESTINATION).await;
+        assert_settled(&stand).await;
+    }
+
     /// The steps of a tick up to `last`, without the stop.
     async fn run_steps(stand: &Stand, chain_id: i64, last: u8) {
         let ctx = &stand.ctx;
@@ -1212,7 +1258,7 @@ mod tests {
             match compare(ctx, chain_id, &read).await.unwrap() {
                 Comparison::Verdict(verdict) => break verdict,
                 Comparison::NeedsStrictRead => {
-                    read = read_range_strictly(ctx, &chain, from, to).await.unwrap();
+                    read = read_range_strictly(ctx, &chain, &read).await.unwrap();
                 }
             }
         };

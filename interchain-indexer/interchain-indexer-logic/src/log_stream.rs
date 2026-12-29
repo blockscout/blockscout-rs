@@ -883,9 +883,9 @@ pub(crate) mod test_support {
             }
         }
 
-        /// Replaces the logs of one height and keeps its hash, whatever block
-        /// the logs name: a node that answers for another block.
-        pub(crate) fn set_logs_of_another_block(&self, number: u64, logs: Vec<Log>) {
+        /// Replaces the logs of one height and keeps its hash, whatever the logs
+        /// are: a node that answers a block hash wrongly.
+        pub(crate) fn set_answer_by_hash(&self, number: u64, logs: Vec<Log>) {
             let mut chain = self.chain.lock().expect("lock poisoned");
             chain.get_mut(&number).expect("the height is set").logs = logs;
         }

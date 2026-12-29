@@ -3940,6 +3940,10 @@ look fine, but messages with a leg on that chain are no longer counted.
 range` names the chain, the range and the stage. The reader writes nothing to
 `indexer_failures`; it repeats the same range until it succeeds.
 
+Stage `strict` on every tick can mean a node that answers `eth_getLogs` by
+`blockHash` wrongly (the logs of another block, or an empty list). The error text
+names the block. Point the chain at another node; nothing was written meanwhile.
+
 A failure after the logs reached the buffer (stage `settle`, `flush`, `retract`
 or `cursor`) re-applies them on every tick. Each apply bumps the entry's `u16`
 version, which runs out in at most about 9 days at one tick per 12 s. See

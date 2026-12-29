@@ -54,10 +54,11 @@ The PRD's "relayed (final)" begins at cross-safe, so `completed` must stay at
    against the node before any write. If a confirmed row of the range is missing
    from the answer, the reader reads the whole range again, block by block by
    hash, before it writes. Every log of that read must carry the hash that was
-   asked for: a node that ignores `blockHash` answers for another block, and the
-   attempt fails before any write. A row that is on the canonical block but not
-   in the answer is kept, with a WARN (its contract may no longer be
-   configured).
+   asked for, and every log the range answer holds for that hash must be in it.
+   A node that ignores `blockHash` answers for another block or with an empty
+   list; the attempt then fails before any write and is repeated at the next
+   tick. A row that is on the canonical block but not in the answer is kept, with
+   a WARN (its contract may no longer be configured).
 5. **Late confirmed writes.** A confirmed batch with a log at or below the final
    frontier is checked against the final chain first. A batch from a stale fork
    fails and goes to the failure ledger. A bridge-wide read/write lock
@@ -141,6 +142,7 @@ The PRD's "relayed (final)" begins at cross-safe, so `completed` must stay at
   `test_finality_refuses_logs_of_a_stale_fork`,
   `test_finality_null_header_in_the_strict_read_changes_nothing`,
   `test_finality_strict_read_refuses_the_logs_of_another_block`,
+  `test_finality_strict_read_refuses_an_answer_without_a_log_of_the_range`,
   `test_finality_resumes_after_a_stop`,
   `test_finality_resumes_with_only_the_other_side_stored`,
   `test_finality_and_the_sweep_agree`,
@@ -212,7 +214,8 @@ The PRD's "relayed (final)" begins at cross-safe, so `completed` must stay at
 - Not closed:
   - messages settled and legs confirmed before the upgrade, at blocks the
     reader never reads;
-  - an incomplete `eth_getLogs` answer for a range with no old row;
+  - an incomplete `eth_getLogs` answer for a range with no old row, or a log
+    that is missing from both the range answer and the answer by hash;
   - a source orphaned at the end of one window and re-included in the next shows
     `invalidated` until the next range;
   - a retry, a catch-up or a restart that reads a block after its message
