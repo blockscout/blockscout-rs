@@ -76,6 +76,8 @@ services:
     image: ghcr.io/blockscout/interchain-indexer:latest
     container_name: 'interchain-indexer'
     restart: always
+    # Must exceed the drain and fence timeouts of the indexers (15 s + 5 s).
+    stop_grace_period: 30s
     depends_on:
       - db
     ports:

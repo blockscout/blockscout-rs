@@ -30,21 +30,20 @@ use alloy::{
     rpc::types::{Block, Filter, Log},
     sol_types::SolEvent,
 };
-use anyhow::{Context, Error, Result, anyhow, ensure};
-use futures::{StreamExt, TryStreamExt, stream};
+use anyhow::{Context, Result, anyhow, ensure};
+use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
-use std::sync::atomic::Ordering;
 
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
-use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tonic::async_trait;
 
 use crate::{
-    CrosschainIndexer, CrosschainIndexerState, CrosschainIndexerStatus, InterchainDatabase,
-    StatsService,
+    CrosschainIndexer, CrosschainIndexerStatus, InstanceLifecycle, InstanceTasks,
+    InterchainDatabase, StatsService,
     avalanche::settings::AvalancheIndexerSettings,
     avalanche_data_api::blockchain_id_to_cb58,
     indexer::{
@@ -57,7 +56,6 @@ use crate::{
         AvalancheIcmDestination, UnresolvedDestination, UnresolvedDestinationProtocol,
         UnresolvedReason,
     },
-    secret::redact_urls,
 };
 
 use abi::{ITeleporterMessenger, ITokenHome, ITokenTransferrer};
@@ -101,52 +99,8 @@ pub struct AvalancheIndexer {
     reconstruct_incoming_ictt_transfers: bool,
     settings: AvalancheIndexerSettings,
     buffer: Arc<MessageBuffer<Message>>,
-    buffer_handle: Arc<parking_lot::RwLock<Option<JoinHandle<()>>>>,
-
-    is_running: Arc<std::sync::atomic::AtomicBool>,
-    indexing_handle: Arc<parking_lot::RwLock<Option<JoinHandle<()>>>>,
-    state: Arc<parking_lot::RwLock<CrosschainIndexerState>>,
     init_timestamp: chrono::NaiveDateTime,
-    error_count: Arc<std::sync::atomic::AtomicU64>,
-}
-
-/// Cleanup guard that ensures proper cleanup when the indexer task exits.
-/// On drop, it clears handles, aborts the buffer task, and sets the appropriate state.
-// TODO: Avalanche can adopt indexer::cleanup_guard::CleanupGuard in a follow-up task.
-struct IndexerCleanupGuard {
-    is_running: Arc<std::sync::atomic::AtomicBool>,
-    state: Arc<parking_lot::RwLock<CrosschainIndexerState>>,
-    buffer_handle: Arc<parking_lot::RwLock<Option<JoinHandle<()>>>>,
-    indexing_handle: Arc<parking_lot::RwLock<Option<JoinHandle<()>>>>,
-    bridge_id: i32,
-}
-
-impl Drop for IndexerCleanupGuard {
-    fn drop(&mut self) {
-        tracing::debug!(
-            bridge_id = self.bridge_id,
-            "Indexer cleanup guard triggered"
-        );
-
-        // Mark as not running
-        self.is_running.store(false, Ordering::Release);
-
-        // Abort and clear the buffer handle
-        if let Some(handle) = self.buffer_handle.write().take() {
-            handle.abort();
-        }
-
-        // Clear the indexing handle (don't abort - we're inside it)
-        let _ = self.indexing_handle.write().take();
-
-        // Set final state based on whether there was an error
-        // Note: if an error occurred, the state was already set to Failed in the task
-        // This handles the case of clean exit or abort
-        let current_state = self.state.read().clone();
-        if !matches!(current_state, CrosschainIndexerState::Failed(_)) {
-            *self.state.write() = CrosschainIndexerState::Idle;
-        }
-    }
+    lifecycle: InstanceLifecycle,
 }
 
 impl AvalancheIndexer {
@@ -202,12 +156,8 @@ impl AvalancheIndexer {
             reconstruct_incoming_ictt_transfers,
             settings: settings.clone(),
             buffer,
-            buffer_handle: Arc::new(parking_lot::RwLock::new(None)),
-            is_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            indexing_handle: Arc::new(parking_lot::RwLock::new(None)),
-            state: Arc::new(parking_lot::RwLock::new(CrosschainIndexerState::Idle)),
             init_timestamp: chrono::Utc::now().naive_utc(),
-            error_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            lifecycle: InstanceLifecycle::new(bridge_id),
         })
     }
 
@@ -221,12 +171,8 @@ impl AvalancheIndexer {
             reconstruct_incoming_ictt_transfers: self.reconstruct_incoming_ictt_transfers,
             settings: self.settings.clone(),
             buffer: self.buffer.clone(),
-            buffer_handle: self.buffer_handle.clone(),
-            is_running: self.is_running.clone(),
-            indexing_handle: self.indexing_handle.clone(),
-            state: self.state.clone(),
             init_timestamp: self.init_timestamp,
-            error_count: self.error_count.clone(),
+            lifecycle: InstanceLifecycle::new(self.bridge_id),
         }
     }
 
@@ -236,7 +182,7 @@ impl AvalancheIndexer {
     /// - Builds one log stream per chain (catchup + realtime).
     /// - Drives one sequential handler per chain concurrently, so a slow or
     ///   throttled chain cannot delay its siblings.
-    async fn run(self) -> Result<()> {
+    async fn run(self, stop: CancellationToken) -> Result<()> {
         let db = (*self.db).clone();
         let ledger = Arc::new(FailureLedger::new(self.db.clone()));
         let bridge_id = self.bridge_id;
@@ -286,10 +232,15 @@ impl AvalancheIndexer {
                 &db,
                 settings.pull_interval_ms,
                 settings.batch_size,
+                &stop,
             )
             .await?;
 
             streams.push((chain_id, stream));
+        }
+
+        if stop.is_cancelled() {
+            return Ok(());
         }
 
         let processor = AvalancheRangeProcessor {
@@ -306,10 +257,13 @@ impl AvalancheIndexer {
         };
 
         RangeDriver::new(processor, ledger, settings.failure_retry.clone())
+            .with_stop_token(stop.clone())
             .run(streams)
             .await?;
 
-        tracing::warn!(bridge_id, "Avalanche indexer stream completed unexpectedly");
+        if !stop.is_cancelled() {
+            tracing::warn!(bridge_id, "Avalanche indexer stream completed unexpectedly");
+        }
         Ok(())
     }
 }
@@ -448,88 +402,20 @@ impl CrosschainIndexer for AvalancheIndexer {
         "Avalanche Teleporter (ICM) + ICTT indexer".to_string()
     }
 
-    async fn start(&self) -> Result<(), Error> {
-        // Atomic compare-and-set: only one caller can proceed
-        if self
-            .is_running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            tracing::warn!(
-                bridge_id = self.bridge_id,
-                "Avalanche indexer already running"
-            );
-            return Ok(());
-        }
-
-        // Start the buffer task
-        let buffer_task_handle = match Arc::clone(&self.buffer).start().await {
-            Ok(handle) => handle,
-            Err(err) => {
-                // Rollback is_running on failure
-                self.is_running.store(false, Ordering::Release);
-                return Err(err);
-            }
-        };
-        *self.buffer_handle.write() = Some(buffer_task_handle);
-
-        *self.state.write() = CrosschainIndexerState::Running;
-
-        let this = self.clone_for_task();
-        let bridge_id = this.bridge_id;
-
-        let handle = tokio::spawn(async move {
-            // Extract Arc references before moving `this` into run()
-            let is_running = this.is_running.clone();
-            let state = this.state.clone();
-            let buffer_handle = this.buffer_handle.clone();
-            let indexing_handle = this.indexing_handle.clone();
-            let error_count = this.error_count.clone();
-
-            // Cleanup guard that runs on drop (whether success, error, or abort)
-            let _cleanup_guard = IndexerCleanupGuard {
-                is_running: is_running.clone(),
-                state: state.clone(),
-                buffer_handle,
-                indexing_handle,
-                bridge_id,
-            };
-
-            if !is_running.load(Ordering::Acquire) {
-                return;
-            }
-
-            if let Err(err) = this.run().await {
-                error_count.fetch_add(1, Ordering::Relaxed);
-                // Redact once and use the same string for both sinks. The log
-                // needs it as much as the state does: a transport error carries
-                // the request URL in its cause chain, which `?err` renders in
-                // full, so logging the raw error here would leak a `query`/`path`
-                // API key to stdout even though the state below is redacted.
-                let redacted = redact_urls(&format!("{err:#}"));
-                tracing::error!(err = %redacted, bridge_id, "Avalanche indexer task stopped with error");
-                *state.write() = CrosschainIndexerState::Failed(redacted);
-            }
-            // On clean exit without error, the guard will set state to Idle
-        });
-
-        *self.indexing_handle.write() = Some(handle);
-        Ok(())
+    async fn start(&self) -> Result<()> {
+        let stop = self.lifecycle.stop_token();
+        self.lifecycle.start(InstanceTasks {
+            indexing: Self::run(self.clone_for_task(), stop.clone()).boxed(),
+            maintenance: self.buffer.clone().maintenance_loop(stop).boxed(),
+            drain: {
+                let buffer = self.buffer.clone();
+                async move { buffer.drain().await }.boxed()
+            },
+        })
     }
 
-    async fn stop(&self) {
-        self.is_running.store(false, Ordering::Release);
-        if let Some(handle) = self.indexing_handle.write().take() {
-            handle.abort();
-        }
-        if let Some(handle) = self.buffer_handle.write().take() {
-            handle.abort();
-        }
-        *self.state.write() = CrosschainIndexerState::Idle;
-    }
-
-    fn get_state(&self) -> CrosschainIndexerState {
-        self.state.read().clone()
+    fn lifecycle(&self) -> &InstanceLifecycle {
+        &self.lifecycle
     }
 
     fn get_status(&self) -> CrosschainIndexerStatus {
@@ -557,7 +443,7 @@ impl CrosschainIndexer for AvalancheIndexer {
         }
 
         CrosschainIndexerStatus {
-            state: self.state.read().clone(),
+            state: self.lifecycle.state(),
             init_timestamp: self.init_timestamp,
             extra_info,
         }

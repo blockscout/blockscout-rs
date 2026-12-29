@@ -2,14 +2,17 @@
 
 //! Database operations of the operator write API.
 //!
-//! Every function runs on the caller's [`DatabaseTransaction`] and never
-//! commits: the caller decides when the change and its audit row become
-//! visible together.
+//! A function that changes data runs on the caller's [`DatabaseTransaction`]
+//! and never commits: the caller decides when the change and its audit row
+//! become visible together.
 
-use interchain_indexer_entity::{stats_asset_tokens, stats_assets, tokens, write_api_audit_log};
+use interchain_indexer_entity::{
+    indexer_checkpoints, stats_asset_tokens, stats_assets, tokens, write_api_audit_log,
+};
 use sea_orm::{
-    ActiveValue, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, RuntimeErr, sea_query::LockType, sqlx,
+    AccessMode, ActiveValue, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
+    DatabaseTransaction, DbErr, EntityTrait, IsolationLevel, QueryFilter, QueryOrder, QueryResult,
+    QuerySelect, RuntimeErr, Statement, TransactionTrait, sea_query::LockType, sqlx,
 };
 use std::time::Duration;
 
@@ -49,6 +52,165 @@ pub fn is_lock_not_available(err: &DbErr) -> bool {
         }
         _ => false,
     }
+}
+
+/// The `method` of a bridge wipe in the audit log. Its `request` carries
+/// `bridge_id` and `operation_id`.
+pub const WIPE_BRIDGE_METHOD: &str = "WipeBridge";
+
+/// Every table that holds rows of one bridge's indexing, in delete order. The
+/// edges go before the transfers, as in an asset merge of another bridge, which
+/// would deadlock with the wipe otherwise. Children go before
+/// `crosschain_messages`, so that their counts are real and no per-row cascade
+/// runs.
+pub const BRIDGE_DELETE_SET: [&str; 12] = [
+    "stats_asset_edges",
+    "crosschain_transfers",
+    "amb_messages_confirmations",
+    "crosschain_messages",
+    "amb_message_anomalies",
+    "op_interop_events",
+    "pending_messages",
+    "indexer_failures",
+    "indexer_checkpoints",
+    "stats_messages",
+    "stats_messages_days",
+    "stats_chains_by_bridge",
+];
+
+/// Bridge-keyed tables a wipe keeps, on purpose.
+pub const BRIDGE_KEEP_SET: [&str; 1] = ["bridge_contracts"];
+
+/// What a wipe of a bridge would delete, read from one snapshot.
+pub struct BridgeWipeImpact {
+    /// Rows per table of [`BRIDGE_DELETE_SET`].
+    pub rows: Vec<(&'static str, u64)>,
+    pub checkpoints: Vec<indexer_checkpoints::Model>,
+    /// Blocks inside the recorded failed ranges.
+    pub open_failed_blocks: u64,
+}
+
+/// Deletes every row of the bridge from the tables of [`BRIDGE_DELETE_SET`]
+/// and returns the number of rows per table.
+pub async fn delete_bridge_rows(
+    tx: &DatabaseTransaction,
+    bridge_id: i32,
+) -> Result<Vec<(&'static str, u64)>, DbErr> {
+    let mut deleted = Vec::with_capacity(BRIDGE_DELETE_SET.len());
+    for table in BRIDGE_DELETE_SET {
+        // The table name is one of the constants above.
+        let result = tx
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!("DELETE FROM {table} WHERE bridge_id = $1"),
+                [bridge_id.into()],
+            ))
+            .await?;
+        deleted.push((table, result.rows_affected()));
+    }
+    Ok(deleted)
+}
+
+/// The checkpoints of the bridge, by chain.
+pub async fn bridge_checkpoints(
+    conn: &impl ConnectionTrait,
+    bridge_id: i32,
+) -> Result<Vec<indexer_checkpoints::Model>, DbErr> {
+    indexer_checkpoints::Entity::find()
+        .filter(indexer_checkpoints::Column::BridgeId.eq(bridge_id))
+        .order_by_asc(indexer_checkpoints::Column::ChainId)
+        .all(conn)
+        .await
+}
+
+/// Counts what a wipe of the bridge would delete. Writes nothing.
+pub async fn bridge_wipe_impact(
+    db: &DatabaseConnection,
+    bridge_id: i32,
+) -> Result<BridgeWipeImpact, DbErr> {
+    let tx = db
+        .begin_with_config(
+            Some(IsolationLevel::RepeatableRead),
+            Some(AccessMode::ReadOnly),
+        )
+        .await?;
+
+    let mut rows = Vec::with_capacity(BRIDGE_DELETE_SET.len());
+    for table in BRIDGE_DELETE_SET {
+        let count = one_bigint(
+            &tx,
+            format!("SELECT count(*) AS n FROM {table} WHERE bridge_id = $1"),
+            bridge_id.into(),
+        )
+        .await?;
+        rows.push((table, count.unsigned_abs()));
+    }
+    let checkpoints = bridge_checkpoints(&tx, bridge_id).await?;
+    let open_failed_blocks = one_bigint(
+        &tx,
+        "SELECT COALESCE(SUM(to_block - from_block + 1), 0)::bigint AS n \
+         FROM indexer_failures WHERE bridge_id = $1"
+            .to_string(),
+        bridge_id.into(),
+    )
+    .await?
+    .unsigned_abs();
+    tx.commit().await?;
+
+    Ok(BridgeWipeImpact {
+        rows,
+        checkpoints,
+        open_failed_blocks,
+    })
+}
+
+/// The audit id of the last committed wipe of the bridge, 0 when there is
+/// none.
+pub async fn last_wipe_audit_id(conn: &impl ConnectionTrait, bridge_id: i32) -> Result<i64, DbErr> {
+    // Compared as text: requests of other methods have no such field.
+    one_bigint(
+        conn,
+        format!(
+            "SELECT COALESCE(max(id), 0) AS n FROM write_api_audit_log \
+             WHERE method = '{WIPE_BRIDGE_METHOD}' AND request->>'bridge_id' = $1"
+        ),
+        bridge_id.to_string().into(),
+    )
+    .await
+}
+
+/// The audit id of the wipe with this operation id, if it was committed.
+pub async fn wipe_audit_id(
+    conn: &impl ConnectionTrait,
+    operation_id: &str,
+) -> Result<Option<i64>, DbErr> {
+    let id = one_bigint(
+        conn,
+        format!(
+            "SELECT COALESCE(max(id), 0) AS n FROM write_api_audit_log \
+             WHERE method = '{WIPE_BRIDGE_METHOD}' AND request->>'operation_id' = $1"
+        ),
+        operation_id.into(),
+    )
+    .await?;
+    Ok((id != 0).then_some(id))
+}
+
+/// Runs a query with one parameter that returns one `bigint` column `n`.
+async fn one_bigint(
+    conn: &impl ConnectionTrait,
+    sql: String,
+    value: sea_orm::Value,
+) -> Result<i64, DbErr> {
+    conn.query_one(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        sql,
+        [value],
+    ))
+    .await?
+    .map(|row: QueryResult| row.try_get("", "n"))
+    .transpose()?
+    .ok_or_else(|| DbErr::Custom("an aggregate returned no row".to_string()))
 }
 
 /// State of a `stats_assets` row around an icon change, with the tokens that
@@ -838,5 +1000,180 @@ mod tests {
         let rows = tokens::Entity::find().all(db).await.unwrap();
         assert_eq!(rows.len(), 1, "no placeholder row may be inserted");
         assert_eq!(rows[0].token_icon.as_deref(), Some(OLD_ICON));
+    }
+
+    /// A table with a `bridge_id` that neither set names would keep its rows
+    /// through a wipe.
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_every_table_with_a_bridge_id_is_deleted_or_kept_by_a_wipe() {
+        let guard = init_db("wipe_forgotten_tables").await;
+        let rows = guard
+            .client()
+            .query_all(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT c.table_name::text AS name FROM information_schema.columns c \
+                 JOIN information_schema.tables t USING (table_schema, table_name) \
+                 WHERE c.table_schema = 'public' AND c.column_name = 'bridge_id' \
+                 AND t.table_type = 'BASE TABLE'",
+            ))
+            .await
+            .unwrap();
+        let actual: std::collections::BTreeSet<String> = rows
+            .iter()
+            .map(|row| row.try_get("", "name").unwrap())
+            .collect();
+        let classified = BRIDGE_DELETE_SET
+            .iter()
+            .chain(&BRIDGE_KEEP_SET)
+            .map(|table| table.to_string())
+            .collect();
+
+        assert_eq!(
+            actual, classified,
+            "add a new table with a `bridge_id` to BRIDGE_DELETE_SET, or to BRIDGE_KEEP_SET if \
+             a wipe of the bridge must keep its rows"
+        );
+    }
+
+    /// A completed message with one transfer, not counted yet.
+    async fn index_message(db: &DatabaseConnection, id: i64) {
+        crosschain_messages::Entity::insert(crosschain_messages::ActiveModel {
+            id: ActiveValue::Set(id),
+            bridge_id: ActiveValue::Set(1),
+            status: ActiveValue::Set(MessageStatus::Completed),
+            init_timestamp: ActiveValue::Set(old_timestamp()),
+            src_chain_id: ActiveValue::Set(1),
+            dst_chain_id: ActiveValue::Set(Some(100)),
+            src_tx_hash: ActiveValue::Set(Some(vec![0xab; 32])),
+            sender_address: ActiveValue::Set(Some(vec![0x11; 20])),
+            recipient_address: ActiveValue::Set(Some(vec![0x22; 20])),
+            ..Default::default()
+        })
+        .exec(db)
+        .await
+        .unwrap();
+        crosschain_transfers::Entity::insert(crosschain_transfers::ActiveModel {
+            message_id: ActiveValue::Set(id),
+            bridge_id: ActiveValue::Set(1),
+            index: ActiveValue::Set(0),
+            token_src_chain_id: ActiveValue::Set(1),
+            token_dst_chain_id: ActiveValue::Set(100),
+            src_amount: ActiveValue::Set(Some(BigDecimal::from(100u64))),
+            dst_amount: ActiveValue::Set(Some(BigDecimal::from(100u64))),
+            token_src_address: ActiveValue::Set(Some(vec![0x33; 20])),
+            token_dst_address: ActiveValue::Set(Some(vec![0x44; 20])),
+            asset_linkage: ActiveValue::Set(Some(TransferAssetLinkage::Mirror)),
+            ..Default::default()
+        })
+        .exec(db)
+        .await
+        .unwrap();
+    }
+
+    /// Indexes the same two messages and projects their statistics.
+    async fn index_and_count(db: &InterchainDatabase) {
+        for id in [1, 2] {
+            index_message(&db.db, id).await;
+        }
+        db.backfill_stats_until_idle(&IndexedChains::AllIndexed)
+            .await
+            .unwrap();
+        db.recompute_stats_chains().await.unwrap();
+    }
+
+    /// Every aggregate of the database, without its timestamps.
+    async fn aggregates(db: &DatabaseConnection) -> Vec<String> {
+        let mut all = Vec::new();
+        for table in [
+            "stats_messages",
+            "stats_messages_days",
+            "stats_asset_edges",
+            "stats_chains",
+            "stats_chains_by_bridge",
+        ] {
+            let rows = db
+                .query_all(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    format!(
+                        "SELECT (to_jsonb(t) - 'created_at' - 'updated_at')::text AS row \
+                         FROM {table} t ORDER BY 1"
+                    ),
+                ))
+                .await
+                .unwrap();
+            assert!(!rows.is_empty(), "{table} is counted into");
+            all.extend(rows.iter().map(|row| {
+                let row: String = row.try_get("", "row").unwrap();
+                format!("{table}: {row}")
+            }));
+        }
+        all
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_wipe_then_resync_counts_every_message_and_transfer_once() {
+        let guard = init_db("wipe_resync_counts_once").await;
+        let db = InterchainDatabase::new(guard.client());
+        seed_chains_and_bridge(&db.db, &[1, 100]).await;
+        index_and_count(&db).await;
+        let fresh = aggregates(&db.db).await;
+
+        let tx = db.db.begin().await.unwrap();
+        delete_bridge_rows(&tx, 1).await.unwrap();
+        tx.commit().await.unwrap();
+        index_and_count(&db).await;
+
+        assert_eq!(aggregates(&db.db).await, fresh);
+    }
+
+    /// A merge writes the edges of every bridge that uses the asset, then their
+    /// transfers.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs database"]
+    async fn test_wipe_does_not_deadlock_with_an_asset_merge_of_another_bridge() {
+        let guard = init_db("wipe_against_a_merge").await;
+        let db = InterchainDatabase::new(guard.client());
+        seed_chains_and_bridge(&db.db, &[1, 100]).await;
+        index_and_count(&db).await;
+        let merge = db.db.begin().await.unwrap();
+        merge
+            .execute_unprepared("UPDATE stats_asset_edges SET transfers_count = transfers_count")
+            .await
+            .unwrap();
+
+        let wipe = tokio::spawn({
+            let db = db.clone();
+            async move {
+                let tx = db.db.begin().await?;
+                delete_bridge_rows(&tx, 1).await?;
+                tx.commit().await
+            }
+        });
+        let waiting = "SELECT count(*) AS n FROM pg_stat_activity \
+                       WHERE datname = current_database() AND wait_event_type = 'Lock' AND $1";
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while one_bigint(db.db.as_ref(), waiting.to_string(), true.into())
+            .await
+            .unwrap()
+            == 0
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the wipe never waited"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        merge
+            .execute_unprepared(
+                "SET LOCAL lock_timeout = '500ms'; \
+                 UPDATE crosschain_transfers SET stats_processed = stats_processed",
+            )
+            .await
+            .expect("the wipe holds no transfer while it waits for an edge");
+        merge.commit().await.unwrap();
+
+        wipe.await.unwrap().unwrap();
     }
 }

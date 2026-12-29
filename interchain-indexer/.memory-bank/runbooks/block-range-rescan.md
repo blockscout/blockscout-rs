@@ -65,9 +65,11 @@ process with every bridge disabled rejects every pair as not a target.
 ## One Request At A Time
 
 Send one request, wait until it has drained (see the procedure), then send the
-next. The method does not lock the rows of a pair: two requests for the same pair
-at the same time both pass the checks and write overlapping rows. No data is
-lost, but `failed_blocks` is over-reported until the rows are resolved.
+next. A request holds the operation lock of its bridges while it checks and
+writes, so a second request for one of them at the same moment gets `409`. So
+does a request during a `stopBridge`, `startBridge` or `wipeBridge` of the
+bridge (see [bridge-lifecycle.md](bridge-lifecycle.md)). A dry run takes no
+lock.
 
 ## Procedure
 
@@ -172,6 +174,8 @@ phase is returned in one message, separated by `; `.
     `chain <c> <from>..<to>`. Wait until it has drained and send the request
     again.
 - **401**: no valid key; the same for a dry run.
+- **409**: another operation is in progress on one of the bridges, or the
+  service is shutting down. Nothing was written. Retry.
 
 ## Caveats
 
@@ -184,14 +188,16 @@ phase is returned in one message, separated by `; `.
 - `reason` of a stored row is a reference only. A failing replay chunk or a later
   merge overwrites it, so do not use it to find the rows of a request (see the
   query in the procedure).
-- A request for a bridge whose indexer has stopped or escalated is accepted and
+- A request for a bridge whose indexer is stopped or failed is accepted and
   waits as `failed_blocks` until the next successful start. The method does not
   check the state of the indexer.
+- A wipe of the bridge deletes its queued ranges.
 - The estimate is approximate. The replay budget (`max_chunks_per_pass`) is
   shared with the real failed ranges of the bridge, and chunks that fail or get
   narrower take longer.
-- Stopping the process between a range being resolved and the buffer flush loses
-  part of that work. Send the request again after the process is back.
+- A crash or a forced stop between a range being resolved and the buffer flush
+  loses part of that work. A graceful stop writes the buffer first. After a
+  crash or a `drained: false`, send the request again.
 - A one-sided window leaves permanent `pending_messages`; on AMB it also leaves
   signatures in memory.
 - Traps to know before reading the result:

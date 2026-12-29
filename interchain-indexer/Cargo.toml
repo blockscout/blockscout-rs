@@ -38,6 +38,7 @@ env-collector = { git = "https://github.com/blockscout/blockscout-rs", rev = "fa
 futures = { version = "0.3" }
 governor = { version = "0.10.0" }
 hex = { version = "0.4" }
+hmac = { version = "0.12" }
 hex-literal = { version = "0.4" }
 interchain-indexer-entity = { path = "./interchain-indexer-entity" }
 interchain-indexer-filters = { path = "./interchain-indexer-filters" }
@@ -82,6 +83,7 @@ strum_macros = { version = "0.27" }
 tempfile = { version = "3" }
 thiserror = { version = "2.0.10" }
 tokio = { version = "1.47", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 tonic = { version = "0.14" }
 tonic-prost = { version = "0.14" }
 tonic-prost-build = { version = "0.14" }

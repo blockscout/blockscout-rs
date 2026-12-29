@@ -38,13 +38,29 @@ pub trait CrosschainIndexer: Send + Sync {
     fn name(&self) -> String;
     fn description(&self) -> String;
     async fn start(&self) -> Result<(), Error>;
-    async fn stop(&self);
+    fn lifecycle(&self) -> &InstanceLifecycle;
     fn get_state(&self) -> CrosschainIndexerState;
     fn get_status(&self) -> CrosschainIndexerStatus;
 }
 ```
 
-States: `Idle` → `Running` → `Idle` or `Failed(String)`
+States: `Idle` → `Running` → `Stopping` → `Stopped`, or `Failed(String)`.
+
+An instance is one-shot. `start` hands its indexing future, maintenance loop and
+drain to `InstanceLifecycle` (`indexer/lifecycle.rs`), which all indexers share.
+There is no per-indexer `stop`. A graceful stop lets both tasks finish their unit
+of work and then drains the `MessageBuffer`; a forced stop aborts. A task that
+ends by itself ends the whole instance as `Failed`.
+
+### BridgeSupervisor
+
+Location: `interchain-indexer-server/src/supervisor/`
+
+Owns the indexer of every enabled bridge: builds a fresh instance with its own
+database pool on each start, stops it, fences its database sessions, and runs
+operations on one bridge under that bridge's lock. The shutdown of the service
+and the `stopBridge`, `startBridge` and `wipeBridge` methods go through it
+(ADR-024).
 
 ### OP Interop Indexer
 

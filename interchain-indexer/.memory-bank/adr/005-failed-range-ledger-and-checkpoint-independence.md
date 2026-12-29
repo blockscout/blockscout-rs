@@ -157,6 +157,17 @@ write's failure fatal for the pair.** Under a bidirectional catch-up the same
 failure silently drops `[new_floor, old_floor - 1]`, which is exactly the class of
 loss this ADR exists to eliminate.
 
+*Amended 2026-12-23:* the graceful drain exists (ADR-024). A normal stop, by
+`stopBridge` or a shutdown of the service, lets the batch in progress finish,
+its `record` included, and then writes the whole message buffer. For such a
+stop, two limitations listed under Consequences are closed: `resolve` before the
+work is durable, and the same shape in catch-up completion. They stay open for a
+crash, for a forced stop (also the one that follows a missed drain deadline or a
+failed drain) and for an instance that died by itself. The other limitations are
+unchanged. AMB and xDai correlation state is still lost, and a graceful stop loses
+more of it than an abort did, above all during catch-up: the drained entries no
+longer hold the cursor back, so those blocks are not read again.
+
 ## Alternatives Considered
 
 ### Alternative 1: Full acknowledgement protocol in `LogStream`

@@ -84,8 +84,8 @@ that could escalate it.
   `amb/events.rs` holds the cross-chain correlation maps
 - `interchain-indexer-logic/src/indexer/evm/log_stream_builder.rs` — shared
   per-chain stream construction, checkpoint restore, scan-floor seeding
-- `interchain-indexer-server/src/indexers.rs` — `spawn_configured_indexers`,
-  one indexer per bridge
+- `interchain-indexer-server/src/indexers.rs` — `build_indexer`; and
+  `supervisor/mod.rs`, which starts one instance per bridge
 - `interchain-indexer-logic/src/provider_layers.rs` — per-node `max_rps`
   limiter, `RPC_HTTP_TIMEOUT`, `mark_error` / cooldown
 - `scripts/indexing_throughput.py`, `scripts/indexing_coupling.py` — the two
@@ -96,7 +96,7 @@ that could escalate it.
 
 | Element | Role |
 | --- | --- |
-| `CrosschainIndexer::start` | spawns exactly one tokio task per bridge |
+| `CrosschainIndexer::start` | one indexing task per bridge, next to the buffer maintenance task (ADR-024) |
 | `RangeDriver<P>` | owns the run loop for a whole bridge; its retry future owns one persistent `RetryScheduler`, while N handlers share `&self` |
 | `RangeProcessor` | per-bridge trait; every method already takes `chain_id` |
 | `LogStream` | one per `(bridge, chain)`, internally two sub-streams |
@@ -105,9 +105,9 @@ that could escalate it.
 
 ## Step-by-Step Flow
 
-1. `spawn_configured_indexers` builds one indexer per enabled bridge and calls
-   `start()` on each. Each `start()` does its own `tokio::spawn`, so **bridges
-   are genuinely parallel** on the multi-thread runtime.
+1. `BridgeSupervisor` builds one indexer per enabled bridge and calls `start()`
+   on each. Each instance runs in tasks of its own, so **bridges are genuinely
+   parallel** on the multi-thread runtime.
 2. Inside a bridge, `run()` calls `build_log_stream_for_chain` per chain and
    collects `Vec<(chain_id, stream)>` — the streams are **not** merged.
 3. `RangeDriver::run` wraps each chain in its own `while let` handler future and

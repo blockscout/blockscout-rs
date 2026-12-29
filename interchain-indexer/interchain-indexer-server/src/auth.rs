@@ -8,6 +8,7 @@
 
 use crate::settings::WriteApiSettings;
 use anyhow::{Context, bail, ensure};
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fmt, sync::Arc};
 
@@ -137,6 +138,27 @@ impl WriteApiAuth {
                 );
                 tonic::Status::unauthenticated(UNAUTHENTICATED_MESSAGE)
             })
+    }
+
+    /// Signs a challenge for `actor` with a secret only this catalogue holds:
+    /// the digest of the actor's key. `None` for an actor it has no key of.
+    pub(crate) fn sign_challenge(&self, actor: &Actor, message: &[u8]) -> Option<[u8; 32]> {
+        let mac = self.challenge_mac(actor, message)?;
+        Some(mac.finalize().into_bytes().into())
+    }
+
+    /// Whether `tag` is what [`Self::sign_challenge`] gives for `actor` and
+    /// `message`, compared in constant time.
+    pub(crate) fn verify_challenge(&self, actor: &Actor, message: &[u8], tag: &[u8]) -> bool {
+        self.challenge_mac(actor, message)
+            .is_some_and(|mac| mac.verify_slice(tag).is_ok())
+    }
+
+    fn challenge_mac(&self, actor: &Actor, message: &[u8]) -> Option<Hmac<Sha256>> {
+        let (_, digest) = self.keys.iter().find(|(name, _)| name == actor.name())?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(digest).ok()?;
+        mac.update(message);
+        Some(mac)
     }
 
     fn resolve(&self, presented: Option<&[u8]>) -> Result<&str, AuthFailure> {

@@ -8,7 +8,8 @@ use dashmap::{
     DashMap,
     mapref::{entry::Entry as DashEntry, one::RefMut},
 };
-use tokio::{sync::RwLock, task::JoinHandle};
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     buffer_item::BufferItem,
@@ -272,19 +273,22 @@ impl<T: Consolidate + Default> MessageBuffer<T> {
         self.inner.contains_key(key)
     }
 
-    /// Start the background maintenance loop.
-    pub async fn start(self: Arc<Self>) -> Result<JoinHandle<()>> {
-        let buffer = Arc::clone(&self);
-        Ok(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(buffer.config.maintenance_interval);
-            loop {
-                interval.tick().await;
-                if let Err(e) = buffer.run().await {
-                    metrics::BUFFER_MAINTENANCE_ERRORS_TOTAL.inc();
-                    tracing::error!(error = ?e, "buffer maintenance failed");
+    /// The background maintenance loop. Returns at `stop`; a cycle in progress
+    /// runs to its end.
+    pub async fn maintenance_loop(self: Arc<Self>, stop: CancellationToken) {
+        let mut interval = tokio::time::interval(self.config.maintenance_interval);
+        loop {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => break,
+                _ = interval.tick() => {
+                    if let Err(e) = self.run().await {
+                        metrics::BUFFER_MAINTENANCE_ERRORS_TOTAL.inc();
+                        tracing::error!(error = ?e, "buffer maintenance failed");
+                    }
                 }
             }
-        }))
+        }
     }
 }
 

@@ -48,6 +48,7 @@ strum = { workspace = true }
 strum_macros = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 tonic = { workspace = true }
 tower = { workspace = true }
 tracing = { workspace = true }
@@ -63,3 +64,4 @@ interchain-indexer-migration = { workspace = true }
 pretty_assertions = { workspace = true }
 rstest = { workspace = true }
 sea-orm-migration = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

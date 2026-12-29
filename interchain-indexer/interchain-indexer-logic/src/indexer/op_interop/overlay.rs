@@ -128,15 +128,21 @@ pub(super) struct TickReport {
     pub(super) processed_logs: usize,
 }
 
-/// One chain's overlay, forever. Ticks every `pull_interval_ms`
-/// (`MissedTickBehavior::Delay`). Never returns; dropped with the indexer's
-/// run future.
+/// One chain's overlay. Ticks every `pull_interval_ms`
+/// (`MissedTickBehavior::Delay`) until the stop, at which it returns.
 pub(super) async fn run_chain(ctx: RunContext, chain_id: i64) {
     let mut interval = tokio::time::interval(ctx.settings.pull_interval_ms);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut state = OverlayState::default();
     loop {
-        interval.tick().await;
+        if ctx
+            .stop
+            .run_until_cancelled(interval.tick())
+            .await
+            .is_none()
+        {
+            return;
+        }
         tick(&ctx, chain_id, &mut state).await;
     }
 }
@@ -179,7 +185,11 @@ pub(super) async fn tick(ctx: &RunContext, chain_id: i64, state: &mut OverlaySta
     }
 
     // 2. Latest.
-    let (head, head_time) = match resolve_latest_header(provider).await {
+    let latest = resolve_latest_header(provider);
+    let Some(latest) = ctx.stop.run_until_cancelled(latest).await else {
+        return report;
+    };
+    let (head, head_time) = match latest {
         Ok(Some((head, head_time))) => {
             LOG_STREAM_HEAD_BLOCK
                 .with_label_values(&[&bridge_id.to_string(), &chain_id.to_string(), "latest"])
@@ -208,7 +218,11 @@ pub(super) async fn tick(ctx: &RunContext, chain_id: i64, state: &mut OverlaySta
         Some(next_from) => next_from,
         None => {
             let tag = CONFIRMATION_TAG;
-            match resolve_head_block(provider, tag).await {
+            let tag_head = resolve_head_block(provider, tag);
+            let Some(tag_head) = ctx.stop.run_until_cancelled(tag_head).await else {
+                return report;
+            };
+            match tag_head {
                 Ok(Some(tag_head)) => {
                     let next_from = tag_head.saturating_add(1);
                     state.next_from = Some(next_from);
@@ -277,7 +291,11 @@ pub(super) async fn tick(ctx: &RunContext, chain_id: i64, state: &mut OverlaySta
             return report;
         }
     };
-    let logs: Vec<Log> = match fetch_logs(provider.clone(), &filter, from, to).await {
+    let fetch = fetch_logs(provider.clone(), &filter, from, to);
+    let Some(fetched) = ctx.stop.run_until_cancelled(fetch).await else {
+        return report;
+    };
+    let logs: Vec<Log> = match fetched {
         Ok(logs) => logs,
         Err(err) => {
             if is_get_logs_error_silent(&err) {
@@ -304,6 +322,9 @@ pub(super) async fn tick(ctx: &RunContext, chain_id: i64, state: &mut OverlaySta
 
     // 6. Process, under the reach lock: the confirmed stream raises the reach
     // before it writes, so a log at or below it is its own.
+    if ctx.stop.is_cancelled() {
+        return report;
+    }
     let missing_block = logs.iter().any(|log| log.block_number.is_none());
     {
         let reach = progress.confirmed_reach.lock().await;
@@ -862,5 +883,32 @@ mod tests {
 
         assert_eq!(report.swept.map(|outcome| outcome.retracted), Some(1));
         all_rows_have_state(&db, "retracted").await;
+    }
+
+    #[rstest::rstest]
+    #[case::fetch_still_parked(false)]
+    #[case::fetch_answered_at_the_stop(true)]
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_overlay_stop_during_a_fetch_processes_nothing(#[case] answered: bool) {
+        let (_guard, db) = setup(&format!("op_overlay_stop_during_fetch_{answered}")).await;
+        let gate = LogsGate::default();
+        let mock = HeadMockService::new(895_800, vec![TaggedHead::Block(895_689)])
+            .with_logs(vec![ScriptedLogs::Gated(relay_logs(), gate.clone())]);
+        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock).await;
+
+        let task = tokio::spawn(run_chain(ctx.clone(), DESTINATION));
+        gate.entered().await;
+        // No await in between: the task sees both at once.
+        if answered {
+            gate.release();
+        }
+        ctx.stop.cancel();
+
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("run_chain returns")
+            .unwrap();
+        assert!(ledger(&db).await.is_empty(), "nothing was processed");
     }
 }

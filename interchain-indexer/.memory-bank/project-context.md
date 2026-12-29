@@ -35,11 +35,12 @@ current production logic is concentrated in the Avalanche path.
 
 - `interchain-indexer-server`
   - service startup, config loading, provider construction, API services, and
-    indexer spawning
+    the indexer lifecycle
   - primary entrypoints:
     - `src/bin/interchain-indexer-server.rs`
     - `src/server.rs`
     - `src/indexers.rs`
+    - `src/supervisor/`
     - `src/config.rs`
     - `src/settings.rs`
     - `src/services/bridge_proto.rs` — builds the `Bridge` proto message,
@@ -81,6 +82,10 @@ current production logic is concentrated in the Avalanche path.
 - Provider pools
   - Alloy HTTP providers created from chain RPC definitions
   - source: `interchain-indexer-server/src/config.rs`
+- `BridgeSupervisor`
+  - owns the indexer of every enabled bridge: start, stop, database fence,
+    shutdown (ADR-024)
+  - source: `interchain-indexer-server/src/supervisor/`
 - `AvalancheIndexer`
   - per-bridge indexer implementation for Teleporter / ICTT
   - source: `interchain-indexer-logic/src/indexer/avalanche/mod.rs`

@@ -117,3 +117,15 @@ http:
     - selector: blockscout.interchainIndexer.v1.InterchainAdminService.RescanBlockRanges
       post: /api/v1/admin/indexing:rescanBlockRanges
       body: "*"
+
+    - selector: blockscout.interchainIndexer.v1.InterchainAdminService.StopBridgeIndexer
+      post: /api/v1/admin/indexing:stopBridge
+      body: "*"
+
+    - selector: blockscout.interchainIndexer.v1.InterchainAdminService.StartBridgeIndexer
+      post: /api/v1/admin/indexing:startBridge
+      body: "*"
+
+    - selector: blockscout.interchainIndexer.v1.InterchainAdminService.WipeBridge
+      post: /api/v1/admin/indexing:wipeBridge
+      body: "*"
