@@ -160,9 +160,11 @@ impl InterchainAdminServiceImpl {
         };
         let auth = self.auth.clone();
         let (accept, accepted) = oneshot::channel();
+        let bridge_ids = BTreeSet::from([bridge_id]);
         // The task goes on when the request is dropped.
-        self.supervisor
-            .exclusive(&BTreeSet::from([bridge_id]), move |guards| async move {
+        let operation = self
+            .supervisor
+            .exclusive(&bridge_ids, move |guards| async move {
                 let guard = &guards[0];
                 // Under the lock: checked before it, a delayed second request
                 // could pass, wait for the first wipe and wipe the bridge
@@ -177,7 +179,13 @@ impl InterchainAdminServiceImpl {
                     job.run(guard).await;
                 }
             })?;
-        accepted.await.context("the wipe task failed")??;
+        let verdict = accepted.await.context("the wipe task failed")?;
+        if verdict.is_err() {
+            // The refusal must not overtake the release of the bridge: the next
+            // request would find it busy.
+            let _ = operation.await;
+        }
+        verdict?;
 
         Ok(WipeBridgeResponse {
             impact: None,
