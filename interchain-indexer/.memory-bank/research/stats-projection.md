@@ -68,7 +68,9 @@ getting that wrong either strands data or double-counts it.
   *finality* half of eligibility, not the whole gate.
 - `message_countable_condition(indexed)` — the actual eligibility gate:
   `finalized_message_stats_condition() OR chain_unindexed_condition(dst
-  unindexed for this bridge)`
+  unindexed for this bridge)`, and in both branches not an OP interop message
+  with `op_interop.final = false`: one of its active legs is not final, or its
+  send is retracted (ADR-025)
 - `crosschain_messages`
 - `stats_messages`
 - `stats_messages_days`

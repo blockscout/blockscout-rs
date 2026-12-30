@@ -335,8 +335,9 @@ docs still describe them.
     identifier mismatch. The new relay's `ExecutingMessage` was linked to the
     message only once the re-included send was read. The dropped message
     ended `invalidated` with every leg `retracted`, `dst_tx_hash` NULL, and
-    the retracted relay and its identifier still shown in `extra`. Not
-    exercised: an indexer restart between a reorg and the sweep.
+    the retracted relay and its identifier still shown in `extra`. Supersim
+    did not exercise an indexer restart between a reorg and the sweep; the
+    op-supernode devnet (below) did.
   - **Status history is recoverable from the ledger, in observation time.**
     `op_interop_events` rows are never deleted, a row's state only moves
     `provisional → confirmed | retracted`, and each move has its own
@@ -354,8 +355,124 @@ docs still describe them.
     writes no ledger row (only `expiry_deadline` is kept); `relayable` is
     never stored; a reindex rebuilds confirmed rows only; and a replay applies
     the current fold, not the rules that were in force at the time.
+    *Update 2026-12-29:* the finality reader can also move a row
+    `confirmed → retracted` and `retracted → confirmed` (ADR-025). Only the
+    last retraction time is kept, so such a timeline can no longer be rebuilt
+    in full.
   - `anvil_reorg` mines its replacement blocks with a single timestamp, so a
     stand built on it cannot show an `init_timestamp` change.
+  - Supersim has no op-node, batcher, derivation or supernode: its `safe` is
+    a fixed offset and nothing replaces a block by itself. The supernode
+    devnet below covers what it cannot.
+- **[V] Update 2026-12-16, replacement and L1 reorg on op-supernode:** a
+  local harness, not committed here, ran optimism `develop` `167f6701be`
+  (2026-12-11).
+  - **Setup.** The op-devstack preset `NewTwoL2SupernodeInterop`
+    (`op-devstack/presets/twol2.go`), in process. Chains 901/902 with 2 s
+    blocks and op-reth ELs; a geth L1 with 3 s blocks. Its predeploys are the
+    testnet pair's Lagoon set (`CrossL2Inbox` 1.1.0, messenger 2.1.0,
+    `SuperchainETHBridge` 2.0.0, grammar `version 1`). The interop filter is
+    permissive, so an invalid executing message reaches a block and the
+    supernode itself replaces it.
+  - **Levers.** They follow optimism's acceptance tests
+    (`op-acceptance-tests/tests/interop/reorgs/init_exec_msg_test.go`,
+    `l2_reorgs_after_l1_reorg_test.go`):
+    - interop pause;
+    - batcher and sequencer stop;
+    - rebuild an L2 from a height with chosen transactions;
+    - hand-built L1 blocks and an L1 fork.
+  - **Lag.** Out of the box `safe` trails `latest` by at most ~6 s. A local
+    patch makes two values settable: the virtual op-nodes'
+    `VerifierConfDepth` (D, in L1 blocks; op-node's `verifier.l1-confs`
+    defaults to 0) and the L1 finality distance (F). Measured, in L2 blocks:
+    - `latest − safe` ≈ 1.5·D + 1.6;
+    - `latest − finalized` ≈ 1.5·max(F, D) + 1.6;
+    - at D = 12, F = 20: 19.5 and 31.8.
+  - **EL `safe` is cross-safe.** Interop was paused. Local-safe passed both
+    legs by more than 10 blocks, while cross-safe, EL `safe` and EL
+    `finalized` stayed at the pause point:
+    - every 1 s sample had EL `safe` equal to the supernode's cross-safe, by
+      number and by hash;
+    - the message stayed `pending_finality`;
+    - it turned `completed` 2.3 s after the resume.
+
+    ADR-018 is built on this premise.
+  - **Protocol-driven replacement, all cases passed.** Final states match
+    the ADR-022 fold; `indexer_failures` stayed empty, with no WARN.
+    - **Invalid relay.** The relay's `Identifier` named `logIndex + 1`. About
+      39 s after the relay, when local-safe reached its block, the supernode
+      replaced that block with a deposits-only one. The sweep retracted both
+      relay rows, giving `initiated`; a valid relay then gave `completed`.
+      op-reth did not put the dropped relay back into its pool, so there was
+      no replace loop.
+    - **Same, with the indexer stopped across the replacement.** The
+      provisional rows were written and the overlay state lost. Within 2 s of
+      the restart, the confirmed stream read the replaced block and the sweep
+      retracted the stale rows. Same end state. This is the restart case
+      supersim did not cover.
+    - **Source dropped.** The send's nonce was reused by another transaction
+      in a rebuilt block. The supernode replaced the relay's block (a
+      cascade), and the message went `invalidated`, with all three legs
+      retracted in one sweep.
+    - **Source re-included at the same position.** The block hash is new (a
+      new L1 origin); the number, `logIndex` and timestamp are the same. The
+      relay's `Identifier` still held, the supernode kept the destination
+      block, and the message completed on the new source leg, without
+      `identifier_mismatch`.
+    - **Source re-included one block later.** The relay's block was replaced.
+      The message went `pending_finality` → `initiated`, then `completed`
+      after a new relay. Unlike supersim's move it never showed
+      `invalidated`: the new source block was already at or below `safe` when
+      the sweep retracted the old one, so the same cycle confirmed it.
+    - **Timing.** A replacement took about one confirmation delay (~40 s at
+      D = 12). After it, cross-safe could lag local-safe by up to ~75 s.
+  - **`safe` is not monotonic; `finalized` was.** The EL `safe` of every
+    chain in the set moved back in three ways:
+    - **During each supernode invalidation,** it dropped to the finalized
+      head for 2–4 s and came back with the same hashes. No block changed.
+    - **During an L1 reorg (below), before the reset,** it stepped back one
+      block at a time, on blocks that were replaced later. This is the
+      supernode's "drift" rewind of cross-safe.
+    - **During an L1 reorg, at the reset,** it dropped to the finalized
+      head, for 11–16 s. On the young stand that head was still genesis, so
+      `safe` read 0. After the reset `safe` once stepped back one block and
+      returned to the same block a second later.
+
+    The EL `finalized` never moved back in any run, not even while the
+    devnet's L1 `finalized` label went back 18 blocks for ~9 s: the supernode
+    ignored the lower L1 signal, kept its cached head and logged
+    `ignoring old L1 finalized block signal!`. Instead, `finalized` stalled
+    (26 s and 70 s) and then jumped (33 blocks). The confirmed stream waited
+    every time (head behind cursor).
+  - **L1 reorg below `safe`: ADR-018's "Not closed" item, reproduced** (two
+    runs, D = 12, F = 60).
+    - **The run.** A message was sent (901/55) and relayed (902/56). The L1
+      origin of both blocks was the hand-built L1 block 37. The message
+      reached `completed`. L1 was then forked from block 34, above L1
+      finality.
+    - **The chains.** Both L2s rewound. The send was re-included two blocks
+      lower (901/53, same tx), and the relay disappeared: no receipt,
+      `successfulMessages` false, the relayer's nonce on 902 back to 0. The
+      real state is `initiated`.
+    - **The indexer** kept the message `completed` and counted in
+      `stats_messages`, with `confirmed` ledger rows on the two orphaned
+      block hashes. Its realtime stream resumed at 59, the height after its
+      cursor, and never read 901/53. Nothing logged a WARN or wrote a failure
+      row.
+    - **A restart did not change it.** The stored cursors (55/56) are above
+      the re-included send.
+    - **Rerun on an aged stand (2026-12-17).** EL `finalized` was 71 at the
+      fork and the first changed L2 block was 140. The send moved from
+      901/142 to 901/141 and the relay vanished. The indexer showed the same
+      gap: `completed` and counted, ledger rows `confirmed` on orphaned
+      hashes, 901/141 never read, no failure row and no ERROR. The gap does
+      not depend on `finalized` being at genesis.
+    - **The trigger.** The L1 reorg must be deeper than the derivation conf
+      depth, for L2 `safe` to move back. To change L2 blocks it must also be
+      deeper than the sequencer conf depth (`sequencer.l1-confs`, default 4),
+      because their L1 origins have to change. A shallower reorg re-includes
+      the batches, and the same blocks are derived again.
+    - *Update 2026-12-29:* closed by ADR-025 for blocks above `finalized`.
 - **[V] Update 2026-12-01:** `sepolia-devnet-2` (420130015), `-3`
   (420130018) and `-6` (420130021) activated Lagoon at the same time (blocks
   6259153, 4705993, 1114123), but they were not migrated into an interop set.
@@ -598,6 +715,18 @@ struct Identifier { address origin; uint256 blockNumber; uint256 logIndex; uint2
   run as a Light CL following a supernode its operator runs or trusts; an
   `eth_*` endpoint from a provider cannot stand in, and OP runs no public
   follow source. Safe heads of the set's chains advance together.
+- **[V] Update 2026-12-16 (op-supernode devnet; see *Chains, devnets, and
+  Base*):** the EL `safe` equals the supernode's cross-safe, by hash. This
+  holds while interop is paused and local-safe runs ahead.
+  - **An L1 reorg can still move it back.** `op-supernode/safety-labels.md`
+    keeps the label's promise of no revert only "barring L1 reverts". A
+    reorg deeper than the derivation conf depth moves `safe` back. A reorg
+    deeper than the sequencer conf depth also replaces the blocks under it.
+  - **`safe` is not monotonic.** It drops to the finalized head during an
+    invalidation and at the reset after an L1 reorg. Around that reset it
+    also steps back one block at a time. `finalized` never moved back on the
+    devnet: op-supernode ignores a lower L1 finalized signal and keeps its
+    cached head.
 
 ## Step-by-Step Flow
 
@@ -889,6 +1018,11 @@ never expire; messages to non-member chains stay pending forever.
 - **RPC not supernode-wired.** `safe` and `finalized` advance without
   cross-chain checks; the index looks consistent but carries no cross-chain
   guarantee.
+- **L1 reorg below `safe`.** Confirmed rows, statuses and stats from the
+  replaced blocks stay. A leg re-included below the realtime cursor is never
+  read. On the op-supernode devnet this left a false `completed`, counted in
+  stats. Nothing logs it, and a restart does not change it (ADR-018).
+  *Update 2026-12-29:* closed by ADR-025 for blocks above `finalized`.
 - **Late events without a row.** `MessageExpired` or `RefundETH` for a message
   not indexed (before the scan floor) must not create phantom messages; same
   rule as ADR-015.

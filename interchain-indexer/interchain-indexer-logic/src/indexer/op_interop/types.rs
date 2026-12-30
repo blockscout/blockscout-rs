@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Blockscout
 
+use std::collections::HashSet;
+
 use alloy::{
     primitives::{Address, B256, Bytes, ChainId, U256, keccak256},
     sol_types::SolValue,
@@ -57,6 +59,12 @@ pub(crate) struct SourceLeg {
     /// `exec_ts <= expiry_deadline`. Payloads stored before slice 7 have none.
     #[serde(default)]
     pub(crate) expiry_deadline: Option<NaiveDateTime>,
+    /// The leg's block is final and checked against the final chain (ADR-025).
+    /// Set by `Message::mark_final` or `Message::settle_range`, meaningful only
+    /// with `Confirmed`. Absent in payloads stored before ADR-025: they read as
+    /// not final.
+    #[serde(default)]
+    pub(crate) finalized: bool,
 }
 
 /// A `MessageExpired` log of the source chain: the on-chain proof of the
@@ -168,6 +176,9 @@ pub(crate) struct DestinationLeg {
     /// Journal state of this log; see [`SourceLeg::state`].
     #[serde(default)]
     pub(crate) state: OpInteropEventState,
+    /// See [`SourceLeg::finalized`].
+    #[serde(default)]
+    pub(crate) finalized: bool,
 }
 
 impl DestinationLeg {
@@ -183,7 +194,7 @@ impl DestinationLeg {
 /// must be `#[serde(default)]` and come with a test that an old-form payload
 /// still deserializes: a payload that fails to deserialize fails the block
 /// that touched it, forever.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Message {
     /// Every distinct `SentMessage` log seen for this message, by
     /// `(block_hash, log_index)`, in arrival order: a re-included source is a
@@ -195,30 +206,34 @@ pub(crate) struct Message {
     #[serde(default, alias = "destination", deserialize_with = "one_or_many")]
     pub(crate) destinations: Vec<DestinationLeg>,
     /// Proof, put in by the expiry job, that a destination clock passed this
-    /// message's deadline (ADR-023): the confirmed frontier (a confirmed
-    /// fact), or the overlay's coverage clock above it (a provisional fact).
+    /// message's deadline (ADR-023): the confirmed and final frontier (a
+    /// confirmed fact), or the overlay's coverage clock above it (a provisional
+    /// fact).
     /// The fold reads it. Stored only when it proves expiry
     /// (`prove_clock_expiry`); a provisional fact is replaced by a confirmed
     /// one (the upgrade); never cleared.
     #[serde(default)]
     pub(crate) clock_expiry: Option<ClockExpiry>,
-    /// The on-chain `MessageExpired` of this message, from the confirmed read.
+    /// The on-chain `MessageExpired` of this message, from a read at or below
+    /// the final frontier.
     #[serde(default)]
     pub(crate) expired_onchain: Option<ExpiryFact>,
-    /// The `RefundETH` of this message, from the confirmed read.
+    /// The `RefundETH` of this message, from a read at or below the final
+    /// frontier.
     #[serde(default)]
     pub(crate) refund: Option<RefundFact>,
 }
 
 /// Proof, set by the expiry job, that a destination clock passed this
 /// message's deadline with no relay in the entry: the destination's confirmed
-/// frontier, or (provisional) the overlay's coverage clock above it.
+/// and final frontier (ADR-025), or (provisional) the overlay's coverage clock
+/// above it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ClockExpiry {
     pub(crate) frontier_block: u64,
     pub(crate) frontier_timestamp: NaiveDateTime,
     /// Proven by the overlay's coverage clock, above the destination's
-    /// confirmed frontier: the entry is `expired` but not final until a
+    /// confirmed and final frontier: the entry is `expired` but not final until a
     /// confirmed fact replaces it (ADR-023). Payloads stored before this field
     /// have none and read as `false`: those facts were all proven by the
     /// confirmed frontier.
@@ -254,14 +269,15 @@ pub(crate) enum LegOutcome {
     /// The side already holds this very log; data overwritten (identical),
     /// state unchanged.
     Unchanged,
-    /// The side held this log as provisional; it is confirmed now.
+    /// The side held this log as provisional or retracted; it is confirmed now.
     Confirmed,
     /// A different log for a side that already holds one: a re-inclusion, a
     /// re-relay, or two hashes at one height. Added as a candidate.
     Added,
     /// A second confirmed log for a side that already holds a confirmed one.
     /// Impossible on a canonical chain (nonces are unique per source, the
-    /// messenger rejects a second relay). Added and reported.
+    /// messenger rejects a second relay). Also seen after an L1 reorg, until
+    /// the finality reader retracts the orphan. Added and reported.
     DuplicateLeg,
     /// A leg with another message hash under the same 64-bit key. Dropped.
     KeyCollision,
@@ -272,6 +288,8 @@ trait Leg {
     fn log(&self) -> &LogRef;
     fn state(&self) -> OpInteropEventState;
     fn set_state(&mut self, state: OpInteropEventState);
+    fn finalized(&self) -> bool;
+    fn set_finalized(&mut self, finalized: bool);
     fn message_hash(&self) -> B256;
 }
 
@@ -284,6 +302,12 @@ impl Leg for SourceLeg {
     }
     fn set_state(&mut self, state: OpInteropEventState) {
         self.state = state;
+    }
+    fn finalized(&self) -> bool {
+        self.finalized
+    }
+    fn set_finalized(&mut self, finalized: bool) {
+        self.finalized = finalized;
     }
     fn message_hash(&self) -> B256 {
         self.message_hash
@@ -300,26 +324,39 @@ impl Leg for DestinationLeg {
     fn set_state(&mut self, state: OpInteropEventState) {
         self.state = state;
     }
+    fn finalized(&self) -> bool {
+        self.finalized
+    }
+    fn set_finalized(&mut self, finalized: bool) {
+        self.finalized = finalized;
+    }
     fn message_hash(&self) -> B256 {
         self.message_hash
     }
 }
 
-/// The apply rule of one side. The state only moves forward: a provisional
-/// candidate takes the incoming state; confirmed and retracted never change.
+/// The apply rule of one side, the same as the ledger upsert's: an incoming
+/// `confirmed` always wins, over `retracted` too (the fork flipped back and the
+/// block was read again); any other incoming state moves a provisional
+/// candidate only. A confirmed read cannot revive a leg the finality reader
+/// retracted: at or below the final frontier it is checked against the final
+/// chain first (ADR-025, I2).
 fn apply_leg<L: Leg>(candidates: &mut Vec<L>, mut leg: L) -> LegOutcome {
     if let Some(held) = candidates
         .iter_mut()
         .find(|held| held.log().is_same_log(leg.log()))
     {
         let held_state = held.state();
-        let state = match held_state {
-            OpInteropEventState::Provisional => leg.state(),
-            settled => settled,
+        let state = match (held_state, leg.state()) {
+            (_, OpInteropEventState::Confirmed) => OpInteropEventState::Confirmed,
+            (OpInteropEventState::Provisional, incoming) => incoming,
+            (held, _) => held,
         };
         leg.set_state(state);
+        // A replay never clears the final flag.
+        leg.set_finalized(held.finalized());
         *held = leg;
-        return if held_state == OpInteropEventState::Provisional
+        return if held_state != OpInteropEventState::Confirmed
             && state == OpInteropEventState::Confirmed
         {
             LegOutcome::Confirmed
@@ -374,8 +411,9 @@ fn retract_legs<L: Leg>(candidates: &mut [L], logs: &[(B256, u64)]) -> bool {
                 changed = true;
             }
             OpInteropEventState::Confirmed => {
-                // Unreachable: the confirmed stream writes the ledger before the
-                // buffer, and the sweep selects only provisional rows.
+                // Rare: the row was confirmed after the sweep selected it (a
+                // retry, or the finality reader). The sweep's ledger step skips
+                // it too.
                 tracing::warn!(
                     block_hash = %leg.log().block_hash,
                     log_index = leg.log().log_index,
@@ -388,7 +426,74 @@ fn retract_legs<L: Leg>(candidates: &mut [L], logs: &[(B256, u64)]) -> bool {
     changed
 }
 
+fn mark_final_legs<L: Leg>(candidates: &mut [L], final_frontier: &impl Fn(ChainId) -> u64) -> bool {
+    let mut changed = false;
+    for leg in candidates
+        .iter_mut()
+        .filter(|leg| leg.state() == OpInteropEventState::Confirmed && !leg.finalized())
+    {
+        if leg.log().block_number <= final_frontier(leg.log().chain_id) {
+            leg.set_finalized(true);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// The final chain's verdict on one range of one chain (ADR-025).
+pub(super) struct FinalRange<'a> {
+    pub(super) chain_id: ChainId,
+    pub(super) from: u64,
+    pub(super) to: u64,
+    /// `(block_hash, log_index)` of every log of the range on the final chain.
+    pub(super) canonical: &'a HashSet<(B256, u64)>,
+}
+
+fn settle_legs<L: Leg>(candidates: &mut [L], range: &FinalRange<'_>) -> bool {
+    let mut changed = false;
+    for leg in candidates.iter_mut().filter(|leg| {
+        leg.log().chain_id == range.chain_id
+            && (range.from..=range.to).contains(&leg.log().block_number)
+    }) {
+        let (state, finalized) = if range
+            .canonical
+            .contains(&(leg.log().block_hash, leg.log().log_index))
+        {
+            (OpInteropEventState::Confirmed, true)
+        } else {
+            (OpInteropEventState::Retracted, false)
+        };
+        if leg.state() != state || leg.finalized() != finalized {
+            leg.set_state(state);
+            leg.set_finalized(finalized);
+            changed = true;
+        }
+    }
+    changed
+}
+
 impl Message {
+    /// Applies the final chain's verdict to every leg of `range.chain_id` with
+    /// a block in the range, from any state: a canonical log is `Confirmed` and
+    /// final, any other is `Retracted`. Facts and the clock fact are untouched.
+    /// One mutation of the whole entry, so a moved source is never seen as
+    /// `invalidated`. Unlike [`Self::retract`], it moves confirmed legs.
+    /// Returns whether anything changed.
+    pub(super) fn settle_range(&mut self, range: &FinalRange<'_>) -> bool {
+        let sources = settle_legs(&mut self.sources, range);
+        let destinations = settle_legs(&mut self.destinations, range);
+        sources || destinations
+    }
+
+    /// The one rule of the final flag (ADR-025): a confirmed leg at or below the
+    /// final frontier of its own chain is final. Returns whether a flag was set.
+    /// Never clears one.
+    pub(super) fn mark_final(&mut self, final_frontier: impl Fn(ChainId) -> u64) -> bool {
+        let sources = mark_final_legs(&mut self.sources, &final_frontier);
+        let destinations = mark_final_legs(&mut self.destinations, &final_frontier);
+        sources || destinations
+    }
+
     /// The buffer key's `message_id` of this entry, from the hash of any leg it
     /// holds; `None` for an entry with no leg (it never had a source, so it
     /// never had an expiry item).
@@ -454,6 +559,7 @@ impl Message {
     /// | `expired` by a provisional fact only | confirmed, does not prove yet | unchanged, `false` |
     /// | `expired` by a provisional fact only | provisional | unchanged, `false` (no re-versioning every tick) |
     /// | `expired` by a confirmed fact or an on-chain `MessageExpired` | any | unchanged, `false` (never a downgrade) |
+    /// | source not final | any | unchanged, `false` |
     pub(crate) fn prove_clock_expiry(&mut self, fact: ClockExpiry) -> bool {
         if self.expiry_is_final()
             || (fact.provisional && self.status() == Some(MessageStatus::Expired))
@@ -479,13 +585,12 @@ impl Message {
         apply_fact(&mut self.refund, fact, |fact| &fact.log)
     }
 
-    /// Any candidate on either side is not confirmed.
+    /// Any candidate on either side is not both confirmed and final.
     pub(crate) fn is_unsettled(&self) -> bool {
-        self.sources
-            .iter()
-            .map(Leg::state)
-            .chain(self.destinations.iter().map(Leg::state))
-            .any(|state| state != OpInteropEventState::Confirmed)
+        fn open(leg: &impl Leg) -> bool {
+            leg.state() != OpInteropEventState::Confirmed || !leg.finalized()
+        }
+        self.sources.iter().any(open) || self.destinations.iter().any(open)
     }
 }
 
@@ -659,6 +764,7 @@ mod tests {
             payload_hash: B256::repeat_byte(0xEE),
             state: OpInteropEventState::Confirmed,
             expiry_deadline: None,
+            finalized: true,
         }
     }
 
@@ -685,6 +791,7 @@ mod tests {
             }],
             relay_eth: None,
             state: OpInteropEventState::Confirmed,
+            finalized: true,
         }
     }
 
@@ -1013,6 +1120,13 @@ mod tests {
         assert!(!message.prove_clock_expiry(fact(11)));
         assert_eq!(message.clock_expiry, None);
 
+        // Nor a confirmed source that is not final.
+        let mut message = Message::default();
+        message.apply_source(not_final(source(10, OpInteropEventState::Confirmed)));
+        assert!(!message.prove_clock_expiry(fact(11)));
+        assert!(!message.prove_clock_expiry(pfact(11)));
+        assert_eq!(message.clock_expiry, None);
+
         // Neither can an entry holding a relay.
         let mut message = Message::default();
         message.apply_source(source(10, OpInteropEventState::Confirmed));
@@ -1087,7 +1201,7 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_moves_state_forward_only() {
+    fn test_apply_confirmed_wins_over_any_state() {
         let provisional = with_state(
             source_leg(MESSAGE_0_HASH, 1, 1),
             OpInteropEventState::Provisional,
@@ -1109,14 +1223,15 @@ mod tests {
         );
         assert_eq!(message.sources[0].state, OpInteropEventState::Confirmed);
 
-        // Retracted stays retracted against either.
+        // Retracted: an overlay read leaves it, a confirmed one revives it.
         let mut message = Message::default();
         message.apply_source(provisional.clone());
         assert!(message.retract(&[log_of(&provisional)]));
-        for incoming in [confirmed, provisional] {
-            assert_eq!(message.apply_source(incoming), LegOutcome::Unchanged);
-            assert_eq!(message.sources[0].state, OpInteropEventState::Retracted);
-        }
+        assert_eq!(message.apply_source(provisional), LegOutcome::Unchanged);
+        assert_eq!(message.sources[0].state, OpInteropEventState::Retracted);
+        assert_eq!(message.apply_source(confirmed), LegOutcome::Confirmed);
+        assert_eq!(message.sources[0].state, OpInteropEventState::Confirmed);
+        assert_eq!(message.sources.len(), 1);
     }
 
     #[test]
@@ -1158,6 +1273,115 @@ mod tests {
         assert_eq!(message.sources[1].state, OpInteropEventState::Confirmed);
     }
 
+    /// `leg` with the final flag cleared.
+    fn not_final<L: Leg>(mut leg: L) -> L {
+        leg.set_finalized(false);
+        leg
+    }
+
+    #[test]
+    fn test_mark_final_flags_confirmed_legs_at_or_below_their_own_chains_frontier() {
+        let frontiers = |source: u64, destination: u64| {
+            move |chain_id: ChainId| {
+                if chain_id == SOURCE_CHAIN_ID {
+                    source
+                } else {
+                    destination
+                }
+            }
+        };
+        // Blocks 101 (source chain) and 102 (destination chain).
+        let mut message = Message::default();
+        message.apply_source(not_final(source_leg(MESSAGE_0_HASH, 1, 1)));
+        message.apply_destination(not_final(destination_leg(MESSAGE_0_HASH, 2, 3)));
+
+        assert!(message.mark_final(frontiers(100, 200)));
+        assert!(!message.sources[0].finalized);
+        assert!(message.destinations[0].finalized);
+
+        assert!(message.mark_final(frontiers(101, 200)));
+        assert!(message.sources[0].finalized);
+        assert!(!message.mark_final(frontiers(101, 200)), "nothing new");
+
+        let mut message = Message::default();
+        message.apply_source(not_final(with_state(
+            source_leg(MESSAGE_0_HASH, 1, 1),
+            OpInteropEventState::Provisional,
+        )));
+        message.apply_destination(not_final(DestinationLeg {
+            state: OpInteropEventState::Retracted,
+            ..destination_leg(MESSAGE_0_HASH, 2, 3)
+        }));
+        assert!(!message.mark_final(frontiers(u64::MAX, u64::MAX)));
+        assert!(!message.sources[0].finalized);
+        assert!(!message.destinations[0].finalized);
+    }
+
+    #[test]
+    fn test_settle_range_verdicts() {
+        use OpInteropEventState::{Confirmed, Provisional, Retracted};
+
+        let canonical_log = log_of(&source_leg(MESSAGE_0_HASH, 1, 1));
+        let canonical = HashSet::from([canonical_log]);
+        // Blocks 100 + byte; the range is 100..=105 of the source chain.
+        let range = FinalRange {
+            chain_id: SOURCE_CHAIN_ID,
+            from: 100,
+            to: 105,
+            canonical: &canonical,
+        };
+
+        for state in [Provisional, Confirmed, Retracted] {
+            let mut message = Message {
+                sources: vec![
+                    not_final(with_state(source_leg(MESSAGE_0_HASH, 1, 1), state)),
+                    not_final(with_state(source_leg(MESSAGE_0_HASH, 2, 1), state)),
+                    // Outside the range.
+                    not_final(with_state(source_leg(MESSAGE_0_HASH, 9, 1), state)),
+                ],
+                // The other chain.
+                destinations: vec![not_final(DestinationLeg {
+                    state,
+                    ..destination_leg(MESSAGE_0_HASH, 3, 3)
+                })],
+                ..Default::default()
+            };
+
+            assert!(message.settle_range(&range), "from {state:?}");
+            let verdicts: Vec<_> = message
+                .sources
+                .iter()
+                .map(|leg| (leg.state, leg.finalized))
+                .collect();
+            assert_eq!(
+                verdicts,
+                vec![(Confirmed, true), (Retracted, false), (state, false)],
+                "from {state:?}"
+            );
+            assert_eq!(message.destinations[0].state, state);
+            assert!(!message.destinations[0].finalized);
+            assert!(!message.settle_range(&range), "nothing left to change");
+        }
+    }
+
+    #[test]
+    fn test_apply_leg_keeps_the_final_flag() {
+        let mut message = Message::default();
+        message.apply_source(source_leg(MESSAGE_0_HASH, 1, 1));
+
+        for state in [
+            OpInteropEventState::Confirmed,
+            OpInteropEventState::Provisional,
+        ] {
+            let outcome = message.apply_source(not_final(with_state(
+                source_leg(MESSAGE_0_HASH, 1, 1),
+                state,
+            )));
+            assert_eq!(outcome, LegOutcome::Unchanged);
+            assert!(message.sources[0].finalized, "replayed as {state:?}");
+        }
+    }
+
     #[test]
     fn test_is_unsettled() {
         let mut message = Message::default();
@@ -1168,6 +1392,10 @@ mod tests {
         message.apply_source(source_leg(MESSAGE_0_HASH, 1, 1));
         message.apply_destination(destination_leg(MESSAGE_0_HASH, 2, 3));
         assert!(!message.is_unsettled());
+
+        let mut open = Message::default();
+        open.apply_source(not_final(source_leg(MESSAGE_0_HASH, 1, 1)));
+        assert!(open.is_unsettled(), "a confirmed, non-final leg");
 
         message.apply_destination(DestinationLeg {
             state: OpInteropEventState::Provisional,

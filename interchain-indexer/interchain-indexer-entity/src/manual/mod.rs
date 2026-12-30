@@ -37,6 +37,11 @@ impl indexer_checkpoints::Model {
     pub fn validated_catchup_min_cursor(&self) -> u64 {
         self.catchup_min_cursor.max(0) as u64
     }
+
+    /// The next block the finality reader reads; `0` means never seeded.
+    pub fn validated_finality_cursor(&self) -> u64 {
+        self.finality_cursor.max(0) as u64
+    }
 }
 
 impl bridge_contracts::Model {
@@ -70,7 +75,9 @@ impl crate::sea_orm_active_enums::TokenType {
 ///    between `completed` and `failed` happens only for a protocol-defined
 ///    retry (Avalanche `failed -> completed`). Terminal is relative to the
 ///    indexer's confirmation boundary: a reorg below it is outside this
-///    model.
+///    model. OP interop `completed` is stored at `safe` and settles at
+///    `finalized`; until then a dedicated overwrite may move it back
+///    (ADR-025).
 /// 3. Every value a protocol adds is non-terminal: it refines the
 ///    not-yet-terminal state. A terminal outcome is stored as `completed` or
 ///    `failed`, with the protocol's reason in `protocol_metadata` (`extra`).

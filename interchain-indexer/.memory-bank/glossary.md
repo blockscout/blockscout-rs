@@ -74,6 +74,8 @@ exists”; it depends on execution success and, for ICTT, transfer completion.
 non-terminal status (ADR-021, ADR-023, `MessageStatus::is_terminal`). A stored
 `completed` never becomes `expired`. Not the same as `is_final` (the
 buffer entry may be evicted) or as countable (stats may count the row).
+One exception: an OP interop `completed` that has not settled can move back
+(ADR-025).
 
 ## Checkpoint
 
@@ -266,12 +268,14 @@ consolidation picks the delivering one by content.
 The journal state of one `op_interop_events` row and of the buffered leg it
 mirrors. `provisional` is read above the confirmation tag; it moves only to
 `confirmed` (the confirmed stream wrote the same `(bridge_id, chain_id,
-block_hash, log_index)`) or `retracted` (the sweep). Never back (ADR-022).
+block_hash, log_index)`) or `retracted` (the sweep) (ADR-022). The finality
+reader can also move `confirmed → retracted`, and `retracted → confirmed`
+(ADR-025).
 
 ## Unsettled Entry
 
-A buffer entry holding at least one non-confirmed candidate
-(`Message::is_unsettled`, `ConsolidatedMessage.unsettled`). It is written with
+A buffer entry holding at least one candidate that is not both confirmed and
+final (`Message::is_unsettled`, `ConsolidatedMessage.unsettled`). It is written with
 the guarded overwrite instead of the merge and, while partial, persisted to
 `pending_messages` in the maintenance transaction.
 
@@ -309,3 +313,21 @@ writes; the overlay never writes or applies at or below it.
 `ChainProgress.sweep_frontier`: the end of the last confirmed realtime range
 that is fully handled (processed, failures recorded). The sweep never looks
 above it. Never the RPC tag head.
+
+## Final Frontier (OP Interop)
+
+`ChainProgress.final_frontier`: the highest block of a chain the finality reader
+has checked and applied (`finality_cursor - 1`). A confirmed leg at or below it
+is final (ADR-025).
+
+## Settled Message (OP Interop)
+
+A message whose stored row is `completed` and whose
+`protocol_metadata.op_interop.final` marker is not `false`. Both legs are final,
+and it can no longer move back (ADR-025).
+
+## Finality Reader (OP Interop)
+
+The per-chain loop (`op_interop::finality`) that reads every block again when
+`finalized` passes it, applies the logs, retracts confirmed rows that are not on
+the final chain, and marks legs final (ADR-025).

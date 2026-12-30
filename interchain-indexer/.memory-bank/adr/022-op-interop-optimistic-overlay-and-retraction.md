@@ -29,6 +29,9 @@ The runtime (overlay loop, frontier, setting) is described below.
    once (UTC). Only the overlay writes `provisional`; only the confirmed
    stream writes `confirmed`; only the sweep (or the flush of an entry it
    retracted) writes `retracted`.
+   *Amended 2026-12-29:* a write that says `confirmed` also moves `retracted →
+   confirmed`, whoever makes it. The finality reader moves `confirmed →
+   retracted` when the log is not on the final chain (ADR-025).
 2. **Confirmation by key.** A leg's finality comes from its own chain's
    confirmed stream, matched by `(bridge_id, chain_id, block_hash,
    log_index)` at ingestion, never by block number: a replaced block keeps its
@@ -71,6 +74,11 @@ The runtime (overlay loop, frontier, setting) is described below.
    the now-terminal row whole; the entry was then evicted with the fact
    unwritten. The merge keeps the stored status and adds the metadata, and
    leaves a row the overwrite did rewrite as it is.
+   *Amended 2026-12-29:* an entry is unsettled while any candidate is not both
+   confirmed and final. The guarded overwrite also rewrites an uncounted
+   `completed` that has not settled (ADR-025).
+   *Amended 2026-12-30:* the regular merge after the overwrite refuses a counted
+   row while a leg of the entry is not final (ADR-025, I4).
 7. **No block recorded.** Overlay and sweep mutations record no block
    (`alter_unrecorded`, `alter_existing_durably`), so `realtime_cursor` never
    passes the confirmed head.
@@ -103,6 +111,10 @@ The runtime (overlay loop, frontier, setting) is described below.
 
    The counts record the addresses that took part in a message, delivered or
    not.
+
+   *Amended 2026-12-29:* the gate refuses an OP interop `completed` that has
+   not settled, and any other row that shows a leg that is not final or a
+   retracted send (ADR-025).
 
 ### Runtime
 
@@ -137,6 +149,10 @@ The runtime (overlay loop, frontier, setting) is described below.
   (`overlay_run`, from `start` to `end` with the block time of `end`), written
   only by the chain's overlay under the reach lock and read by the expiry job.
   It starts above the reach read under that lock.
+
+  *Amended 2026-12-29:* a fourth value, `final_frontier`: the highest block the
+  finality reader has checked and applied. It is stored as
+  `finality_cursor - 1` (ADR-025).
 - **The overlay is not a scanner of record:** no checkpoint, no
   `indexer_failures`, errors counted and dropped.
   *Amended 2026-12-14:* this holds for data. Its contiguous coverage now also
@@ -207,8 +223,12 @@ The runtime (overlay loop, frontier, setting) is described below.
 - `invalidated` and relay-retracted entries stay in `pending_messages` until
   revived.
 - Retraction is detected up to one confirmation delay late.
+  *Amended 2026-12-29:* a leg already confirmed at `safe` is retracted up to one
+  `finalized` delay late (ADR-025).
 - ADR-005's in-flight limitation (a failure lost before it reaches the failure
   ledger) can retract a canonical leg; a later confirmed read cannot revive it.
+  *Amended 2026-12-29:* closed: a confirmed read revives the row and the leg in
+  the buffer entry (ADR-025).
 - The external stats service counts `dst_tx_hash IS NOT NULL` and every
   status (filled in with the overlay loop).
 

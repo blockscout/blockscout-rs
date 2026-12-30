@@ -111,6 +111,23 @@ pub struct OpInterop {
     /// status stays `expired`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refund: Option<OpInteropRefund>,
+    /// `true` when every active leg of the message is final, so nothing the row
+    /// shows can move back; `false` before that, and for a retracted send
+    /// (ADR-025). A row with `false` is not counted, and a counted row does not
+    /// take one. Missing means `true`: a row from before the marker. Internal:
+    /// not rendered in `extra`.
+    #[serde(default, rename = "final", skip_serializing_if = "Option::is_none")]
+    pub settled: Option<bool>,
+}
+
+/// SQL over the `crosschain_messages` row `row` (the table name, or `EXCLUDED`
+/// in an upsert): an OP interop message whose legs are not final yet (the
+/// `false` marker, ADR-025). Never NULL: a row without the marker is settled.
+pub(crate) fn op_interop_not_settled_sql(row: &str) -> String {
+    format!(
+        "COALESCE({row}.protocol_metadata @> \
+         '{{\"op_interop\": {{\"final\": false}}}}'::jsonb, false)"
+    )
 }
 
 /// The `MessageExpired` log of the source chain.
@@ -194,8 +211,9 @@ pub struct OpInteropIdentifier {
 
 /// The journal state of an `op_interop_events` row and, from the overlay on,
 /// of a buffered message leg; rendered as a leg's `safety` in
-/// `extra.op_interop`. A state only moves away from `Provisional`:
-/// `Provisional -> Confirmed | Retracted`.
+/// `extra.op_interop`. A confirmed read moves any state to `Confirmed`; the
+/// sweep moves `Provisional -> Retracted`; only the final re-read moves
+/// `Confirmed -> Retracted` (ADR-025).
 ///
 /// `Confirmed` is the default: every row and leg stored before the overlay
 /// existed was read at or below the confirmation tag.
@@ -207,8 +225,7 @@ pub enum OpInteropEventState {
     /// Delivered by the confirmed stream of the log's own chain.
     #[default]
     Confirmed,
-    /// Provisional, and the confirmed stream passed its height without
-    /// delivering it: its block was replaced.
+    /// The canonical chain does not hold the log: its block was replaced.
     Retracted,
 }
 
@@ -482,7 +499,8 @@ impl OpInteropRefund {
 impl PublicMetadata for OpInterop {
     const EXTRA_KEY: &'static str = "op_interop";
 
-    /// Every stored field is public. Absent parts are omitted, never `null`.
+    /// Every stored field is public except the `final` marker. Absent parts are
+    /// omitted, never `null`.
     fn extra_value(&self) -> Value {
         let mut out = Map::new();
         out.insert("nonce".to_string(), self.nonce.clone().into());
@@ -845,6 +863,7 @@ mod tests {
                 expiry_deadline: None,
                 message_expired: None,
                 refund: None,
+                settled: None,
             }),
             ..Default::default()
         }
@@ -879,6 +898,7 @@ mod tests {
                 expiry_deadline: Some("2026-11-25T10:00:00.000Z".to_string()),
                 message_expired: None,
                 refund: None,
+                settled: Some(true),
             }),
             ..Default::default()
         }
@@ -912,6 +932,7 @@ mod tests {
                     "timestamp": "1794670098"
                 }
             },
+            "final": true,
             "expiry_deadline": "2026-11-25T10:00:00.000Z"
         })
     }
@@ -1180,6 +1201,7 @@ mod tests {
                 expiry_deadline: completed.expiry_deadline,
                 message_expired: expired.message_expired,
                 refund: expired.refund,
+                settled: completed.settled,
             }),
         };
         let extra = Value::Object(metadata.render_extra());
@@ -1203,6 +1225,11 @@ mod tests {
                 "{part} is rendered"
             );
         }
+
+        assert!(
+            extra["op_interop"].get("final").is_none(),
+            "the marker is internal"
+        );
 
         let mut found = Vec::new();
         numbers_at(&extra, "extra".to_string(), &mut found);

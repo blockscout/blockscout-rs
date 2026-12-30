@@ -132,6 +132,12 @@
     under the reach lock; `OverlayRun`, `after_tick` and `coverage_clock`
     publish the contiguous coverage run that is the provisional expiry
     clock (ADR-022, ADR-023)
+- `interchain-indexer-logic/src/indexer/op_interop/finality.rs`
+  - the finality reader: one loop per chain, seeded from `finality_cursor`;
+    reads a range at `finalized`, compares it with the confirmed ledger rows,
+    applies every log, settles and persists the legs, flushes, retracts
+    orphans, moves the cursor; `check_on_final_chain` guards late confirmed
+    writes (ADR-025)
 - `interchain-indexer-logic/src/indexer/op_interop/expiry.rs`
   - the clock expiry job: `load` (the queue, once at start), the two clocks
     (`F'` and the coverage clock `U`), the gate on the destination catch-up,
@@ -157,6 +163,8 @@
 - `.memory-bank/adr/021-message-status-base-set-with-non-terminal-extensions.md`
 - `.memory-bank/adr/022-op-interop-optimistic-overlay-and-retraction.md`
 - `.memory-bank/adr/023-op-interop-expiry-is-a-terminal-status.md`
+- `.memory-bank/adr/025-op-interop-settles-at-finalized.md` — also for "why is
+  a `completed` message not counted yet?"
 
 ## If You Need to Understand Incoming ICTT Reconstruction / ICM Payload Decoding
 

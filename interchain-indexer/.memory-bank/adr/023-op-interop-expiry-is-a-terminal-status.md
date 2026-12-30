@@ -55,6 +55,12 @@ the channel that attaches late evidence to an already-stored message.
    window still changes no status early. A lowered one costs one extra check
    per message (it is checked early and rescheduled to the stored deadline); a
    raised one delays expiry by the increase.
+
+   *Amended 2026-12-30:* a send that is read again takes the current window,
+   because the leg is replaced as a whole. The finality reader reads every send
+   again (ADR-025), so after a restart with a changed window every send that is
+   not final yet gets a new deadline, and a lowered window can expire it
+   earlier. Accepted: the window is a protocol constant.
 3. **The gate.** For a destination `d`, the job acts only when `d`'s catch-up
    is complete with no open failed block, and then reads the timestamp of the
    block `F` = `ChainProgress.sweep_frontier` (loaded before the failure
@@ -129,6 +135,11 @@ the channel that attaches late evidence to an already-stored message.
    - After a start `U` is unusable until `F` reaches the tag head of the
      overlay's first tick (the run starts above that head).
    - The wall clock is never an expiry proof.
+
+   *Amended 2026-12-29:* for the confirmed fact, `F'` is
+   `min(sweep_frontier, final_frontier)` and its block time (ADR-025). The
+   coverage clock `U` still joins `sweep_frontier`. If the overlay's run is
+   cut, `expired` waits for `finalized`.
 4. **The job writes through the buffer.** It puts a clock fact
    (`Message.clock_expiry`) into the existing entries with
    `alter_existing_durably` and runs one maintenance cycle. `lifecycle::status`
@@ -216,6 +227,10 @@ the channel that attaches late evidence to an already-stored message.
      with the stages `load`, `gate`, `head`, `alter`, `confirm`, `flush` and
      `missing_entry` (`select` is gone). A failed due key counts under
      `alter`, a failed held key under `confirm`.
+   *Amended 2026-12-29:* the source must be confirmed **and final** (ADR-025).
+   This applies to due row 2 and to fallback U2, and the fold requires it for
+   both proofs.
+
 5. **Concurrency.**
 
    | Situation | Result |
@@ -261,6 +276,10 @@ the channel that attaches late evidence to an already-stored message.
    ledger step retracts them; the sweep needs no change. Two different logs for
    one fact keep the first in content order (block number, log index, block
    hash) and report `duplicate_leg`.
+
+   *Amended 2026-12-29:* facts enter the entry only from blocks at or below the
+   final frontier: from a confirmed read of such a block, or from the finality
+   reader. Above it they are ledger rows only (ADR-025).
 
    *Amended 2026-12-14:* "final" is the point. A provisional clock `expired`
    (decision 3) is terminal and not final: it comes from overlay-read blocks,
@@ -350,6 +369,7 @@ the channel that attaches late evidence to an already-stored message.
 
 - Not closed:
   - a reorg below the confirmation tag (ADR-021 decision 10);
+    *Amended 2026-12-29:* closed above `finalized` (ADR-025);
   - no expiry towards a destination with an unfinished catch-up or any open
     failure (delayed, never wrong);
   - a source never indexed (below the scan floor) leaves its late entry in
@@ -375,6 +395,9 @@ the channel that attaches late evidence to an already-stored message.
     frontier acknowledged after failure handling and a startup failure row for
     the gap below the cursor. Repair: rescan both blocks of the message (gotcha
     "A One-Sided Replay Of A Finalized OP Interop Message…");
+    *Amended 2026-12-29:* above the finality cursor a confirmed `expired` no
+    longer passes such a block: the finality reader applies its relay before
+    the confirmed clock passes it (ADR-025);
   - a changed window applies to messages read afterwards;
   - on a database with old unrelayed messages, they all expire on the first
     tick after deployment;

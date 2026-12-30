@@ -3390,6 +3390,11 @@ other leg is not re-read. This is harmless to the canonical row and is not a
 leak to chase. `test_replay_source_only_after_completion_keeps_destination`
 asserts the single leftover row. See ADR-018.
 
+The finality reader (ADR-025) does not create such a row: it skips the legs of
+settled messages. A retry or a catch-up that reads the block after the reader
+still does. Such a row with only the send goes away at the message's expiry
+deadline; one with only the relay stays.
+
 A plain restart is the most common trigger. The realtime stream restarts at
 `realtime_cursor` inclusive (`scanning REALTIME logs from_block=<cursor>`), and
 the cursor only rests on blocks that held events, so each restart re-reads one
@@ -3445,12 +3450,20 @@ writes the legs again and links the delivering execution. Both go through
 result, a link or a nested identifier written wrongly is never repaired by a
 replay; the one-level `op_interop` metadata merge never removes a key either.
 
-`state` has its own rule: it moves only away from `provisional`, and the
-`*_seen_at` stamps are set once. A new column still needs a rule that holds in
-every write order. The table has four writers: confirmed ingestion, overlay
-ingestion, the flush, and the sweep's `UPDATE`. Never write it outside
-`upsert_op_interop_events` and `retract_op_interop_events`. See ADR-020 and
-ADR-022.
+`state` has its own rule: an upsert that says `confirmed` always wins, over
+`retracted` too; any other upsert moves `provisional` only. The `*_seen_at`
+stamps are set once, and `retracted_seen_at` stays as history on a revived row.
+`apply_leg` keeps the same rule for the leg in the buffer entry; change both or
+neither. Do not weaken the first half: the finality reader finds the legs of a
+range by their confirmed rows, so a confirmed leg with a `retracted` row would
+never be checked and would settle a message on a replaced block (ADR-025). A
+new column still needs a rule that holds in every write order.
+
+The table has five writers: confirmed ingestion, overlay ingestion, the flush,
+the sweep's `UPDATE` (`provisional → retracted`) and the finality reader (the
+same upsert, and `confirmed → retracted`). Never write it outside
+`upsert_op_interop_events` and `retract_op_interop_events`. See ADR-020,
+ADR-022 and ADR-025.
 
 ## Every OP Interop Ledger Row Is Written At Ingestion, Before The Buffer Actions
 
@@ -3501,15 +3514,20 @@ or counted rows (ADR-021). The status-merge matrix test in `persistence.rs`
 pins this.
 
 For OP interop an unsettled entry is that dedicated statement: the guarded
-overwrite `crosschain_messages_overwrite_unsettled` (ADR-022).
+overwrite `crosschain_messages_overwrite_unsettled` (ADR-022). It refuses
+counted rows and terminal rows, except a `completed` that has not settled
+(ADR-025).
 
-## Only The Overlay Writes `provisional`; Only The Confirmed Stream Writes `confirmed`
+## Only The Overlay Writes `provisional`; Pick The `ReadMode` By Where You Read
 
-`process_batch` takes a `ReadMode`: `Confirmed` stamps legs `confirmed`,
-`Overlay` stamps them `provisional`. A confirmed write over a block that is
-later replaced would be permanent: confirmed rows and legs never move back, and
-nothing retracts them. A new caller of `process_batch` must pick the mode by
-where it reads (at or below the confirmation tag, or above it). See ADR-022.
+`process_batch` takes a `ReadMode`: `Overlay` stamps legs `provisional`,
+`Confirmed` and `Final` stamp them `confirmed`. A confirmed row over a block
+that is later replaced is retracted only by the finality reader, and only above
+its cursor. A new caller must pick the mode by where it reads: above the
+confirmation tag (`Overlay`), at or below it (`Confirmed`), or at or below
+`finalized` as the finality reader does (`Final`). A `Confirmed` caller must
+also go through `RunContext::confirmed_write_guard`, which checks logs at or
+below the final frontier against the node. See ADR-022 and ADR-025.
 
 ## An Overlay Or Sweep Mutation Must Never Record A Block
 
@@ -3519,6 +3537,10 @@ the confirmed head. It cannot be undone (cursors are forward-only) and a lost
 hot entry would never be re-read. Overlay legs use `alter_unrecorded`; the sweep
 uses `alter_existing_durably`. See ADR-022.
 
+The finality reader uses `alter_unrecorded` too, for confirmed data. That is
+safe only because it persists the entries itself before its own cursor moves
+(ADR-025).
+
 ## Unsettled Entries Are Persisted With Their Flush
 
 A partial entry whose consolidation is `unsettled` is written to
@@ -3527,6 +3549,9 @@ the row never reflects a buffer state a crash could lose. As a result,
 `pending_messages` may hold a row for an entry that is still hot. The persisted
 copy is marked flushed at the version consolidated, so a restored copy does not
 re-flush an older state over a newer row. See ADR-022.
+
+Since ADR-025 a leg is unsettled until it is confirmed **and** final, so every
+message between `safe` and `finalized` is persisted this way.
 
 ## `invalidated` And Relay-Retracted Entries Stay In `pending_messages`
 
@@ -3557,13 +3582,16 @@ moved the cursor and the `record` of a failed block of the same batch (ADR-005's
 batch in flight) leaves an unrecorded failed block below it: the sweep can
 then retract a leg that block would have confirmed (a false `invalidated`),
 and the expiry gate can pass a relay that block held (a wrong `expired`).
-Neither is closed (ADR-022, ADR-023). Heights inside an open failed range are
-not swept until their retry succeeds. See ADR-022.
+Neither is closed below the finality cursor (ADR-022, ADR-023). Above it the
+finality reader corrects both: it applies the block's logs, and the confirmed
+expiry clock does not pass the block before that (ADR-025). Heights inside an
+open failed range are not swept until their retry succeeds. See ADR-022.
 
-The expiry job (ADR-023) has two clocks, not one: the confirmed frontier `F`
-and the overlay's coverage clock `U` (`ChainProgress.overlay_run`). `U` is
-usable only when the overlay's run joins `F` (`run.start <= F + 1`,
-`run.end > F`, and the run's end time known); otherwise the job uses `F`.
+The expiry job (ADR-023) has two clocks, not one: the confirmed frontier `F =
+min(sweep_frontier, final_frontier)` and the overlay's coverage clock `U`
+(`ChainProgress.overlay_run`). `U` is usable only when the overlay's run joins
+`sweep_frontier` (`run.start <= sweep_frontier + 1`, `run.end >
+sweep_frontier`, and the run's end time known); otherwise the job uses `F`.
 A fact proven by `U` is provisional.
 
 ## The OP Overlay Never Writes At Or Below The Confirmed Reach
@@ -3587,6 +3615,54 @@ On the Lagoon devnets the `finalized` tag stalled for more than a day. With the
 overlay, every relayed message there stays `pending_finality` until the tag
 (`safe` since 2026-12-03) passes its block. That is correct, not a bug.
 
+While `finalized` stalls, messages still complete at `safe`, but none settles
+or is counted, and `pending_messages` grows (ADR-025).
+
+## A Drop Of The OP `safe` Tag Does Not Mean A Reorg
+
+On op-supernode, the EL `safe` of every chain in the dependency set moves
+back in several ways. Seen on a local devnet, 2026-12-16/17:
+- **During each invalidation,** it drops to the finalized head for 2–4 s,
+  then comes back with the same hashes. No block changed.
+- **During an L1 reorg,** it first steps back one block at a time, on blocks
+  that are replaced later. At the supernode's reset it drops to the
+  finalized head for 11–16 s (genesis on a young chain, so `safe` reads 0).
+  After the reset it can step back one block and return to the same block.
+
+`finalized` itself never moved back, even while the devnet's L1 `finalized`
+did: the supernode ignores a lower L1 signal. The confirmed stream reads a
+head behind its cursor as "wait" (ADR-018), which is what keeps all of this
+harmless. Anything that reacts to `safe` going back, such as a rewind or a
+reorg alarm, must compare block hashes at the cursor, not head numbers: by
+number, a dip, a one-block flicker and a real rollback look the same.
+
+The finality reader (ADR-025) reacts to `finalized` only and compares block
+hashes, so a `safe` dip cannot trigger it.
+
+## An L1 Reorg Below `safe` Leaves A Silent False `completed`
+
+A deep enough L1 reorg rewrites L2 blocks the OP indexer has already
+confirmed. On a local op-supernode devnet (2026-12-16, rerun 2026-12-17):
+- **The chains.** The send was re-included one or two blocks lower, and the
+  relay vanished.
+- **The indexer** kept the message `completed` and counted, with its ledger
+  rows `confirmed` on orphaned hashes. It never read the re-included send:
+  the confirmed stream resumes above its cursor, and the overlay never
+  re-reads a height it has passed.
+- **Nothing reports it.** There is no WARN and no `indexer_failures` row. A
+  restart resumes from the stored cursor, which is above the leg.
+
+The only trace is a ledger `block_hash` that is no longer canonical at its
+height. A reindex from an empty database would read the canonical chain (not
+tried), but it loses the ledger observations ("OP Ledger Observations Cannot
+Be Rebuilt By A Reindex").
+
+Fixed 2026-12-29 (ADR-025) for blocks above `finalized`: the finality reader
+corrects the row about one `safe → finalized` gap later, before it is counted,
+with a WARN per orphan. A message settled before that release keeps its false
+`completed`. When both its blocks are read again after the upgrade and one leg
+is then orphaned, the counted row stays as it is and the new buffer entry stays.
+
 ## The External Stats Service Counts Provisional Relays And `invalidated` Rows
 
 It counts a provisional relay as received (`dst_tx_hash IS NOT NULL`) until its
@@ -3596,6 +3672,9 @@ charts count `invalidated` rows. Since 2026-12-03 the overlay cannot be turned
 off, so these discrepancies are live wherever OP interop runs, until the stats
 service excludes `invalidated`. They need a retraction, which needs an unsafe
 block to be replaced, so they are rare. See ADR-022.
+
+It also counts an OP interop `completed` before the message settles, so it can
+differ from this service's stats for one `safe → finalized` gap (ADR-025).
 
 ## OP Ledger Observations Cannot Be Rebuilt By A Reindex
 
@@ -3702,7 +3781,8 @@ relay that is read but not yet flushed. The fold decides by the stored
 clock job expires and evicts a message about 7 days after the send;
 `MessageExpired` comes 8+ days after it and `RefundETH` later still. Both land
 in a fresh entry with no source and reach the stored row only through
-`Consolidate::detached_evidence` (ADR-023, ADR-015).
+`Consolidate::detached_evidence` (ADR-023, ADR-015). Both reach the row only
+when their block is final (ADR-025).
 
 ## An OP Clock Fact Must Prove Expiry Where It Is Stored
 
@@ -3795,9 +3875,12 @@ guarded write.
 the entry's `DashMap` guard, so the queue follows the entry. A direct
 `MessageBuffer::alter*` call on an OP entry, in code or in a test, leaves the
 queue out of step: its message can stay `initiated` until the next restart.
-The three call sites are `events.rs` `apply_action` (`alter` for a confirmed
-read, `alter_unrecorded` for an overlay read), `sweep.rs`
-`retract_in_buffer` (`alter_existing_durably`) and the expiry job
+The wrappers also apply the final flag (`Message::mark_final`, ADR-025), so a
+direct call can leave a leg that never becomes final.
+The four call sites are `events.rs` `apply_action` (`alter` for a confirmed
+read, `alter_unrecorded` for an overlay or a final read), `sweep.rs`
+`retract_in_buffer` (`alter_existing_durably`), the expiry job
+(`alter_existing_durably`) and `finality.rs` `settle_legs`
 (`alter_existing_durably`). A new mutation path uses a wrapper (ADR-023
 decision 4, amended 2026-12-14).
 
@@ -3816,13 +3899,79 @@ Only an `initiated` row with no entry is unexpected; it logs `warn` and counts
 
 A provisional expiry (proven by the overlay's coverage clock, ADR-023
 decision 3) is stored as `expired` but is not final, so its entry is held, hot
-and then in `pending_messages`, until the confirmed frontier passes the
-deadline. That takes about one `safe` lag, and longer while `safe` stalls, as
-on the Lagoon devnets. It is expected, not a leak:
+and then in `pending_messages`, until the confirmed frontier
+(`min(sweep_frontier, final_frontier)`) passes the deadline. That takes about
+one `finalized` lag, and longer while `finalized` stalls. It is expected, not a leak:
 `op_interop_expiry_held_items` shows the count, and a restart rebuilds the
 held items from `pending_messages` joined to the `expired` rows. A held entry
 that receives an overlay relay keeps its row `expired` while the entry is
 `pending_finality`.
+
+## A `completed` OP Interop Row Can Still Have A Buffer Entry
+
+Between `safe` and `finalized` this is expected, not a leak. The row has
+`protocol_metadata.op_interop.final = false` and `stats_processed = 0`, and the
+entry is held, hot and then in `pending_messages`. The finality reader marks the
+legs final; the next flush sets the marker to `true`, counts the message and
+evicts the entry. See ADR-025.
+
+Every other status carries the marker too: `true` when every active leg is
+final, `false` before that and for good on an `invalidated` row. Write `true`,
+never drop the key: the metadata merge does not remove one, so a stale `false`
+would keep the row out of the stats forever.
+
+## An OP Interop Message Can Be Counted While It Is `initiated`
+
+This needs a destination that leaves the bridge's config: such a send counts
+without a relay (ADR-004), once it is final. If the destination returns, the
+counted row shows the relay only when the relay is final. Until then the message
+stays `initiated` at `safe`, although its buffer entry holds the relay. That is
+expected: a counted row cannot be moved back, so it takes final legs only
+(ADR-025, I4).
+
+## A Block The Finality Reader Cannot Process Stops Settling For Its Chain
+
+**Symptom:** `interchain_indexer_op_interop_finality_frontier` stands still
+while the `finalized` head moves, and
+`interchain_indexer_op_interop_finality_errors_total{stage}` rises. Statuses
+look fine, but messages with a leg on that chain are no longer counted.
+
+**Where to look:** the WARN `OP interop finality reader could not settle a
+range` names the chain, the range and the stage. The reader writes nothing to
+`indexer_failures`; it repeats the same range until it succeeds.
+
+Stage `fetch` on every tick can mean:
+
+- an RPC that does not accept a JSON-RPC batch;
+- `the node that answered has finalized block X only`: a node of the pool, or
+  one behind the balancer, that stays behind. Take it out.
+
+Stage `strict` on every tick can mean a node that leaves out logs, or answers
+`eth_getLogs` by `blockHash` wrongly (the logs of another block, or an empty
+list). The error text names the block. Point the chain at another node; nothing
+was written meanwhile.
+
+A failure after the logs reached the buffer (stage `settle`, `flush`, `retract`
+or `cursor`) re-applies them on every tick. That is safe for any time: a repeat
+that changes nothing does not raise the entry's `u16` version
+(`MessageBuffer::alter_unrecorded`). See ADR-025.
+
+## The Head And The Data Can Come From Two Nodes
+
+Every request picks a node of the pool again, and one URL can be a balancer too.
+A check of an answer against another answer of the same pool proves only that
+the two agree: a node that is still on an old fork agrees with itself. The
+health check does not help near the tip (`max_block_lag`, 100 blocks), nor in a
+pool of one. When a decision cannot be undone, ask for the data and for the head
+it depends on in one JSON-RPC batch, which one node answers
+(`log_stream::final_answer`, ADR-025 decision 4).
+
+## A Ledger Row Is Not Proof That Its Log Was Applied
+
+The ledger row is written before the buffer action. A crash between that write
+and the persist of the hot entry leaves a row whose log no entry holds. This is
+why the finality reader applies every log of its range again instead of reading
+only what the ledger lacks (ADR-025).
 
 ## Catch-Up Completion Skips The Hot-Entry Cursor Barrier
 

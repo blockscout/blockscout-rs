@@ -1128,7 +1128,9 @@ async fn test_every_bridge_type_stops_and_starts_without_leaving_sessions() {
             .await
             .unwrap();
         let mut providers = HashMap::new();
-        // Without a checkpoint an indexer asks the RPC for the head and fails.
+        // Without a checkpoint an indexer asks the RPC for the head and fails;
+        // OP interop also asks it for the finalized head without a finality
+        // cursor.
         for plan in plan_bridge(&config) {
             let floor = plan.start_block().expect("a scan floor");
             storage
@@ -1141,6 +1143,10 @@ async fn test_every_bridge_type_stops_and_starts_without_leaving_sessions() {
                 .unwrap();
             storage
                 .seed_catchup_floor(bridge_id, plan.chain_id, floor, floor + 1000, floor + 2000)
+                .await
+                .unwrap();
+            storage
+                .raise_finality_cursor(bridge_id, plan.chain_id, floor + 1)
                 .await
                 .unwrap();
             providers.insert(plan.chain_id, offline_provider());

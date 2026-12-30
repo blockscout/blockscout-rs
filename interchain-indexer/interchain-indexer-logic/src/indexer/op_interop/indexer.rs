@@ -32,7 +32,6 @@ use crate::{
     },
     log_stream::{CatchupCompleteHook, LogBatch, ScanDirection},
     message_buffer::MessageBuffer,
-    protocol_metadata::OpInteropEventState,
 };
 
 use super::{
@@ -42,6 +41,7 @@ use super::{
     events::{self, EventContext, ReadMode, TxAction, TxPlan},
     expiry,
     expiry_queue::ExpiryQueue,
+    finality,
     metrics::OP_INTEROP_SWEEP_FRONTIER,
     overlay::{self, OverlayRun},
     settings::OpInteropIndexerSettings,
@@ -79,12 +79,13 @@ pub struct OpInteropIndexer {
     settings: OpInteropIndexerSettings,
     buffer: Arc<MessageBuffer<Message>>,
     expiry: Arc<ExpiryQueue>,
+    progress: Arc<ProgressMap>,
     init_timestamp: chrono::NaiveDateTime,
     lifecycle: InstanceLifecycle,
 }
 
-/// Per-chain progress of the confirmed stream, shared with the overlay loop
-/// (ADR-022).
+/// Per-chain progress of one indexer, shared with the overlay loop, the expiry
+/// job and the expiry queue (ADR-022).
 pub(super) struct ChainProgress {
     /// The highest block of any realtime batch the confirmed stream has
     /// started to apply. Raised under this lock before the batch's ledger
@@ -94,6 +95,10 @@ pub(super) struct ChainProgress {
     /// The end of the last realtime range that is fully handled: processed,
     /// its failures recorded. The sweep never looks above it.
     pub(super) sweep_frontier: AtomicU64,
+    /// The highest block of the final chain this indexer has checked and applied
+    /// (`finality_cursor - 1`). Every confirmed leg at or below it is final
+    /// (ADR-025). Only rises while a run lasts.
+    final_frontier: AtomicU64,
     /// The block time (naive UTC) of the chain's configured `start_block`,
     /// the lower bound of what the confirmed stream's catch-up reads. Fetched
     /// by the expiry job on first use; it never changes for the life of a run.
@@ -105,10 +110,11 @@ pub(super) struct ChainProgress {
 }
 
 impl ChainProgress {
-    pub(super) fn new(start: u64) -> Self {
+    pub(super) fn new(start: u64, final_frontier: u64) -> Self {
         Self {
             confirmed_reach: tokio::sync::Mutex::new(start),
             sweep_frontier: AtomicU64::new(start),
+            final_frontier: AtomicU64::new(final_frontier),
             floor_time: tokio::sync::OnceCell::new(),
             overlay_run: std::sync::Mutex::new(None),
         }
@@ -118,6 +124,29 @@ impl ChainProgress {
         *self.confirmed_reach.lock().await = start;
         self.sweep_frontier.store(start, Ordering::SeqCst);
         self.update_overlay_run(|_| None);
+    }
+
+    pub(super) fn final_frontier(&self) -> u64 {
+        self.final_frontier.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn set_final_frontier(&self, block: u64) {
+        self.final_frontier.store(block, Ordering::SeqCst);
+    }
+
+    /// `F` of the confirmed expiry clock (ADR-023, ADR-025): every destination
+    /// block at or below it was handled by the confirmed stream and is final.
+    pub(super) fn expiry_frontier(&self) -> u64 {
+        self.sweep_frontier
+            .load(Ordering::SeqCst)
+            .min(self.final_frontier())
+    }
+
+    /// Returns the new frontier.
+    pub(super) fn raise_final_frontier(&self, block: u64) -> u64 {
+        self.final_frontier
+            .fetch_max(block, Ordering::SeqCst)
+            .max(block)
     }
 
     pub(super) fn overlay_run(&self) -> Option<OverlayRun> {
@@ -190,6 +219,9 @@ async fn initial_progress(db: &InterchainDatabase, bridge_id: i32, chain_id: i64
     Ok(checkpoint.map_or(0, |cp| cp.validated_realtime_cursor().saturating_sub(1)))
 }
 
+/// The progress of every chain of one indexer, by chain id.
+pub(super) type ProgressMap = HashMap<i64, ChainProgress>;
+
 #[derive(Clone)]
 pub(super) struct RunContext {
     pub(super) db: Arc<InterchainDatabase>,
@@ -200,7 +232,11 @@ pub(super) struct RunContext {
     pub(super) settings: OpInteropIndexerSettings,
     pub(super) buffer: Arc<MessageBuffer<Message>>,
     pub(super) expiry: Arc<ExpiryQueue>,
-    pub(super) progress: Arc<HashMap<i64, ChainProgress>>,
+    pub(super) progress: Arc<ProgressMap>,
+    /// Read: a confirmed batch, from its check to the end of its apply. Write:
+    /// the finality reader, from its comparison to the frontier raise. No RPC
+    /// call is made under the write lock (ADR-025).
+    pub(super) confirmed_writes: Arc<tokio::sync::RwLock<()>>,
     /// Cancelled by a graceful stop; the loops leave at their boundaries.
     pub(super) stop: CancellationToken,
 }
@@ -267,8 +303,14 @@ impl OpInteropIndexer {
         );
         let db = stats.interchain_db_arc();
         let buffer = MessageBuffer::new_with_stats(stats, buffer_settings.clone());
+        let progress: Arc<ProgressMap> = Arc::new(
+            chains
+                .iter()
+                .map(|chain| (chain.chain_id, ChainProgress::new(0, 0)))
+                .collect(),
+        );
         let expiry = Arc::new(
-            ExpiryQueue::new(bridge_id, settings.expiry_window_secs)
+            ExpiryQueue::new(bridge_id, settings.expiry_window_secs, progress.clone())
                 .context("invalid OP interop expiry_window_secs")?,
         );
 
@@ -281,6 +323,7 @@ impl OpInteropIndexer {
             settings: settings.clone(),
             buffer,
             expiry,
+            progress,
             init_timestamp: chrono::Utc::now().naive_utc(),
             lifecycle: InstanceLifecycle::new(bridge_id),
         })
@@ -297,12 +340,8 @@ impl OpInteropIndexer {
             buffer: self.buffer.clone(),
             expiry: self.expiry.clone(),
             stop: self.lifecycle.stop_token(),
-            progress: Arc::new(
-                self.chains
-                    .iter()
-                    .map(|chain| (chain.chain_id, ChainProgress::new(0)))
-                    .collect(),
-            ),
+            progress: self.progress.clone(),
+            confirmed_writes: Arc::default(),
         }
     }
 
@@ -346,6 +385,9 @@ impl OpInteropIndexer {
             if let Some(progress) = ctx.progress.get(&chain.chain_id) {
                 progress.reset(start).await;
             }
+            if !finality::seed(&ctx, chain).await? {
+                return Ok(());
+            }
             OP_INTEROP_SWEEP_FRONTIER
                 .with_label_values(&[&ctx.bridge_id.to_string(), &chain.chain_id.to_string()])
                 .set(i64::try_from(start).unwrap_or(i64::MAX));
@@ -360,13 +402,19 @@ impl OpInteropIndexer {
                 .map(|chain| overlay::run_chain(ctx.clone(), chain.chain_id)),
         );
         let expiry = expiry::run(ctx.clone());
+        let finality = futures::future::join_all(
+            ctx.chains
+                .iter()
+                .map(|chain| finality::run_chain(ctx.clone(), chain.chain_id)),
+        );
         let stop = ctx.stop.clone();
         let driver = RangeDriver::new(ctx, ledger, failure_retry_settings)
             .with_stop_token(stop.clone())
             .run(streams);
-        // The overlay loops and the expiry job return only at the stop.
+        // The overlay loops, the expiry job and the finality readers return
+        // only at the stop.
         let background = async {
-            tokio::join!(overlays, expiry);
+            tokio::join!(overlays, expiry, finality);
         };
         run_alongside(driver, background, &stop).await
     }
@@ -385,6 +433,11 @@ impl OpInteropIndexer {
     /// returned as single-block ranges, exactly as
     /// `XDaiIndexer::process_batch` does, so the retry path replays only
     /// them.
+    ///
+    /// In `Final` mode (ADR-025) any failed row or transaction, or a failed
+    /// ledger write, returns `Err` at once, with nothing applied: the finality
+    /// reader repeats the whole range. The legs of already settled messages
+    /// are not applied.
     pub(super) async fn process_batch(
         ctx: &RunContext,
         chain_id: i64,
@@ -413,7 +466,7 @@ impl OpInteropIndexer {
                     // The overlay reads the same logs the confirmed stream
                     // reads next, which reports an invalid row at `warn`.
                     match mode {
-                        ReadMode::Confirmed => tracing::warn!(
+                        ReadMode::Confirmed | ReadMode::Final => tracing::warn!(
                             err = ?err,
                             bridge_id = ctx.bridge_id,
                             chain_id,
@@ -465,6 +518,10 @@ impl OpInteropIndexer {
             buffer: &ctx.buffer,
             expiry: &ctx.expiry,
             mode,
+            final_frontier: ctx
+                .progress
+                .get(&chain_id)
+                .map_or(0, ChainProgress::final_frontier),
         };
 
         // Phase 1 for every transaction: pure plans plus their metrics.
@@ -504,13 +561,26 @@ impl OpInteropIndexer {
             }
         }
 
+        // The finality reader repeats the whole range, and applying the good
+        // logs again on every failed tick would run the entries' versions up.
+        if mode == ReadMode::Final
+            && let Some(err) = last_err.take()
+        {
+            return Err(batch_error(
+                err,
+                failed_count,
+                whole_range_failed,
+                failed_blocks,
+            ));
+        }
+
         // The ledger rows (every leg and every execution) are written before
         // any buffer effect of this batch exists. Maintenance flushes
         // concurrently and can move the checkpoint past a block whose entry it
         // flushed; with this order, every such block already has its rows
         // durable, or its failure is on the way to the failure ledger.
         let mut unwritten_blocks: BTreeSet<u64> = BTreeSet::new();
-        if let Err(err) = write_ledger_rows(ctx, &planned, mode.state()).await {
+        if let Err(err) = write_ledger_rows(ctx, &planned, mode).await {
             // Every block of every row: batched_upsert may have committed some
             // chunks and not others.
             unwritten_blocks = ledger_row_blocks(&planned);
@@ -524,7 +594,19 @@ impl OpInteropIndexer {
             );
             failed_blocks.extend(unwritten_blocks.iter().copied());
             failed_count += 1;
+            if mode == ReadMode::Final {
+                return Err(batch_error(
+                    err,
+                    failed_count,
+                    whole_range_failed,
+                    failed_blocks,
+                ));
+            }
             last_err = Some(err);
+        }
+
+        if mode == ReadMode::Final {
+            drop_settled_legs(ctx, &mut planned).await?;
         }
 
         // Phase 2: the buffer actions, except in blocks whose ledger rows were not
@@ -553,30 +635,46 @@ impl OpInteropIndexer {
         }
 
         if let Some(err) = last_err {
-            failed_blocks.sort_unstable();
-            failed_blocks.dedup();
-            // Empty means "the whole yielded range" to the driver.
-            let attributed = if whole_range_failed {
-                vec![]
-            } else {
-                failed_blocks
-                    .into_iter()
-                    .map(|number| BlockRange {
-                        from: number,
-                        to: number,
-                    })
-                    .collect()
-            };
-
-            return Err(BatchError {
-                error: err.context(format!(
-                    "{failed_count} OP interop log(s) or transaction(s) failed to process"
-                )),
-                attributed,
-            });
+            return Err(batch_error(
+                err,
+                failed_count,
+                whole_range_failed,
+                failed_blocks,
+            ));
         }
 
         Ok(())
+    }
+}
+
+/// The `BatchError` of a batch with failures: the failed blocks, or none (the
+/// whole range) when a failure has no block number.
+fn batch_error(
+    err: anyhow::Error,
+    failed_count: usize,
+    whole_range_failed: bool,
+    mut failed_blocks: Vec<u64>,
+) -> BatchError {
+    failed_blocks.sort_unstable();
+    failed_blocks.dedup();
+    // Empty means "the whole yielded range" to the driver.
+    let attributed = if whole_range_failed {
+        vec![]
+    } else {
+        failed_blocks
+            .into_iter()
+            .map(|number| BlockRange {
+                from: number,
+                to: number,
+            })
+            .collect()
+    };
+
+    BatchError {
+        error: err.context(format!(
+            "{failed_count} OP interop log(s) or transaction(s) failed to process"
+        )),
+        attributed,
     }
 }
 
@@ -610,7 +708,8 @@ fn ledger_row_blocks(planned: &[(B256, Vec<u64>, TxPlan)]) -> BTreeSet<u64> {
 /// The batch's one ledger write, before any buffer action of the batch: every
 /// execution unlinked, every planned `SentMessage` / `RelayedMessage` leg
 /// linked to its message (ADR-020). The flush writes the same rows later and
-/// links the delivering execution; the conflict rule never clears a link and
+/// links the delivering execution; the conflict rule never clears a link. A
+/// confirmed read sets `confirmed` from any state (ADR-025); an overlay read
 /// never moves `state` back.
 ///
 /// Key collision (two message hashes under one 64-bit key): the second
@@ -624,8 +723,9 @@ fn ledger_row_blocks(planned: &[(B256, Vec<u64>, TxPlan)]) -> BTreeSet<u64> {
 async fn write_ledger_rows(
     ctx: &RunContext,
     planned: &[(B256, Vec<u64>, TxPlan)],
-    state: OpInteropEventState,
+    mode: ReadMode,
 ) -> Result<()> {
+    let state = mode.state();
     let mut rows = Vec::new();
     for (_, _, plan) in planned {
         for exec in &plan.executions {
@@ -692,9 +792,79 @@ async fn write_ledger_rows(
         return Ok(());
     }
     let count = rows.len();
-    crate::message_buffer::upsert_op_interop_events(ctx.db.db.as_ref(), rows)
+    let db = ctx.db.db.as_ref();
+    crate::message_buffer::upsert_op_interop_events(db, rows)
         .await
         .with_context(|| format!("failed to write {count} OP interop ledger row(s)"))
+}
+
+/// Drops the legs of messages that are already settled: their entry is gone,
+/// and a leg applied now would leave a one-sided entry. Their ledger rows are
+/// written before this.
+async fn drop_settled_legs(
+    ctx: &RunContext,
+    planned: &mut [(B256, Vec<u64>, TxPlan)],
+) -> Result<()> {
+    let message_id = |action: &TxAction| -> Result<Option<i64>> {
+        let hash = match action {
+            TxAction::Send(leg) => leg.message_hash,
+            TxAction::Relay(leg) => leg.message_hash,
+            // A fact reaches the stored row through `detached_evidence`.
+            TxAction::Expire(_) | TxAction::Refund(_) => return Ok(None),
+        };
+        Ok(Some(
+            key_from_message_hash(&hash, ctx.bridge_id)?.message_id,
+        ))
+    };
+
+    let mut ids = BTreeSet::new();
+    for (_, _, plan) in planned.iter() {
+        for action in &plan.actions {
+            ids.extend(message_id(action)?);
+        }
+    }
+    let ids: Vec<i64> = ids.into_iter().collect();
+    let settled =
+        crate::message_buffer::settled_op_interop_messages(ctx.db.db.as_ref(), ctx.bridge_id, &ids)
+            .await
+            .context("failed to read the settled OP interop messages")?;
+    if settled.is_empty() {
+        return Ok(());
+    }
+    for (_, _, plan) in planned.iter_mut() {
+        plan.actions
+            .retain(|action| !matches!(message_id(action), Ok(Some(id)) if settled.contains(&id)));
+    }
+    Ok(())
+}
+
+impl RunContext {
+    /// Takes `confirmed_writes` for read once the logs at or below the final
+    /// frontier are shown to be on the final chain (ADR-025, I2).
+    async fn confirmed_write_guard(
+        &self,
+        chain_id: i64,
+        logs: &[Log],
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, ()>> {
+        let chain = self
+            .chains
+            .iter()
+            .find(|chain| chain.chain_id == chain_id)
+            .with_context(|| format!("unknown OP interop chain {chain_id}"))?;
+        let progress = self
+            .progress
+            .get(&chain_id)
+            .with_context(|| format!("no progress for OP interop chain {chain_id}"))?;
+        loop {
+            let frontier = progress.final_frontier();
+            finality::check_on_final_chain(&chain.provider, logs, frontier).await?;
+            let guard = self.confirmed_writes.read().await;
+            // The frontier can rise between the check and the lock.
+            if progress.final_frontier() == frontier {
+                return Ok(guard);
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -735,6 +905,7 @@ impl RangeProcessor for RunContext {
         if batch.logs.is_empty() {
             return Ok(());
         }
+        let _guard = self.confirmed_write_guard(chain_id, &batch.logs).await?;
         OpInteropIndexer::process_batch(self, chain_id, &batch.logs, ReadMode::Confirmed).await
     }
 
@@ -820,7 +991,11 @@ impl CrosschainIndexer for OpInteropIndexer {
 /// Idempotent, and non-fatal: a failure is logged and the next chain is still
 /// seeded. The seed overwrites name, symbol and decimals of an existing native
 /// row on every start and keeps an existing icon.
-async fn seed_native_tokens_into(db: &InterchainDatabase, bridge_id: i32, chain_ids: &[i64]) {
+pub(super) async fn seed_native_tokens_into(
+    db: &InterchainDatabase,
+    bridge_id: i32,
+    chain_ids: &[i64],
+) {
     for &chain_id in chain_ids {
         let seed = tokens::ActiveModel {
             chain_id: ActiveValue::Set(chain_id),
@@ -869,7 +1044,7 @@ pub(super) mod tests {
     };
     use serde_json::json;
 
-    use super::*;
+    use super::{super::expiry_queue::QueueAdjust, *};
     use crate::{
         IndexedChains,
         indexer::{
@@ -954,7 +1129,12 @@ pub(super) mod tests {
         db: &InterchainDatabase,
         buffer: Arc<MessageBuffer<Message>>,
     ) -> RunContext {
-        let provider = HeadMockService::new(0, vec![]).provider();
+        // The mock knows the fixture blocks as final: a confirmed batch at or
+        // below the final frontier is checked against it.
+        let mock = HeadMockService::new(0, vec![TaggedHead::Block(895_701)]);
+        mock.set_blocks(498_922..=498_922, send_batch());
+        mock.set_blocks(895_701..=895_701, relay_logs());
+        let provider = mock.provider();
         let chains = vec![
             OpInteropChainConfig {
                 chain_id: SOURCE,
@@ -969,6 +1149,12 @@ pub(super) mod tests {
                 contracts: contracts(0),
             },
         ];
+        let progress: Arc<ProgressMap> = Arc::new(
+            [SOURCE, DESTINATION]
+                .into_iter()
+                .map(|chain_id| (chain_id, ChainProgress::new(0, u64::MAX)))
+                .collect(),
+        );
         RunContext {
             db: Arc::new(db.clone()),
             bridge_id: BRIDGE_ID,
@@ -982,15 +1168,12 @@ pub(super) mod tests {
                 ExpiryQueue::new(
                     BRIDGE_ID,
                     OpInteropIndexerSettings::default().expiry_window_secs,
+                    progress.clone(),
                 )
                 .unwrap(),
             ),
-            progress: Arc::new(
-                [SOURCE, DESTINATION]
-                    .into_iter()
-                    .map(|chain_id| (chain_id, ChainProgress::new(0)))
-                    .collect(),
-            ),
+            progress,
+            confirmed_writes: Arc::default(),
         }
     }
 
@@ -1086,6 +1269,7 @@ pub(super) mod tests {
                 "log_index": 3,
                 "safety": "confirmed",
             },
+            "final": true,
             "executing_message": {
                 "msg_hash": "0xbb39b9f3ce34b43c1ae2bcc42aa7a2ceb451b20cdd22f2396d2ea6ce16bf31fb",
                 "log_index": 0,
@@ -1168,6 +1352,7 @@ pub(super) mod tests {
                 "nonce": "0",
                 "expiry_deadline": EXPIRY_DEADLINE,
                 "source": source_metadata(),
+                "final": true,
             })
         );
 
@@ -1211,7 +1396,10 @@ pub(super) mod tests {
             .message_id
     }
 
-    async fn ledger_rows_of(db: &InterchainDatabase, kind: &str) -> Vec<op_interop_events::Model> {
+    pub(in super::super) async fn ledger_rows_of(
+        db: &InterchainDatabase,
+        kind: &str,
+    ) -> Vec<op_interop_events::Model> {
         op_interop_events::Entity::find()
             .filter(op_interop_events::Column::EventKind.eq(kind))
             .order_by_asc(op_interop_events::Column::LogIndex)
@@ -1567,7 +1755,9 @@ pub(super) mod tests {
         assert_eq!(counted(&db).await, Some(1), "a replay does not recount");
     }
 
-    async fn transfers(db: &InterchainDatabase) -> Vec<crosschain_transfers::Model> {
+    pub(in super::super) async fn transfers(
+        db: &InterchainDatabase,
+    ) -> Vec<crosschain_transfers::Model> {
         crosschain_transfers::Entity::find()
             .all(db.db.as_ref())
             .await
@@ -1682,7 +1872,7 @@ pub(super) mod tests {
     }
 
     /// The edge of the transfer's asset and its linkage, as database state.
-    async fn assert_counted_once(db: &InterchainDatabase) {
+    pub(in super::super) async fn assert_counted_once(db: &InterchainDatabase) {
         let conn = db.db.as_ref();
         let rows = transfers(db).await;
         assert_eq!(rows.len(), 1);
@@ -1721,6 +1911,59 @@ pub(super) mod tests {
                 .parse::<sea_orm::prelude::BigDecimal>()
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_completed_above_the_final_frontier_is_kept_persisted_and_uncounted() {
+        let (_guard, db) = setup("op_interop_completed_not_final").await;
+        seed_native_tokens_into(&db, BRIDGE_ID, &[SOURCE, DESTINATION]).await;
+        let buffer = new_buffer(&db, Duration::from_secs(60));
+        let ctx = run_context(&db, buffer.clone());
+        ctx.progress[&SOURCE].set_final_frontier(SOURCE_BLOCK - 22);
+        ctx.progress[&DESTINATION].set_final_frontier(895_690);
+
+        feed(&ctx, SOURCE, send_batch()).await;
+        feed(&ctx, DESTINATION, relay_logs()).await;
+        buffer.run().await.unwrap();
+
+        let uncounted = |phase: &'static str| {
+            let db = db.clone();
+            async move {
+                let row = message_0(&db).await.unwrap();
+                assert_eq!(row.status, MessageStatus::Completed, "{phase}");
+                assert_eq!(op_interop(&row)["final"], false, "{phase}");
+                assert_eq!(row.stats_processed, 0, "{phase}");
+                assert_eq!(transfers(&db).await[0].stats_processed, 0, "{phase}");
+                assert_eq!(pending_count(&db).await, 1, "{phase}");
+            }
+        };
+        uncounted("live").await;
+        db.backfill_stats_until_idle(&IndexedChains::from_pairs([
+            (BRIDGE_ID, SOURCE),
+            (BRIDGE_ID, DESTINATION),
+        ]))
+        .await
+        .unwrap();
+        uncounted("backfill").await;
+
+        let buffer = new_buffer(&db, Duration::from_secs(60));
+        let ctx = run_context(&db, buffer.clone());
+        ctx.progress[&SOURCE].set_final_frontier(SOURCE_BLOCK);
+        ctx.progress[&DESTINATION].set_final_frontier(895_701);
+        ctx.expiry
+            .alter_existing_durably(&ctx.buffer, &[message_0_key()], |_| {
+                (false, QueueAdjust::Follow)
+            })
+            .await
+            .unwrap();
+        buffer.run().await.unwrap();
+
+        let row = message_0(&db).await.unwrap();
+        assert_eq!(op_interop(&row)["final"], true);
+        assert_eq!(row.stats_processed, 1);
+        assert_counted_once(&db).await;
+        assert_eq!(pending_count(&db).await, 0);
     }
 
     #[tokio::test]
@@ -2222,7 +2465,7 @@ pub(super) mod tests {
             .unwrap()
     }
 
-    async fn row_of(
+    pub(in super::super) async fn row_of(
         db: &InterchainDatabase,
         chain_id: i64,
         block_hash: B256,
@@ -3172,6 +3415,10 @@ pub(super) mod tests {
 
         assert!(Arc::ptr_eq(&indexer.expiry, &indexer.run_context().expiry));
         assert!(Arc::ptr_eq(&indexer.expiry, &indexer.run_context().expiry));
+        assert!(Arc::ptr_eq(
+            &indexer.progress,
+            &indexer.run_context().progress
+        ));
     }
 
     fn entry_is_buffered(buffer: &MessageBuffer<Message>) -> bool {
@@ -3720,7 +3967,7 @@ pub(super) mod tests {
         write_ledger_rows(
             &ctx,
             &[(tx_hash, blocks, plan.clone())],
-            OpInteropEventState::Confirmed,
+            ReadMode::Confirmed,
         )
         .await
         .unwrap();
@@ -3738,6 +3985,7 @@ pub(super) mod tests {
             buffer: &buffer,
             expiry: &ctx.expiry,
             mode: ReadMode::Confirmed,
+            final_frontier: u64::MAX,
         };
         events::apply_actions(
             &event_ctx,
@@ -3766,6 +4014,96 @@ pub(super) mod tests {
 
     #[tokio::test]
     #[ignore = "needs database"]
+    async fn test_run_seeds_the_finality_cursor() {
+        let (_guard, db) = setup("op_run_seeds_finality_cursor").await;
+        let buffer = new_buffer(&db, Duration::from_secs(60));
+        let mut ctx = run_context(&db, buffer);
+        let head = SOURCE_BLOCK;
+        for chain in &mut ctx.chains {
+            chain.start_block = head;
+            let mock = HeadMockService::new(head, vec![TaggedHead::Block(head)]);
+            mock.set_blocks(head..=head, vec![]);
+            chain.provider = mock.provider();
+        }
+        let stop = ctx.stop.clone();
+
+        let run = tokio::spawn(OpInteropIndexer::run(ctx.clone()));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for chain_id in [SOURCE, DESTINATION] {
+                while db
+                    .get_checkpoint(BRIDGE_ID as u64, chain_id as u64)
+                    .await
+                    .unwrap()
+                    .is_none_or(|checkpoint| checkpoint.finality_cursor == 0)
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        })
+        .await
+        .expect("the finality cursor is seeded");
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("run returns at the stop")
+            .unwrap()
+            .unwrap();
+
+        for chain_id in [SOURCE, DESTINATION] {
+            let checkpoint = db
+                .get_checkpoint(BRIDGE_ID as u64, chain_id as u64)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(checkpoint.validated_finality_cursor(), head + 1);
+            assert_eq!(ctx.progress[&chain_id].final_frontier(), head);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_run_starts_the_finality_readers() {
+        let (_guard, db) = setup("op_run_starts_finality").await;
+        let mut ctx = run_context(&db, new_buffer(&db, Duration::from_secs(60)));
+        let head = SOURCE_BLOCK;
+        for chain in &mut ctx.chains {
+            chain.start_block = head - 5;
+            let mock = HeadMockService::new(head, vec![TaggedHead::Block(head)]);
+            mock.set_blocks(head - 10..=head, vec![]);
+            chain.provider = mock.provider();
+            db.seed_catchup_floor(BRIDGE_ID, chain.chain_id, head - 5, head - 6, head - 5)
+                .await
+                .unwrap();
+            db.raise_finality_cursor(BRIDGE_ID, chain.chain_id, head - 5)
+                .await
+                .unwrap();
+        }
+        let stop = ctx.stop.clone();
+        let run = tokio::spawn(OpInteropIndexer::run(ctx));
+        // The first tick can come before realtime raised the sweep frontier;
+        // the next one is 12 s later.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for chain_id in [SOURCE, DESTINATION] {
+                while db
+                    .get_checkpoint(BRIDGE_ID as u64, chain_id as u64)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .validated_finality_cursor()
+                    != head + 1
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        })
+        .await
+        .expect("the readers move the cursors");
+        stop.cancel();
+        run.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
     async fn test_stop_lets_a_batch_waiting_on_the_ledger_finish() {
         let (_guard, db) = setup("op_stop_during_a_batch").await;
         let buffer = new_buffer(&db, Duration::from_secs(60));
@@ -3775,9 +4113,10 @@ pub(super) mod tests {
         let head = SOURCE_BLOCK;
         for (chain, logs) in ctx.chains.iter_mut().zip([send_batch(), vec![]]) {
             chain.start_block = head;
-            chain.provider = HeadMockService::new(head, vec![TaggedHead::Block(head)])
-                .with_logs(vec![ScriptedLogs::Logs(logs)])
-                .provider();
+            let mock = HeadMockService::new(head, vec![TaggedHead::Block(head)])
+                .with_logs(vec![ScriptedLogs::Logs(logs.clone())]);
+            mock.set_blocks(head..=head, logs);
+            chain.provider = mock.provider();
         }
         let stop = ctx.stop.clone();
 

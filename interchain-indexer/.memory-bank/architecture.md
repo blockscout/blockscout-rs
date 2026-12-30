@@ -95,8 +95,9 @@ the per-chain `ChainProgress` holds the reach (raised before a confirmed batch
 writes) and the sweep frontier (raised after its failures are recorded).
 `expiry.rs` runs one clock-expiry job per bridge, ticking every
 `pull_interval_ms`. It uses two clocks per destination, never the wall clock:
-`F'`, the confirmed frontier and its block time, and `U`, the overlay's
-contiguous coverage run when it joins the frontier. Past either clock, it puts
+`F'`, the confirmed and final frontier (`min(sweep_frontier,
+final_frontier)`) and its block time, and `U`, the overlay's contiguous
+coverage run when it joins the sweep frontier. Past either clock, it puts
 a clock fact into `initiated` entries and the fold turns them into the
 terminal `expired` (ADR-023). A fact proven by `U` is provisional: the row
 shows `expired` but the entry is not final and stays held until `F'` passes
@@ -107,9 +108,17 @@ it runs no periodic select. The late lifecycle
 events (`MessageExpired`, `RefundETH` on the source chain,
 `UndeliveredMessageExported` on the destination, fourth contract kind
 `undelivered_message_exporter`) are written to the ledger at ingestion; the
-first two enter the entry from confirmed reads only, and when the entry was
+first two enter the entry from final blocks only, and when the entry was
 already evicted they reach the stored row through `detached_evidence`
 (ADR-023, ADR-015).
+
+`completed` appears at `safe`, but the message settles only at `finalized`.
+One finality reader per chain (`finality.rs`, cursor `finality_cursor`) reads
+every block again when `finalized` passes it: it applies every log, retracts
+confirmed rows that are not on the final chain, and marks legs final. Until
+both legs are final, the row carries `protocol_metadata.op_interop.final =
+false`, stays in the buffer, is not counted in stats, and can move back
+(ADR-025).
 
 ### MessageBuffer
 

@@ -11,7 +11,8 @@ use crate::log_stream::HeadBlockTag;
 /// op-supernode, `safe` is cross-safe, where the PRD's "relayed (final)"
 /// begins. Not configurable: `finalized` is no sounder on an RPC that is not
 /// wired that way, and `latest` would need a rollback of confirmed rows.
-/// See ADR-018.
+/// A confirmed block can still be replaced until `finalized` passes it; the
+/// finality reader corrects that (ADR-025). See ADR-018.
 const CONFIRMATION_TAG: HeadBlockTag = HeadBlockTag::Safe;
 
 mod abi;
@@ -20,6 +21,7 @@ mod eth_transfer;
 mod events;
 mod expiry;
 mod expiry_queue;
+mod finality;
 pub mod indexer;
 mod lifecycle;
 pub(crate) mod metrics;

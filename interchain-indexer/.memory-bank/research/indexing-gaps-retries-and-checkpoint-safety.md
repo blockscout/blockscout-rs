@@ -243,6 +243,9 @@ The distinction matters operationally:
     bound lives only in `started_at_block` from config. `finality_cursor` is
     likewise constant `0`. Full cursor semantics and diagram:
     `message-lifecycle.md`, Layer 1 step 2.
+    *Update 2026-12-29:* OP interop uses `finality_cursor`: the next block its
+    finality reader reads, `0` = never seeded, only rises (ADR-025). It is
+    still dormant for the other indexers.
 - `indexer_failures`
   - intended failed interval ledger; currently unused at runtime
 - `pending_messages`
@@ -426,7 +429,8 @@ absence of a row — is what makes a failed historical range replayable.
   `Failed`.
 - A failed range is not persisted for later replay.
 - `finality_cursor` does not provide reorg/finality protection; current writers
-  set it to zero.
+  set it to zero. *Update 2026-12-29:* not for OP interop, whose finality
+  reader raises it and corrects reorged blocks above `finalized` (ADR-025).
 
 ## Failure Modes / Observability
 
@@ -675,6 +679,7 @@ Update this note when any of the following changes:
 - catchup completion moves into the maintenance acknowledgement path
 - AMB hash correlation becomes durable or rebuildable
 - confirmation depth, `finality_cursor`, or reorg reconciliation is implemented
+  (OP interop has both, ADR-025; this note does not cover its reader)
 - another bridge indexer starts using this shared pipeline
 
 ## Open Questions
