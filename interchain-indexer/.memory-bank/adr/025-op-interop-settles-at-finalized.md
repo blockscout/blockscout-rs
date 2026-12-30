@@ -118,6 +118,56 @@ The PRD's "relayed (final)" begins at cross-safe, so `completed` must stay at
     - **I4.** A counted row (`stats_processed > 0`) is never moved back. So it
       is counted, and later changed, only from legs that are all final.
 
+### RPC Fault Model
+
+*Added 2026-12-30.* What the reader protects from, and where it stops. Combined
+faults have no end, so the limit is written down.
+
+**Covered**, at every block above the seed of the cursor:
+
+- a node that is behind, or still on the fork a reorg replaced (decision 4);
+- an answer by hash that belongs to another block, is empty, or lacks a log
+  that the range answer or a `confirmed` ledger row has;
+- a late confirmed batch (a retry, a catch-up, a rescan) that holds a log of a
+  replaced block (decision 5);
+- an error or a stop at any step (I3).
+
+**Assumed.** Nothing checks these; a node that breaks one can leave wrong data:
+
+- `eth_getLogs` returns logs of the asked range only, each with its true block
+  number. A late fact from above the range would be applied as final;
+- a node's `finalized` is on the right chain (its op-node follows op-supernode)
+  and does not go back;
+- one node answers a whole JSON-RPC batch, one entry after another. JSON-RPC
+  allows any order; op-geth and reth keep it.
+
+**Accepted.** Known cases that are not handled:
+
+- *History below the seed.* The reader never reads the blocks that were already
+  final at the first start. A catch-up or a retry there uses the common log
+  reading of all indexers: an empty answer is taken as it is, and a partial one
+  is checked only up to its highest log. If a node on an old fork answers, a
+  relay is missed and the message stays `initiated`. Reading the range again
+  (`RescanBlockRanges`) repairs it while the message is `initiated`. It was the
+  same before this decision, for every block.
+- *A log that the ledger does not hold as `confirmed`* and that the node leaves
+  out of the range answer. This includes a row the sweep retracted before the
+  fork flipped back: the message stays `invalidated` until the block is read
+  again.
+- *A send that a reorg moves while its destination is out of the config.* The
+  new log is skipped like any message to an unconfigured chain, and the message
+  stays `invalidated` until that block is read again with the destination
+  configured.
+- *A changed `expiry_window_secs`* gives a new deadline to the sends that are
+  not final yet (ADR-023 decision 2).
+
+A new case is a defect of this decision, and not a new line in the list above,
+when one of these holds:
+
+- it needs no RPC fault and no config change;
+- it is worse than without this decision;
+- one covered fault alone leads to a wrong count, which nothing can undo.
+
 ### Enforcement
 
 - Final flag, status, marker:
@@ -229,23 +279,13 @@ The PRD's "relayed (final)" begins at cross-safe, so `completed` must stay at
 - Not closed:
   - messages settled and legs confirmed before the upgrade, at blocks the
     reader never reads;
-  - a log that the node leaves out of its answers and that the ledger does not
-    hold;
-  - a node whose own `finalized` is on a wrong chain (its op-node does not
-    follow op-supernode), and a balancer that splits a batch between nodes;
-  - a node that runs the entries of a batch out of order, which JSON-RPC allows
-    (op-geth and reth run them one after another), and leaves the old fork
-    between reading the logs and its `finalized` head;
+  - what the RPC fault model above assumes or accepts;
   - a source orphaned at the end of one window and re-included in the next shows
     `invalidated` until the next range;
   - a retry, a catch-up or a restart that reads a block after its message
     settled leaves a one-sided `pending_messages` row. Status and stats stay
     correct (gotcha "A One-Sided Replay Of A Finalized OP Interop Message…");
-  - a reorg below `finalized`;
-  - a send that a reorg moves while its destination is out of the config: the
-    new log is skipped like any message to an unconfigured chain, and the
-    message stays `invalidated` until that block is read again with the
-    destination configured.
+  - a reorg below `finalized`.
 - Every RPC must accept a JSON-RPC batch of two requests. Without it nothing of
   that chain settles (stage `fetch`).
 - Rollout: the first start on this build asks every chain of the bridge for its

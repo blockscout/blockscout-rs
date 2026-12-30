@@ -55,6 +55,12 @@ the channel that attaches late evidence to an already-stored message.
    window still changes no status early. A lowered one costs one extra check
    per message (it is checked early and rescheduled to the stored deadline); a
    raised one delays expiry by the increase.
+
+   *Amended 2026-12-30:* a send that is read again takes the current window,
+   because the leg is replaced as a whole. The finality reader reads every send
+   again (ADR-025), so after a restart with a changed window every send that is
+   not final yet gets a new deadline, and a lowered window can expire it
+   earlier. Accepted: the window is a protocol constant.
 3. **The gate.** For a destination `d`, the job acts only when `d`'s catch-up
    is complete with no open failed block, and then reads the timestamp of the
    block `F` = `ChainProgress.sweep_frontier` (loaded before the failure
