@@ -148,8 +148,8 @@ async fn resolve_latest_header(
 /// - once no remembered head is above the current one, a row above the current
 ///   head is of a replaced block.
 ///
-/// One tick speaks about one chain: with `detect_unsafe_reorgs` on, every answer
-/// after `latest` comes from a node that has the block `latest` named.
+/// One tick speaks about one fork: with `detect_unsafe_reorgs` on, every block
+/// hash and every log comes from a node that has the block `latest` named.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct OverlayState {
     /// The next height to read; `None`: start above the confirmation tag head.
@@ -387,8 +387,8 @@ fn count_error(ctx: &RunContext, chain_id: i64, stage: &str) {
         .inc();
 }
 
-/// Logs and counts a failure of step 3 or 8. A node on another chain is expected
-/// behind a balancer, so it is no warning.
+/// Logs and counts a failure of step 3 or 8. A node that is behind or on another
+/// fork is expected behind a balancer, so it is no warning.
 fn step_failed(ctx: &RunContext, chain_id: i64, stage: &str, err: &anyhow::Error) {
     let bridge_id = ctx.bridge_id;
     let text = sanitize_transport_error(err);
@@ -398,7 +398,7 @@ fn step_failed(ctx: &RunContext, chain_id: i64, stage: &str, err: &anyhow::Error
             bridge_id,
             chain_id,
             stage,
-            "the node that answered the overlay is on another chain; the next tick repeats the step"
+            "the node that answered the overlay is behind or on another fork; the next tick repeats the step"
         );
     } else {
         tracing::warn!(
@@ -1303,6 +1303,15 @@ mod tests {
         message_0(db).await.map(|row| row.status)
     }
 
+    fn latest_header(fork: u8, number: u64) -> LatestHeader {
+        LatestHeader {
+            number: U64::from(number),
+            hash: fork_hash(fork, number),
+            parent_hash: fork_hash(fork, number - 1),
+            timestamp: U64::ZERO,
+        }
+    }
+
     /// 750 remembered heads of fork `0xA0`, 251 to 1000. The heights from `fork_at`
     /// up are replaced by fork `0xB0`.
     #[rstest::rstest]
@@ -1357,12 +1366,7 @@ mod tests {
             heads: [910, 920, 930].map(|n| (n, fork_hash(0xA0, n))).into(),
             ..OverlayState::new(100)
         };
-        let latest = LatestHeader {
-            number: U64::from(931),
-            hash: fork_hash(0xB0, 931),
-            parent_hash: fork_hash(0xB0, 930),
-            timestamp: U64::ZERO,
-        };
+        let latest = latest_header(0xB0, 931);
 
         let result = drop_replaced_heads(&mock.provider(), &mut state, &latest).await;
 
@@ -1372,6 +1376,27 @@ mod tests {
             vec![910, 920]
         );
         assert_eq!(state.next_from, Some(921));
+    }
+
+    #[tokio::test]
+    async fn test_drop_replaced_heads_does_not_skip_heights_not_read_yet() {
+        let mock = HeadMockService::new(931, vec![]);
+        mock.set_fork(0xA0, 900..=919, vec![]);
+        mock.set_fork(0xB0, 920..=931, vec![]);
+        // The window is wider than one read: 905 is next, 930 was already seen.
+        let mut state = OverlayState {
+            next_from: Some(905),
+            heads: [910, 930].map(|n| (n, fork_hash(0xA0, n))).into(),
+            ..OverlayState::new(5)
+        };
+        let latest = latest_header(0xB0, 931);
+
+        drop_replaced_heads(&mock.provider(), &mut state, &latest)
+            .await
+            .unwrap();
+
+        assert_eq!(state.heads.keys().copied().collect::<Vec<_>>(), vec![910]);
+        assert_eq!(state.next_from, Some(905));
     }
 
     #[tokio::test]
@@ -1667,6 +1692,30 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs database"]
+    async fn test_overlay_cuts_the_run_when_the_search_fails_half_way() {
+        let (_guard, db) = setup("op_overlay_failed_search").await;
+        let mock = source_mock();
+        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock).await;
+        let mut state = OverlayState::new(100);
+        set_chain(&mock, fork(0xA0, TAG + 1, 498_914, None));
+        ticks_at(&ctx, &mock, &mut state, &[498_910, 498_914]).await;
+        assert!(ctx.progress[&SOURCE].overlay_run().is_some());
+
+        // `latest` itself shows that 498_914 was replaced. The header of 498_910
+        // cannot be read, and the next search finds nothing more to drop.
+        set_chain(&mock, fork(0xB0, 498_912, 498_915, None));
+        mock.set_block_error(true);
+        tick(&ctx, SOURCE, &mut state).await;
+
+        assert_eq!(
+            state.heads.keys().copied().collect::<Vec<_>>(),
+            vec![498_910]
+        );
+        assert_eq!(ctx.progress[&SOURCE].overlay_run(), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
     async fn test_overlay_retracts_above_a_lower_head_after_a_failed_read() {
         let (_guard, db) = setup("op_overlay_failed_read_after_reorg").await;
         let mock = source_mock();
@@ -1784,6 +1833,36 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs database"]
+    async fn test_overlay_retracts_nothing_when_it_cannot_process_the_new_logs() {
+        let (_guard, db) = setup("op_overlay_failed_process").await;
+        let mock = source_mock();
+        let buffer = new_buffer(&db, Duration::from_secs(60));
+        let ctx = overlay_context(&db, buffer.clone(), &mock).await;
+        let mut state = OverlayState::new(100);
+        set_chain(&mock, fork(0xA0, TAG + 1, 498_930, Some(498_922)));
+        ticks_at(&ctx, &mock, &mut state, &[498_910, 498_930]).await;
+        buffer.run().await.unwrap();
+
+        // The send moves, and the node gives its new log without a block time.
+        let mut logs = in_block(send_batch(), 0xB0, Some(498_925), None);
+        for log in &mut logs {
+            log.block_timestamp = None;
+        }
+        mock.set_fork(0xB0, 498_915..=498_931, logs);
+        mock.set_latest(498_931);
+        tick(&ctx, SOURCE, &mut state).await;
+        buffer.run().await.unwrap();
+
+        assert_eq!(rows(&db).await, vec![row(498_922, 0xA0, "provisional")]);
+        assert_eq!(
+            status(&db).await,
+            Some(MessageStatus::Initiated),
+            "the message still exists, so it is not invalidated"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
     async fn test_overlay_narrows_a_refused_read() {
         let (_guard, db) = setup("op_overlay_narrows").await;
         let mock = source_mock().with_dense_blocks(498_901, 498_920, 5);
@@ -1831,7 +1910,8 @@ mod tests {
         let mock = source_mock();
         let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock).await;
         let old_chain = fork(0xA0, TAG + 1, 498_930, Some(498_922));
-        let old_node = source_mock();
+        // It also refuses a range above its own head.
+        let old_node = source_mock().with_logs(vec![ScriptedLogs::Error]);
         set_chain(&old_node, old_chain);
         set_chain(&mock, old_chain);
         let mut state = OverlayState::new(100);

@@ -149,9 +149,10 @@ lazy_static! {
     /// Overlay ticks that failed a step, by `stage`: `head` (latest, the tag
     /// head, or a block hash the comparison needs), `fetch` (`eth_getLogs`),
     /// `process` (the overlay write or apply), `settle` (the retraction of
-    /// replaced rows), `sweep`. An answer from a node on another chain counts
-    /// too, so behind a balancer it grows all the time (ADR-026). Never retried
-    /// by the failure ledger: the confirmed stream delivers the same logs later.
+    /// replaced rows), `sweep`. An answer from a node that is behind or on
+    /// another fork counts too, so behind a balancer it grows all the time
+    /// (ADR-026). Never retried by the failure ledger: the confirmed stream
+    /// delivers the same logs later.
     pub static ref OP_INTEROP_OVERLAY_ERRORS_TOTAL: IntCounterVec = register_int_counter_vec!(
         "interchain_indexer_op_interop_overlay_errors_total",
         "OP interop overlay tick steps that failed",

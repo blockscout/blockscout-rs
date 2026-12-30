@@ -167,6 +167,7 @@
 - `.memory-bank/adr/023-op-interop-expiry-is-a-terminal-status.md`
 - `.memory-bank/adr/025-op-interop-settles-at-finalized.md` — also for "why is
   a `completed` message not counted yet?"
+- `.memory-bank/adr/026-op-interop-overlay-follows-block-hashes.md`
 
 ## If You Need to Understand Incoming ICTT Reconstruction / ICM Payload Decoding
 

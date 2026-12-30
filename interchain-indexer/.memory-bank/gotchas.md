@@ -3657,8 +3657,8 @@ confirmed. On a local op-supernode devnet (2026-12-16, rerun 2026-12-17):
   relay vanished.
 - **The indexer** kept the message `completed` and counted, with its ledger
   rows `confirmed` on orphaned hashes. It never read the re-included send:
-  the confirmed stream resumes above its cursor, and the overlay never
-  re-reads a height it has passed.
+  the confirmed stream resumes above its cursor, and the overlay reads
+  nothing at or below the confirmed reach.
 - **Nothing reports it.** There is no WARN and no `indexer_failures` row. A
   restart resumes from the stored cursor, which is above the leg.
 
@@ -3767,7 +3767,9 @@ the head's block time, not `eth_blockNumber`; the count is the same), so at `max
 it. Whether that gateway limits per IP across `op-int-0` and `uni-int-0`, or
 weights `eth_getLogs` more heavily, was not established.
 *Since 2026-12-30* (ADR-026) the overlay also asks for one more header per tick
-when the head moved by two or more blocks since the last one.
+when the head moved by two or more blocks since the last one. That request and
+its `eth_getLogs` are JSON-RPC batches of two calls: one request for the limiter,
+two calls for an endpoint that counts them.
 
 The 429s matter because three in a row put the node into a 60 s cooldown
 (`error_threshold` / `cooldown_secs`), and a chain with one RPC node then stops

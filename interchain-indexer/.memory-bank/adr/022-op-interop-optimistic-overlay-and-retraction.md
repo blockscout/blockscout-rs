@@ -135,7 +135,8 @@ The runtime (overlay loop, frontier, setting) is described below.
   No persisted cursor; each height is read once per process lifetime.
 
   *Amended 2026-12-30:* not after a reorg: the overlay then reads the replaced
-  heights again (ADR-026).
+  heights again. When every head it remembered was replaced, it resolves the
+  confirmation tag head again, as in step 2 (ADR-026).
 
   *Amended 2026-12-14:*
   - Step 2 resolves the `latest` **header** with
@@ -156,9 +157,9 @@ The runtime (overlay loop, frontier, setting) is described below.
   only by the chain's overlay under the reach lock and read by the expiry job.
   It starts above the reach read under that lock.
 
-  *Amended 2026-12-30:* the run is also cut, outside that lock, when a reorg is
-  found. There is no race: the overlay loop is its only writer while a run
-  lasts (ADR-026).
+  *Amended 2026-12-30:* `overlay_run` is also cut, outside that lock, when a
+  reorg is found. There is no race: after the start the overlay loop is its only
+  writer (ADR-026).
 
   *Amended 2026-12-29:* a fourth value, `final_frontier`: the highest block the
   finality reader has checked and applied. It is stored as

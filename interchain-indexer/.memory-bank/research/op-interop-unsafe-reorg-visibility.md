@@ -146,7 +146,9 @@ but the first reads after it correct the old rows.
   a node that is behind.
 - RPC nodes on different unsafe forks give refused answers, which count in
   `interchain_indexer_op_interop_overlay_errors_total`, and delay the messages.
-  One backend per chain (the advice in `config/op-interop/ENVs.md`) avoids it.
+  When a node on the old fork also names `latest`, statuses go back and forth
+  for some ticks. One backend per chain (the advice in
+  `config/op-interop/ENVs.md`) avoids it.
 
 ### Window Size, Measured [V]
 

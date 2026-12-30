@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::{message_buffer::Key, protocol_metadata::OpInteropEventState};
 
 /// Where a log was observed. Everything here comes from the `eth_getLogs`
-/// row itself: this indexer fetches no receipt and no block header.
+/// row itself: this indexer fetches no receipt and takes no log data from block
+/// headers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LogRef {
     pub(crate) chain_id: ChainId,
@@ -410,9 +411,8 @@ fn retract_legs<L: Leg>(candidates: &mut [L], logs: &[(B256, u64)]) -> bool {
                 changed = true;
             }
             OpInteropEventState::Confirmed => {
-                // Rare: the row was confirmed after the sweep selected it (a
-                // retry, or the finality reader). The sweep's ledger step skips
-                // it too.
+                // Rare: the row was confirmed after the sweep or the overlay
+                // selected it. The ledger step skips it too.
                 tracing::warn!(
                     block_hash = %leg.log().block_hash,
                     log_index = leg.log().log_index,

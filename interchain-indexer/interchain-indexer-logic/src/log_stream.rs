@@ -91,14 +91,14 @@ pub(crate) async fn block_timestamp(
         .transpose()
 }
 
-/// The node that answered is not on the chain of the expected block: it is
-/// behind, or on another fork. Normal right after a reorg.
+/// The node that answered does not have the expected block: it is behind, or on
+/// another fork. Normal right after a reorg.
 #[derive(Debug, thiserror::Error)]
 #[error("the node that answered does not have block {} ({})", .0.number, .0.hash)]
-struct AnotherChain(BlockNumHash);
+struct BlockNotOnNode(BlockNumHash);
 
-/// The answer to `method` from a node whose chain holds the block `head`; an
-/// [`AnotherChain`] error from any other node (ADR-026).
+/// The answer to `method` from a node whose chain holds the block `head`; a
+/// [`BlockNotOnNode`] error from any other node (ADR-026).
 async fn answer_on_chain<Params: RpcSend, Answer: RpcRecv>(
     provider: &DynProvider<Ethereum>,
     method: &'static str,
@@ -109,7 +109,7 @@ async fn answer_on_chain<Params: RpcSend, Answer: RpcRecv>(
     let (block, answer) = answer_with_block(provider, &number, method, params).await?;
     ensure!(
         block.is_some_and(|block| block.hash == head.hash),
-        AnotherChain(head)
+        BlockNotOnNode(head)
     );
     answer
 }
@@ -699,7 +699,7 @@ pub(crate) fn widened_width(window: u64, batch_size: u64) -> u64 {
 /// The node that answered is not where the caller expects it to be yet. Not a
 /// fault, and not a window that is too dense.
 pub(crate) fn is_get_logs_error_silent(err: &Error) -> bool {
-    err.is::<AnotherChain>()
+    err.is::<BlockNotOnNode>()
         || err.chain().any(|cause| {
             cause
                 .to_string()
@@ -859,7 +859,9 @@ pub(crate) mod test_support {
         rpc::{client::RpcClient, types::Log},
         transports::{TransportError, TransportErrorKind, TransportFut},
     };
-    use alloy_json_rpc::{Id, RequestPacket, Response, ResponsePacket, ResponsePayload};
+    use alloy_json_rpc::{
+        ErrorPayload, Id, RequestPacket, Response, ResponsePacket, ResponsePayload,
+    };
     use serde_json::{Value, json};
     use tower::Service;
 
@@ -1129,13 +1131,26 @@ pub(crate) mod test_support {
                 }
                 let answers: Vec<_> = requests
                     .into_iter()
-                    .map(|request| self.call(RequestPacket::Single(request)))
+                    .map(|request| {
+                        let id = request.id().clone();
+                        (id, self.call(RequestPacket::Single(request)))
+                    })
                     .collect();
                 return Box::pin(async move {
                     let mut responses = Vec::new();
-                    for answer in answers {
-                        if let ResponsePacket::Single(response) = answer.await? {
-                            responses.push(response);
+                    for (id, answer) in answers {
+                        match answer.await {
+                            Ok(ResponsePacket::Single(response)) => responses.push(response),
+                            Ok(ResponsePacket::Batch(_)) => unreachable!("a single request"),
+                            // The other entries are answered, as by a node.
+                            Err(err) => responses.push(Response {
+                                id,
+                                payload: ResponsePayload::Failure(ErrorPayload {
+                                    code: -32000,
+                                    message: err.to_string().into(),
+                                    data: None,
+                                }),
+                            }),
                         }
                     }
                     Ok(ResponsePacket::Batch(responses))
