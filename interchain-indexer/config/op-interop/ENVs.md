@@ -662,10 +662,13 @@ messages as provisional within seconds; it roughly doubles `eth_getLogs` per
 chain. On the Lagoon devnets, whose tags have stalled for days, every relayed
 message stays `pending_finality`.
 
-The overlay also reacts to a replaced unsafe block within seconds: it reads the
-replaced heights again and corrects their messages. With
-`DETECT_UNSAFE_REORGS=false` they are corrected only when `safe` passes them,
-minutes later.
+The overlay also reacts to a replaced unsafe block, usually within seconds: it
+reads the replaced heights again and corrects their messages. It takes longer when
+the chain falls below every block the overlay has seen, for example soon after a
+start: then the overlay waits until the chain has grown back, at most until `safe`
+passes the blocks. With `DETECT_UNSAFE_REORGS=false` the messages are corrected
+only when `safe` passes the blocks, minutes later. Remove this variable before a
+rollback to a release that does not have it: an unknown setting stops the start.
 
 The overlay also drives `expired`. At the head a message with no valid relay
 expires within seconds of its deadline (about one destination block plus two

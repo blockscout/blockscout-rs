@@ -18,8 +18,8 @@ pub struct OpInteropIndexerSettings {
     pub batch_size: u64,
     #[serde(default)]
     pub failure_retry: FailureRetrySettings,
-    /// Notice a replaced block above `safe` within seconds, read the replaced
-    /// heights again and correct their messages. When `false`, they are
+    /// Notice a replaced block above `safe`, usually within seconds, read the
+    /// replaced heights again and correct their messages. When `false`, they are
     /// corrected only when `safe` passes them.
     #[serde(default = "default_detect_unsafe_reorgs")]
     pub detect_unsafe_reorgs: bool,
