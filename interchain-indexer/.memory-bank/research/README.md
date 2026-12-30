@@ -203,3 +203,9 @@ Small topics may keep some sections brief.
   ERC-7802 is documented as not part of the protocol (the token bridge was
   deleted). Also reviews the stale Blockscout Elixir and `multichain-aggregator`
   implementations. Pre-implementation: no OP indexer exists yet
+- `op-interop-unsafe-reorg-visibility.md` — how the OP interop overlay observes
+  blocks between `safe` and `latest`, why a replaced unsafe block stays unnoticed
+  for one `safe` lag (removed messages look alive, re-included ones are missing),
+  what closing that gap takes without changing the indexing architecture, and the
+  measured `safe` window on the OP Sepolia / Unichain Sepolia pair (shared
+  cross-safe) versus mainnet before Lagoon
