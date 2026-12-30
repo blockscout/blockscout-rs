@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use alloy::{
+    eips::BlockNumHash,
     network::Ethereum,
     primitives::B256,
     providers::{DynProvider, Provider},
@@ -24,7 +25,8 @@ use anyhow::Context;
 use crate::{
     indexer::{failure_ledger::interval::narrowed_width, metrics::LOG_STREAM_HEAD_BLOCK},
     log_stream::{
-        block_hash, fetch_logs, is_get_logs_error_silent, resolve_head_block, widened_width,
+        block_hash, fetch_logs, fetch_logs_on_chain, is_get_logs_error_silent, resolve_head_block,
+        widened_width,
     },
     message_buffer::{LedgerEvent, op_interop_events_in_range},
     protocol_metadata::OpInteropEventState,
@@ -107,6 +109,12 @@ struct LatestHeader {
     timestamp: alloy::primitives::U64,
 }
 
+impl LatestHeader {
+    fn block(&self) -> BlockNumHash {
+        BlockNumHash::new(self.number.to(), self.hash)
+    }
+}
+
 /// `eth_getBlockByNumber("latest", false)`: the head and its block time (naive
 /// UTC). `None` when the node answers `null`.
 async fn resolve_latest_header(
@@ -139,6 +147,9 @@ async fn resolve_latest_header(
 ///   holds the block that was read;
 /// - once no remembered head is above the current one, a row above the current
 ///   head is of a replaced block.
+///
+/// One tick speaks about one chain: with `detect_unsafe_reorgs` on, every answer
+/// after `latest` comes from a node that has the block `latest` named.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct OverlayState {
     /// The next height to read; `None`: start above the confirmation tag head.
@@ -236,7 +247,7 @@ async fn drop_replaced_heads(
         let canonical = match head - number {
             0 => latest.hash,
             1 => latest.parent_hash,
-            _ => block_hash(provider, number).await?,
+            _ => block_hash(provider, number, latest.block()).await?,
         };
         if canonical == hash {
             break;
@@ -258,7 +269,7 @@ struct Answer {
     /// Above the reach.
     from: u64,
     to: u64,
-    head: u64,
+    head: BlockNumHash,
     /// The blocks the answer holds a log of.
     blocks: HashSet<B256>,
 }
@@ -297,7 +308,7 @@ async fn settle(ctx: &RunContext, chain: &OpInteropChainConfig, answer: &Answer)
                     chain_id,
                     from_block = answer.from,
                     to_block = answer.to,
-                    head = answer.head,
+                    head = answer.head.number,
                     retracted = outcome.retracted,
                     "overlay retracted the rows of replaced blocks"
                 );
@@ -321,17 +332,17 @@ async fn gone_rows(
     answer: &Answer,
 ) -> anyhow::Result<Vec<LedgerEvent>> {
     // Above the head: see the invariant of `OverlayState`.
-    let mut gone_from = answer.head + 1;
+    let mut gone_from = answer.head.number + 1;
     let mut gone = Vec::new();
     for row in rows {
         let number = u64::try_from(row.block_number).context("negative block number")?;
         let (hash, _) = ledger_key(&row)?;
-        let waits_for_its_read = answer.to < number && number <= answer.head;
+        let waits_for_its_read = answer.to < number && number <= answer.head.number;
         if waits_for_its_read || answer.blocks.contains(&hash) {
             continue;
         }
         if number < gone_from {
-            if block_hash(provider, number).await? == hash {
+            if block_hash(provider, number, answer.head).await? == hash {
                 continue; // the node left the log out
             }
             gone_from = number;
@@ -376,15 +387,28 @@ fn count_error(ctx: &RunContext, chain_id: i64, stage: &str) {
         .inc();
 }
 
-/// Logs and counts a failure of step 3 or 8.
+/// Logs and counts a failure of step 3 or 8. A node on another chain is expected
+/// behind a balancer, so it is no warning.
 fn step_failed(ctx: &RunContext, chain_id: i64, stage: &str, err: &anyhow::Error) {
-    tracing::warn!(
-        err = %sanitize_transport_error(err),
-        bridge_id = ctx.bridge_id,
-        chain_id,
-        stage,
-        "an overlay step failed; the next tick repeats it"
-    );
+    let bridge_id = ctx.bridge_id;
+    let text = sanitize_transport_error(err);
+    if is_get_logs_error_silent(err) {
+        tracing::debug!(
+            err = %text,
+            bridge_id,
+            chain_id,
+            stage,
+            "the node that answered the overlay is on another chain; the next tick repeats the step"
+        );
+    } else {
+        tracing::warn!(
+            err = %text,
+            bridge_id,
+            chain_id,
+            stage,
+            "an overlay step failed; the next tick repeats it"
+        );
+    }
     count_error(ctx, chain_id, stage);
 }
 
@@ -536,7 +560,13 @@ pub(super) async fn tick(ctx: &RunContext, chain_id: i64, state: &mut OverlaySta
             return report;
         }
     };
-    let fetch = fetch_logs(provider.clone(), &filter, from, to);
+    let fetch = async {
+        if ctx.settings.detect_unsafe_reorgs {
+            fetch_logs_on_chain(provider, &filter, from, to, latest.block()).await
+        } else {
+            fetch_logs(provider.clone(), &filter, from, to).await
+        }
+    };
     let Some(fetched) = ctx.stop.run_until_cancelled(fetch).await else {
         return report;
     };
@@ -621,7 +651,7 @@ pub(super) async fn tick(ctx: &RunContext, chain_id: i64, state: &mut OverlaySta
         let answer = Answer {
             from: applied_from,
             to,
-            head,
+            head: latest.block(),
             blocks,
         };
         if !settle(ctx, chain, &answer).await {
@@ -1359,7 +1389,7 @@ mod tests {
         let answer = Answer {
             from: 100,
             to: 110,
-            head: 130,
+            head: BlockNumHash::new(130, fork_hash(0xB0, 130)),
             blocks: [103, 108].map(|n| fork_hash(0xB0, n)).into(),
         };
         let left_out = row(101, 0xB0, 0);
@@ -1792,5 +1822,42 @@ mod tests {
         );
         assert_eq!(asked(&mock), Vec::<u64>::new());
         assert!(state.heads.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_overlay_refuses_the_answers_of_a_node_on_another_fork() {
+        let (_guard, db) = setup("op_overlay_other_fork").await;
+        let mock = source_mock();
+        let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock).await;
+        let old_chain = fork(0xA0, TAG + 1, 498_930, Some(498_922));
+        let old_node = source_mock();
+        set_chain(&old_node, old_chain);
+        set_chain(&mock, old_chain);
+        let mut state = OverlayState::new(100);
+        ticks_at(&ctx, &mock, &mut state, &[498_910, 498_920, 498_930]).await;
+        set_chain(&mock, fork(0xB0, 498_912, 498_935, Some(498_925)));
+
+        // The search asks for 498_930, and the old node still has that head.
+        mock.set_batch_nodes(vec![Some(old_node.clone())]);
+        let before = state.clone();
+        tick(&ctx, SOURCE, &mut state).await;
+        assert_eq!(state, before);
+
+        // The search asks for 498_930 and 498_920, and then the logs are read.
+        mock.set_batch_nodes(vec![None, None, Some(old_node)]);
+        let report = tick(&ctx, SOURCE, &mut state).await;
+        assert_eq!(report.read, None);
+        assert_eq!(state.width, 100, "not a window that is too dense");
+        assert_eq!(rows(&db).await, vec![row(498_922, 0xA0, "provisional")]);
+
+        tick(&ctx, SOURCE, &mut state).await;
+        assert_eq!(
+            rows(&db).await,
+            vec![
+                row(498_922, 0xA0, "retracted"),
+                row(498_925, 0xB0, "provisional")
+            ]
+        );
     }
 }

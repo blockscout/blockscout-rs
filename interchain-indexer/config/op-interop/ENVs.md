@@ -505,10 +505,11 @@ on Unichain Sepolia) and one realtime `eth_getLogs` per `safe` advance. The
 finality reader adds ~5 `eth_getBlockByNumber("finalized")` a minute, and per advance of
 `finalized` one `eth_getLogs` and at most one header request (more while it
 catches up, and one request pair per block if it has to re-read a range by
-hash). That is
-~210 of OP Sepolia's 300 calls and ~60 of Unichain Sepolia's 100 `eth_getLogs`;
-a 12.75-hour stand run on these files drew no HTTP 429 on either chain. A
-catch-up adds up to 60 `eth_getLogs` a minute (one window per pull interval),
+hash). Each overlay `eth_getLogs`, and each extra header of the overlay, is a
+JSON-RPC batch of two calls, and the endpoint is expected to count both. That is
+~240 of OP Sepolia's 300 calls and ~60 of Unichain Sepolia's 100 `eth_getLogs`;
+a 12.75-hour stand run with ~210 calls a minute drew no HTTP 429 on either
+chain. A catch-up adds up to 60 `eth_getLogs` a minute (one window per pull interval),
 so on Unichain Sepolia a catch-up longer than about 40 windows (~20000 blocks,
 ~5.5 hours of chain) is expected to overrun the `eth_getLogs` quota; three
 429s in a row put the chain's only node into a 60 s cooldown, after which the
@@ -518,7 +519,8 @@ the health probes. The quota is per egress IP, so two deployments that index
 these chains from one IP (for example this set and `config/full-testnet`)
 share it. OP Labs documents its public endpoints as rate limited and not meant
 for production: a production deployment should use a dedicated provider per
-chain, still one backend per chain.
+chain, still one backend per chain. With nodes that are not equally far, the
+overlay refuses their answers and shows messages some seconds later.
 
 ### Config files
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-Blockscout
 
 use alloy::{
+    eips::BlockNumHash,
     network::Ethereum,
     primitives::{B256, U64},
     providers::{DynProvider, Provider},
@@ -90,16 +91,53 @@ pub(crate) async fn block_timestamp(
         .transpose()
 }
 
-/// The hash of block `number`. An error when the node has no such block.
-pub(crate) async fn block_hash(provider: &DynProvider<Ethereum>, number: u64) -> Result<B256> {
-    let block: Option<HeadBlock> = provider
-        .raw_request(
-            "eth_getBlockByNumber".into(),
-            (format!("{number:#x}"), false),
-        )
+/// The node that answered is not on the chain of the expected block: it is
+/// behind, or on another fork. Normal right after a reorg.
+#[derive(Debug, thiserror::Error)]
+#[error("the node that answered does not have block {} ({})", .0.number, .0.hash)]
+struct AnotherChain(BlockNumHash);
+
+/// The answer to `method` from a node whose chain holds the block `head`; an
+/// [`AnotherChain`] error from any other node (ADR-026).
+async fn answer_on_chain<Params: RpcSend, Answer: RpcRecv>(
+    provider: &DynProvider<Ethereum>,
+    method: &'static str,
+    params: Params,
+    head: BlockNumHash,
+) -> Result<Answer> {
+    let number = format!("{:#x}", head.number);
+    let (block, answer) = answer_with_block(provider, &number, method, params).await?;
+    ensure!(
+        block.is_some_and(|block| block.hash == head.hash),
+        AnotherChain(head)
+    );
+    answer
+}
+
+/// The hash of block `number` on the chain of `head`. An error when the node has
+/// no such block.
+pub(crate) async fn block_hash(
+    provider: &DynProvider<Ethereum>,
+    number: u64,
+    head: BlockNumHash,
+) -> Result<B256> {
+    let params = (format!("{number:#x}"), false);
+    let block: Option<HeadBlock> = answer_on_chain(provider, "eth_getBlockByNumber", params, head)
         .await
         .with_context(|| format!("failed to fetch block {number}"))?;
     hash_of_block(block, number)
+}
+
+/// [`fetch_logs`] over a range of the chain of `head`.
+pub(crate) async fn fetch_logs_on_chain(
+    provider: &DynProvider<Ethereum>,
+    filter: &Filter,
+    from_block: u64,
+    to_block: u64,
+    head: BlockNumHash,
+) -> Result<Vec<Log>> {
+    let filter = filter.clone().from_block(from_block).to_block(to_block);
+    answer_on_chain(provider, "eth_getLogs", (filter,), head).await
 }
 
 fn hash_of_block(block: Option<HeadBlock>, number: u64) -> Result<B256> {
@@ -110,6 +148,24 @@ fn hash_of_block(block: Option<HeadBlock>, number: u64) -> Result<B256> {
         block.number
     );
     Ok(block.hash)
+}
+
+/// The block `block` (a tag or a number) and the answer to `method`, both from
+/// one node: they go in one JSON-RPC batch, and one node answers a batch.
+async fn answer_with_block<Params: RpcSend, Answer: RpcRecv>(
+    provider: &DynProvider<Ethereum>,
+    block: &str,
+    method: &'static str,
+    params: Params,
+) -> Result<(Option<HeadBlock>, Result<Answer>)> {
+    let mut batch = BatchRequest::new(provider.client());
+    // The block first: what the node answers after it is as new. JSON-RPC
+    // does not promise that order, but op-geth and reth run the entries of a
+    // batch one after another (ADR-025).
+    let block = batch.add_call("eth_getBlockByNumber", &(block, false))?;
+    let answer = batch.add_call(method, &params)?;
+    batch.send().await?;
+    Ok((block.await?, answer.await.map_err(Into::into)))
 }
 
 /// The answer to `method` from a node that has itself finalized block `up_to`;
@@ -125,19 +181,8 @@ async fn final_answer<Params: RpcSend, Answer: RpcRecv>(
     params: Params,
     up_to: u64,
 ) -> Result<Answer> {
-    let (head, answer) = {
-        let mut batch = BatchRequest::new(provider.client());
-        // The head first: what the node answers after it is as final. JSON-RPC
-        // does not promise that order, but op-geth and reth run the entries of a
-        // batch one after another (ADR-025).
-        let head = batch.add_call::<_, Option<HeadBlock>>(
-            "eth_getBlockByNumber",
-            &(HeadBlockTag::Finalized.as_str(), false),
-        )?;
-        let answer = batch.add_call::<_, Answer>(method, &params)?;
-        batch.send().await?;
-        (head.await?, answer.await?)
-    };
+    let (head, answer) =
+        answer_with_block(provider, HeadBlockTag::Finalized.as_str(), method, params).await?;
     let head = head
         .context("the node has no finalized block yet")?
         .number
@@ -146,7 +191,7 @@ async fn final_answer<Params: RpcSend, Answer: RpcRecv>(
         head >= up_to,
         "the node that answered has finalized block {head} only, not {up_to}"
     );
-    Ok(answer)
+    answer
 }
 
 /// The hash of block `number` on the final chain.
@@ -651,12 +696,15 @@ pub(crate) fn widened_width(window: u64, batch_size: u64) -> u64 {
     window.saturating_mul(2).min(batch_size)
 }
 
+/// The node that answered is not where the caller expects it to be yet. Not a
+/// fault, and not a window that is too dense.
 pub(crate) fn is_get_logs_error_silent(err: &Error) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .to_string()
-            .contains("from block is greater than latest block")
-    })
+    err.is::<AnotherChain>()
+        || err.chain().any(|cause| {
+            cause
+                .to_string()
+                .contains("from block is greater than latest block")
+        })
 }
 
 /// The end of a catch-up: the hook, retried until it succeeds, then the
@@ -902,6 +950,9 @@ pub(crate) mod test_support {
         latest_error: Arc<AtomicBool>,
         chain: Arc<Mutex<BTreeMap<u64, MockBlock>>>,
         dense_blocks: Option<DenseBlocks>,
+        /// Who answers the next batches, front first: another node, or, for
+        /// `None` and an empty queue, this one.
+        batch_nodes: Arc<Mutex<VecDeque<Option<HeadMockService>>>>,
     }
 
     /// Blocks `from..=to` hold more logs than a node returns for a request
@@ -926,6 +977,7 @@ pub(crate) mod test_support {
                 latest_error: Arc::new(AtomicBool::new(false)),
                 chain: Arc::new(Mutex::new(BTreeMap::new())),
                 dense_blocks: None,
+                batch_nodes: Arc::default(),
             }
         }
 
@@ -1037,6 +1089,11 @@ pub(crate) mod test_support {
             ProviderBuilder::new().connect_client(client).erased()
         }
 
+        /// Scripts who answers the next batches, as behind a balancer.
+        pub(crate) fn set_batch_nodes(&self, nodes: Vec<Option<HeadMockService>>) {
+            *self.batch_nodes.lock().expect("lock poisoned") = nodes.into();
+        }
+
         /// The hash of a height, whether it is set or not.
         fn hash_at(&self, number: u64) -> B256 {
             let chain = self.chain.lock().expect("lock poisoned");
@@ -1066,6 +1123,10 @@ pub(crate) mod test_support {
 
         fn call(&mut self, req: RequestPacket) -> Self::Future {
             if let RequestPacket::Batch(requests) = req {
+                let node = self.batch_nodes.lock().expect("lock poisoned").pop_front();
+                if let Some(Some(mut node)) = node {
+                    return node.call(RequestPacket::Batch(requests));
+                }
                 let answers: Vec<_> = requests
                     .into_iter()
                     .map(|request| self.call(RequestPacket::Single(request)))
@@ -1123,24 +1184,27 @@ pub(crate) mod test_support {
                                 .expect("lock poisoned")
                                 .get(&number)
                                 .copied();
-                            let header = (block.is_some() || scripted.is_some()).then(|| {
-                                let hash = block
-                                    .as_ref()
-                                    .map_or_else(|| filler_hash(number), |block| block.hash);
-                                let timestamp = scripted
-                                    .or_else(|| {
-                                        block
-                                            .as_ref()
-                                            .and_then(|block| block.logs.first())
-                                            .and_then(|log| log.block_timestamp)
+                            // The head the mock names always has a header.
+                            let is_latest = number == self.latest.load(Ordering::SeqCst);
+                            let header =
+                                (block.is_some() || scripted.is_some() || is_latest).then(|| {
+                                    let hash = block
+                                        .as_ref()
+                                        .map_or_else(|| filler_hash(number), |block| block.hash);
+                                    let timestamp = scripted
+                                        .or_else(|| {
+                                            block
+                                                .as_ref()
+                                                .and_then(|block| block.logs.first())
+                                                .and_then(|log| log.block_timestamp)
+                                        })
+                                        .unwrap_or(number);
+                                    json!({
+                                        "number": format!("{number:#x}"),
+                                        "hash": hash,
+                                        "timestamp": format!("{timestamp:#x}"),
                                     })
-                                    .unwrap_or(number);
-                                json!({
-                                    "number": format!("{number:#x}"),
-                                    "hash": hash,
-                                    "timestamp": format!("{timestamp:#x}"),
-                                })
-                            });
+                                });
                             if self.block_error.load(Ordering::SeqCst) {
                                 Err(TransportErrorKind::custom_str(
                                     "HeadMockService: scripted block error",
@@ -1323,8 +1387,16 @@ mod tests {
             B256::repeat_byte(0xAB)
         );
         assert!(final_block_hash(&provider, 13).await.is_err());
-        assert_eq!(block_hash(&provider, 10).await.unwrap(), filler_hash(10));
-        assert!(block_hash(&provider, 13).await.is_err());
+        let head = BlockNumHash::new(12, filler_hash(12));
+        assert_eq!(
+            block_hash(&provider, 10, head).await.unwrap(),
+            filler_hash(10)
+        );
+        let err = block_hash(&provider, 13, head).await.unwrap_err();
+        assert!(!is_get_logs_error_silent(&err));
+        let other_head = BlockNumHash::new(12, filler_hash(99));
+        let err = block_hash(&provider, 10, other_head).await.unwrap_err();
+        assert!(is_get_logs_error_silent(&err));
         assert_eq!(block_timestamp(&provider, 11).await.unwrap(), Some(77));
         assert_eq!(block_timestamp(&provider, 12).await.unwrap(), Some(12));
 
