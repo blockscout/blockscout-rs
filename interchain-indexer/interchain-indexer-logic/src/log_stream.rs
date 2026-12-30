@@ -90,6 +90,28 @@ pub(crate) async fn block_timestamp(
         .transpose()
 }
 
+/// The hash of block `number`. An error when the node has no such block.
+pub(crate) async fn block_hash(provider: &DynProvider<Ethereum>, number: u64) -> Result<B256> {
+    let block: Option<HeadBlock> = provider
+        .raw_request(
+            "eth_getBlockByNumber".into(),
+            (format!("{number:#x}"), false),
+        )
+        .await
+        .with_context(|| format!("failed to fetch block {number}"))?;
+    hash_of_block(block, number)
+}
+
+fn hash_of_block(block: Option<HeadBlock>, number: u64) -> Result<B256> {
+    let block = block.with_context(|| format!("the node has no block {number}"))?;
+    ensure!(
+        block.number.to::<u64>() == number,
+        "node answered block {} for a request of block {number}",
+        block.number
+    );
+    Ok(block.hash)
+}
+
 /// The answer to `method` from a node that has itself finalized block `up_to`;
 /// an error from any other node.
 ///
@@ -136,13 +158,7 @@ pub(crate) async fn final_block_hash(
     let block: Option<HeadBlock> = final_answer(provider, "eth_getBlockByNumber", params, number)
         .await
         .with_context(|| format!("failed to fetch final block {number}"))?;
-    let block = block.with_context(|| format!("the node has no block {number}"))?;
-    ensure!(
-        block.number.to::<u64>() == number,
-        "node answered block {} for a request of block {number}",
-        block.number
-    );
-    Ok(block.hash)
+    hash_of_block(block, number)
 }
 
 /// [`fetch_logs`] over a range of the final chain.
@@ -843,6 +859,14 @@ pub(crate) mod test_support {
         B256::from(U256::from(number))
     }
 
+    /// The hash of a height that holds no logs on fork `fork`. Fork 0 is
+    /// [`filler_hash`].
+    pub(crate) fn fork_hash(fork: u8, number: u64) -> B256 {
+        let mut hash = filler_hash(number);
+        hash[0] = fork;
+        hash
+    }
+
     /// One block of the mock's canonical chain.
     #[derive(Clone, Debug)]
     struct MockBlock {
@@ -910,6 +934,12 @@ pub(crate) mod test_support {
         /// without logs gets `filler_hash`. A second call over the same range
         /// is a reorg.
         pub(crate) fn set_blocks(&self, range: RangeInclusive<u64>, logs: Vec<Log>) {
+            self.set_fork(0, range, logs);
+        }
+
+        /// [`Self::set_blocks`] on a named fork: a height without logs has
+        /// another hash on every fork.
+        pub(crate) fn set_fork(&self, fork: u8, range: RangeInclusive<u64>, logs: Vec<Log>) {
             let mut chain = self.chain.lock().expect("lock poisoned");
             for number in range {
                 let logs: Vec<Log> = logs
@@ -920,7 +950,7 @@ pub(crate) mod test_support {
                 let hash = logs
                     .first()
                     .and_then(|log| log.block_hash)
-                    .unwrap_or_else(|| filler_hash(number));
+                    .unwrap_or_else(|| fork_hash(fork, number));
                 assert!(
                     logs.iter().all(|log| log.block_hash == Some(hash)),
                     "logs of one height disagree on the block hash at {number}"
@@ -993,6 +1023,10 @@ pub(crate) mod test_support {
             self.latest.store(latest, Ordering::SeqCst);
         }
 
+        pub(crate) fn latest(&self) -> u64 {
+            self.latest.load(Ordering::SeqCst)
+        }
+
         /// Every `(method, params)` received so far, in order.
         pub(crate) fn calls(&self) -> Vec<(String, Value)> {
             self.calls.lock().expect("lock poisoned").clone()
@@ -1001,6 +1035,14 @@ pub(crate) mod test_support {
         pub(crate) fn provider(&self) -> DynProvider<Ethereum> {
             let client = RpcClient::builder().transport(self.clone(), false);
             ProviderBuilder::new().connect_client(client).erased()
+        }
+
+        /// The hash of a height, whether it is set or not.
+        fn hash_at(&self, number: u64) -> B256 {
+            let chain = self.chain.lock().expect("lock poisoned");
+            chain
+                .get(&number)
+                .map_or_else(|| filler_hash(number), |block| block.hash)
         }
 
         fn next_tagged_head(&self) -> Option<TaggedHead> {
@@ -1084,7 +1126,7 @@ pub(crate) mod test_support {
                             let header = (block.is_some() || scripted.is_some()).then(|| {
                                 let hash = block
                                     .as_ref()
-                                    .map_or(B256::with_last_byte(1), |block| block.hash);
+                                    .map_or_else(|| filler_hash(number), |block| block.hash);
                                 let timestamp = scripted
                                     .or_else(|| {
                                         block
@@ -1130,7 +1172,8 @@ pub(crate) mod test_support {
                                     id,
                                     &json!({
                                         "number": format!("{number:#x}"),
-                                        "hash": B256::with_last_byte(1),
+                                        "hash": self.hash_at(number),
+                                        "parentHash": self.hash_at(number.saturating_sub(1)),
                                         "timestamp": format!("{timestamp:#x}"),
                                     }),
                                 ))
@@ -1280,6 +1323,8 @@ mod tests {
             B256::repeat_byte(0xAB)
         );
         assert!(final_block_hash(&provider, 13).await.is_err());
+        assert_eq!(block_hash(&provider, 10).await.unwrap(), filler_hash(10));
+        assert!(block_hash(&provider, 13).await.is_err());
         assert_eq!(block_timestamp(&provider, 11).await.unwrap(), Some(77));
         assert_eq!(block_timestamp(&provider, 12).await.unwrap(), Some(12));
 
@@ -1318,7 +1363,7 @@ mod tests {
 
         assert_eq!(
             final_block_hash(&provider, 5).await.unwrap(),
-            B256::with_last_byte(1)
+            filler_hash(5)
         );
         assert!(final_block_hash(&provider, 6).await.is_err());
         assert_eq!(logs(5).await.unwrap().len(), 1);

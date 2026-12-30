@@ -104,8 +104,9 @@ pub(super) struct ChainProgress {
     /// by the expiry job on first use; it never changes for the life of a run.
     pub(super) floor_time: tokio::sync::OnceCell<chrono::NaiveDateTime>,
     /// The overlay's run of contiguous applied blocks. Written only by the
-    /// chain's overlay in step 6, under the reach lock; read by the expiry
-    /// job; `None` after a start. A leaf lock: never held across an `.await`.
+    /// chain's overlay: extended in step 7, under the reach lock, and cut in
+    /// step 3 when a block was replaced. Read by the expiry job; `None` after a
+    /// start. A leaf lock: never held across an `.await`.
     pub(super) overlay_run: std::sync::Mutex<Option<OverlayRun>>,
 }
 
@@ -2493,7 +2494,7 @@ pub(super) mod tests {
     }
 
     /// The stored status is the fold over the ledger rows of the message.
-    async fn assert_status_matches_fold(db: &InterchainDatabase) {
+    pub(in super::super) async fn assert_status_matches_fold(db: &InterchainDatabase) {
         let key = key_from_message_hash(&MESSAGE_0_ID_HASH, BRIDGE_ID).unwrap();
         let rows = op_interop_events::Entity::find()
             .filter(op_interop_events::Column::MessageId.eq(key.message_id))

@@ -587,7 +587,7 @@ pub(super) async fn upsert_pending_entries<T: Consolidate>(
     batched_upsert(db, &models, pending_messages_on_conflict()).await
 }
 
-/// One ledger row, as the sweep and the finality reader select it.
+/// One ledger row, as the sweep, the overlay and the finality reader select it.
 #[derive(Clone, Debug, PartialEq, Eq, FromQueryResult)]
 pub(crate) struct LedgerEvent {
     pub block_hash: Vec<u8>,
@@ -638,27 +638,27 @@ LIMIT $5",
     .await
 }
 
-/// The confirmed rows of `(bridge_id, chain_id)` in `[from, to]`, lowest block
-/// first. The state is a literal, not a bind: a generic plan cannot use a
-/// partial index for a bound value. Served by `idx_op_interop_events_confirmed`.
-pub(super) async fn confirmed_op_interop_events(
+/// The rows of `(bridge_id, chain_id)` in `state` and in `[from, to]`, lowest
+/// block first. The state is a literal, not a bind: a generic plan cannot use a
+/// partial index for a bound value. Served by `idx_op_interop_events_confirmed`
+/// and `idx_op_interop_events_provisional`.
+pub(super) async fn op_interop_events_in_range(
     db: &impl ConnectionTrait,
     bridge_id: i32,
     chain_id: i64,
+    state: crate::protocol_metadata::OpInteropEventState,
     from: i64,
     to: i64,
 ) -> Result<Vec<LedgerEvent>, DbErr> {
-    use crate::protocol_metadata::OpInteropEventState;
-
     let sql = format!(
         r"SELECT e.block_hash, e.log_index, e.block_number, e.event_kind,
        e.message_id, e.message_hash
 FROM op_interop_events e
 WHERE e.bridge_id = $1 AND e.chain_id = $2
-  AND e.state = '{confirmed}'
+  AND e.state = '{state}'
   AND e.block_number BETWEEN $3 AND $4
 ORDER BY e.block_number, e.log_index",
-        confirmed = OpInteropEventState::Confirmed.as_str(),
+        state = state.as_str(),
     );
     LedgerEvent::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
@@ -702,8 +702,9 @@ pub(super) async fn settled_op_interop_messages(
 
 /// Marks the given rows in state `from` `retracted` and stamps
 /// `retracted_seen_at` (UTC), unless the row has the stamp of an earlier
-/// retraction. A row in another state is left alone. Never a delete. Returns the rows changed. The sweep passes `Provisional`, the
-/// finality reader `Confirmed`.
+/// retraction. A row in another state is left alone. Never a delete. Returns
+/// the rows changed. The sweep and the overlay pass `Provisional`, the finality
+/// reader `Confirmed`.
 pub(super) async fn retract_op_interop_events(
     db: &impl ConnectionTrait,
     bridge_id: i32,
@@ -4574,8 +4575,8 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_confirmed_events_select_and_retract() {
-        let test_db = init_db("confirmed_events_select_and_retract").await;
+    async fn test_events_in_range_select_and_retract() {
+        let test_db = init_db("events_in_range_select_and_retract").await;
         let db = InterchainDatabase::new(test_db.client());
         seed_fk_prerequisites(&db).await;
         let row_at = |log_index: i64, block: i64, state: OpInteropEventState| {
@@ -4595,7 +4596,17 @@ mod tests {
         )
         .await;
 
-        let rows = super::confirmed_op_interop_events(db.db.as_ref(), BRIDGE_ID, SRC_CHAIN, 10, 20)
+        let select = |state, from, to| {
+            super::op_interop_events_in_range(db.db.as_ref(), BRIDGE_ID, SRC_CHAIN, state, from, to)
+        };
+        let open = select(OpInteropEventState::Provisional, 10, i64::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            open.iter().map(|row| row.log_index).collect::<Vec<_>>(),
+            vec![3]
+        );
+        let rows = select(OpInteropEventState::Confirmed, 10, 20)
             .await
             .unwrap();
         assert_eq!(

@@ -18,6 +18,11 @@ pub struct OpInteropIndexerSettings {
     pub batch_size: u64,
     #[serde(default)]
     pub failure_retry: FailureRetrySettings,
+    /// Notice a replaced block above `safe` within seconds, read the replaced
+    /// heights again and correct their messages. When `false`, they are
+    /// corrected only when `safe` passes them.
+    #[serde(default = "default_detect_unsafe_reorgs")]
+    pub detect_unsafe_reorgs: bool,
     /// The relay deadline after a send: the protocol's `EXPIRY_WINDOW`. A
     /// message with no valid relay by `send block time + window` is `expired`.
     /// Read at ingestion: a change applies to messages read afterwards.
@@ -44,6 +49,7 @@ impl Default for OpInteropIndexerSettings {
             pull_interval_ms: default_pull_interval(),
             batch_size: default_batch_size(),
             failure_retry: FailureRetrySettings::default(),
+            detect_unsafe_reorgs: default_detect_unsafe_reorgs(),
             expiry_window_secs: default_expiry_window(),
             expiry_check_interval_secs: default_expiry_check_interval(),
         }
@@ -59,6 +65,10 @@ fn default_pull_interval() -> Duration {
 /// Clear of the 1000-block `eth_getLogs` cap seen on OP Stack RPCs.
 fn default_batch_size() -> u64 {
     500
+}
+
+fn default_detect_unsafe_reorgs() -> bool {
+    true
 }
 
 /// The protocol's `EXPIRY_WINDOW`: seven days.
@@ -83,6 +93,7 @@ mod tests {
         assert_eq!(settings.pull_interval_ms, Duration::from_millis(1000));
         assert_eq!(settings.batch_size, 500);
         assert_eq!(settings.failure_retry, FailureRetrySettings::default());
+        assert!(settings.detect_unsafe_reorgs);
         assert_eq!(settings.expiry_window_secs, Duration::from_secs(604_800));
         assert_eq!(settings.expiry_check_interval_secs, Duration::from_secs(60));
     }

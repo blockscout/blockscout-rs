@@ -94,13 +94,14 @@ lazy_static! {
     )
     .unwrap();
 
-    /// OP interop ledger rows the confirmation sweep retracted (ADR-022).
+    /// OP interop ledger rows retracted by the confirmation sweep (ADR-022) or
+    /// by the overlay after an unsafe reorg (ADR-026).
     /// `event_kind` is a closed set, the ledger's: `sent_message`,
     /// `relayed_message`, `executing_message`, `message_expired`,
     /// `refund_eth`, `undelivered_message_exported`.
     pub static ref OP_INTEROP_LEGS_RETRACTED_TOTAL: IntCounterVec = register_int_counter_vec!(
         "interchain_indexer_op_interop_legs_retracted_total",
-        "OP interop ledger rows the confirmation sweep retracted",
+        "OP interop ledger rows retracted by the confirmation sweep or the overlay",
         &["bridge_id", "chain_id", "event_kind"],
     )
     .unwrap();
@@ -145,14 +146,24 @@ lazy_static! {
     )
     .unwrap();
 
-    /// Overlay ticks that failed a step, by `stage`: `head` (latest or the
-    /// first-tick tag head unavailable), `fetch` (`eth_getLogs`), `process`
-    /// (the overlay write or apply), `sweep`. Never retried by the failure
-    /// ledger: the confirmed stream delivers the same logs later.
+    /// Overlay ticks that failed a step, by `stage`: `head` (latest, the tag
+    /// head, or a block hash the comparison needs), `fetch` (`eth_getLogs`),
+    /// `process` (the overlay write or apply), `settle` (the retraction of
+    /// replaced rows), `sweep`. Never retried by the failure ledger: the
+    /// confirmed stream delivers the same logs later.
     pub static ref OP_INTEROP_OVERLAY_ERRORS_TOTAL: IntCounterVec = register_int_counter_vec!(
         "interchain_indexer_op_interop_overlay_errors_total",
         "OP interop overlay tick steps that failed",
         &["bridge_id", "chain_id", "stage"],
+    )
+    .unwrap();
+
+    /// Overlay ticks that found a block they had seen above `safe` replaced
+    /// (ADR-026).
+    pub static ref OP_INTEROP_UNSAFE_REORGS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "interchain_indexer_op_interop_unsafe_reorgs_total",
+        "OP interop overlay ticks that found a replaced unsafe block",
+        &["bridge_id", "chain_id"],
     )
     .unwrap();
 

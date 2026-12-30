@@ -28,15 +28,17 @@ pub(crate) async fn upsert_op_interop_events(
     persistence::upsert_op_interop_events(db, legs).await
 }
 
-/// The confirmed ledger rows of a block range (the finality reader, ADR-025).
-pub(crate) async fn confirmed_op_interop_events(
+/// The ledger rows of a block range in one state (the finality reader, ADR-025;
+/// the overlay, ADR-026).
+pub(crate) async fn op_interop_events_in_range(
     db: &impl sea_orm::ConnectionTrait,
     bridge_id: i32,
     chain_id: i64,
+    state: crate::protocol_metadata::OpInteropEventState,
     from: i64,
     to: i64,
 ) -> Result<Vec<LedgerEvent>, sea_orm::DbErr> {
-    persistence::confirmed_op_interop_events(db, bridge_id, chain_id, from, to).await
+    persistence::op_interop_events_in_range(db, bridge_id, chain_id, state, from, to).await
 }
 
 /// The messages among `ids` that are settled (ADR-025).
@@ -63,7 +65,7 @@ pub(crate) async fn provisional_op_interop_events(
 }
 
 /// Marks ledger rows in state `from` `retracted` (the confirmation sweep,
-/// ADR-022; the finality reader, ADR-025).
+/// ADR-022; the finality reader, ADR-025; the overlay, ADR-026).
 pub(crate) async fn retract_op_interop_events(
     db: &impl sea_orm::ConnectionTrait,
     bridge_id: i32,

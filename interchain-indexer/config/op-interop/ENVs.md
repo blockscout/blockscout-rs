@@ -496,10 +496,12 @@ resets; nothing trickles through. Measured 2026-12-11 from one IP:
 
 The two endpoints do not share a budget. A caught-up chain at the default
 `PULL_INTERVAL_MS` `1000` makes, per minute, ~60 `eth_getBlockByNumber("safe")`,
-~60 overlay `eth_blockNumber`, ~60 pool health probes (`eth_blockNumber`,
-outside `max_rps`; see the gotcha "`max_rps` Does Not Cover The Pool's Health
-Probes"), one overlay `eth_getLogs` per new block (~30 on OP Sepolia, ~60 on
-Unichain Sepolia) and one realtime `eth_getLogs` per `safe` advance. The
+~60 overlay `eth_getBlockByNumber("latest")`, ~60 pool health probes
+(`eth_blockNumber`, outside `max_rps`; see the gotcha "`max_rps` Does Not Cover
+The Pool's Health Probes"), one overlay `eth_getLogs` per new block (~30 on OP
+Sepolia, ~60 on Unichain Sepolia), one more header when the head moved by two or
+more blocks since the last tick (about none on OP Sepolia, at most ~60 a minute
+on Unichain Sepolia) and one realtime `eth_getLogs` per `safe` advance. The
 finality reader adds ~5 `eth_getBlockByNumber("finalized")` a minute, and per advance of
 `finalized` one `eth_getLogs` and at most one header request (more while it
 catches up, and one request pair per block if it has to re-read a range by
@@ -645,6 +647,7 @@ Applies to whichever set is loaded. The values are the defaults.
 ```bash
 INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__PULL_INTERVAL_MS=1000
 INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__BATCH_SIZE=500
+INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__DETECT_UNSAFE_REORGS=true
 INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__EXPIRY_WINDOW_SECS=604800
 INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__EXPIRY_CHECK_INTERVAL_SECS=60
 ```
@@ -653,6 +656,11 @@ The optimistic overlay always runs: it also reads above `safe` and shows
 messages as provisional within seconds; it roughly doubles `eth_getLogs` per
 chain. On the Lagoon devnets, whose tags have stalled for days, every relayed
 message stays `pending_finality`.
+
+The overlay also reacts to a replaced unsafe block within seconds: it reads the
+replaced heights again and corrects their messages. With
+`DETECT_UNSAFE_REORGS=false` they are corrected only when `safe` passes them,
+minutes later.
 
 The overlay also drives `expired`. At the head a message with no valid relay
 expires within seconds of its deadline (about one destination block plus two
