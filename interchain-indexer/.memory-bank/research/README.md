@@ -204,8 +204,7 @@ Small topics may keep some sections brief.
   deleted). Also reviews the stale Blockscout Elixir and `multichain-aggregator`
   implementations. Pre-implementation: no OP indexer exists yet
 - `op-interop-unsafe-reorg-visibility.md` — how the OP interop overlay observes
-  blocks between `safe` and `latest`, why a replaced unsafe block stays unnoticed
-  for one `safe` lag (removed messages look alive, re-included ones are missing),
-  what closing that gap takes without changing the indexing architecture, and the
+  blocks between `safe` and `latest`, how it notices a replaced unsafe block
+  (ADR-026), why one stayed unnoticed for one `safe` lag before that, and the
   measured `safe` window on the OP Sepolia / Unichain Sepolia pair (shared
   cross-safe) versus mainnet before Lagoon

@@ -266,11 +266,12 @@ consolidation picks the delivering one by content.
 ## Provisional / Confirmed / Retracted (OP Interop Leg State)
 
 The journal state of one `op_interop_events` row and of the buffered leg it
-mirrors. `provisional` is read above the confirmation tag; it moves only to
+mirrors. `provisional` is read above the confirmation tag; it moves to
 `confirmed` (the confirmed stream wrote the same `(bridge_id, chain_id,
-block_hash, log_index)`) or `retracted` (the sweep) (ADR-022). The finality
-reader can also move `confirmed → retracted`, and `retracted → confirmed`
-(ADR-025).
+block_hash, log_index)`) or `retracted` (the sweep, ADR-022, or the overlay
+after an unsafe reorg, ADR-026). A later overlay read moves `retracted →
+provisional` (ADR-026). The finality reader can also move `confirmed →
+retracted`, and `retracted → confirmed` (ADR-025).
 
 ## Unsettled Entry
 
@@ -287,7 +288,8 @@ is not yet confirmed.
 ## `invalidated`
 
 Non-terminal message status: every source candidate was retracted. The row is
-kept visible, never deleted, and a later confirmed source revives it.
+kept visible, never deleted, and any later source revives it, provisional or
+confirmed.
 
 ## Confirmation Sweep
 
@@ -300,7 +302,9 @@ the ledger.
 The per-chain loop (`op_interop::overlay`) that reads `(confirmed head, latest]`
 and shows its messages as provisional. It always runs (no setting since
 2026-12-03). It is
-not a scanner of record: no checkpoint, no failure rows (ADR-022).
+not a scanner of record: no checkpoint, no failure rows (ADR-022). It follows
+reorgs of the unsafe chain by the hashes of the heads it has seen (setting
+`detect_unsafe_reorgs`, on by default; ADR-026).
 
 ## Confirmed Reach
 

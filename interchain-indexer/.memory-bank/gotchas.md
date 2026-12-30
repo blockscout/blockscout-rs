@@ -3450,20 +3450,26 @@ writes the legs again and links the delivering execution. Both go through
 result, a link or a nested identifier written wrongly is never repaired by a
 replay; the one-level `op_interop` metadata merge never removes a key either.
 
-`state` has its own rule: an upsert that says `confirmed` always wins, over
-`retracted` too; any other upsert moves `provisional` only. The `*_seen_at`
-stamps are set once, and `retracted_seen_at` stays as history on a revived row.
-`apply_leg` keeps the same rule for the leg in the buffer entry; change both or
-neither. Do not weaken the first half: the finality reader finds the legs of a
-range by their confirmed rows, so a confirmed leg with a `retracted` row would
-never be checked and would settle a message on a replaced block (ADR-025). A
-new column still needs a rule that holds in every write order.
+`state` has its own rule: a stored `confirmed` stays, any other state takes the
+incoming one. The `*_seen_at` stamps are set once, and `retracted_seen_at` stays
+as history on a revived row. `apply_leg` keeps the same rule for the leg in the
+buffer entry; change both or neither.
+
+- Do not let an incoming state replace `confirmed`, and do not stop `confirmed`
+  from replacing `retracted`: the finality reader finds the legs of a range by
+  their confirmed rows, so a confirmed leg with a `retracted` row would never be
+  checked and would settle a message on a replaced block (ADR-025).
+- Do not forbid `retracted → provisional` to the flush. A flush with an older
+  copy of the entry can write `retracted` over a leg the overlay has just
+  brought back, and only the next flush repairs the row (ADR-026).
+
+A new column still needs a rule that holds in every write order.
 
 The table has five writers: confirmed ingestion, overlay ingestion, the flush,
-the sweep's `UPDATE` (`provisional → retracted`) and the finality reader (the
-same upsert, and `confirmed → retracted`). Never write it outside
-`upsert_op_interop_events` and `retract_op_interop_events`. See ADR-020,
-ADR-022 and ADR-025.
+the `UPDATE` of the sweep and of the overlay (`provisional → retracted`) and the
+finality reader (the same upsert, and `confirmed → retracted`). Never write it
+outside `upsert_op_interop_events` and `retract_op_interop_events`. See ADR-020,
+ADR-022, ADR-025 and ADR-026.
 
 ## Every OP Interop Ledger Row Is Written At Ingestion, Before The Buffer Actions
 
@@ -3527,7 +3533,9 @@ its cursor. A new caller must pick the mode by where it reads: above the
 confirmation tag (`Overlay`), at or below it (`Confirmed`), or at or below
 `finalized` as the finality reader does (`Final`). A `Confirmed` caller must
 also go through `RunContext::confirmed_write_guard`, which checks logs at or
-below the final frontier against the node. See ADR-022 and ADR-025.
+below the final frontier against the node. The flush of an entry whose leg the
+overlay has brought back writes `provisional` too (ADR-026). See ADR-022 and
+ADR-025.
 
 ## An Overlay Or Sweep Mutation Must Never Record A Block
 
@@ -3608,6 +3616,8 @@ The overlay's coverage run (`overlay_run`) is published under the same lock,
 and it starts above the reach read under that lock (`applied_from =
 max(from, reach + 1)`). A run that started at or below the reach would claim
 blocks the confirmed stream owns.
+The run is cut without that lock when a reorg is found (step 3 of the tick,
+ADR-026).
 
 ## With A Stalled Confirmation Tag, Every OP Message Stays `pending_finality`
 
@@ -3721,13 +3731,12 @@ forever as before, and any error unrelated to size, which repeats at one block
 until it clears. A forward fetch failure never reaches the failure ledger
 (ADR-005, amendment 2026-12-09).
 
-The OP overlay (`op_interop/overlay.rs`) does not narrow. It reads from above
-the confirmed reach to the head, at most `batch_size` blocks, so it usually
-reads only the block or two that are new since the last tick. A wider read
-happens after a start or a stall. If the node refuses such a read, the overlay
-repeats it every tick and stays blind on that chain until the confirmed reach
-passes the refused blocks. Then it reads above them: no data is lost, only the
-optimistic view is late.
+The OP overlay (`op_interop/overlay.rs`) narrows and widens like the others
+(ADR-026). It reads from above the confirmed reach to the head, at most
+`batch_size` blocks, so it usually reads only the block or two that are new
+since the last tick. A wider read happens after a start, a stall or a reorg.
+While such a read is refused and repeated with a narrower window, new messages
+wait.
 
 `batch_size` is again a throughput setting, not a correctness one. The OP
 staging pair (`config/op-interop`, staging set) runs at the `justfile` default
@@ -3757,6 +3766,8 @@ the head's block time, not `eth_blockNumber`; the count is the same), so at `max
 1` the limiter is saturated all the time and the gateway still refuses part of
 it. Whether that gateway limits per IP across `op-int-0` and `uni-int-0`, or
 weights `eth_getLogs` more heavily, was not established.
+*Since 2026-12-30* (ADR-026) the overlay also asks for one more header per tick
+when the head moved by two or more blocks since the last one.
 
 The 429s matter because three in a row put the node into a 60 s cooldown
 (`error_threshold` / `cooldown_secs`), and a chain with one RPC node then stops
@@ -3965,6 +3976,9 @@ health check does not help near the tip (`max_block_lag`, 100 blocks), nor in a
 pool of one. When a decision cannot be undone, ask for the data and for the head
 it depends on in one JSON-RPC batch, which one node answers
 (`log_stream::final_answer`, ADR-025 decision 4).
+The OP overlay does the same with the block `latest` named
+(`log_stream::block_hash`, `fetch_logs_on_chain`, ADR-026). Its decisions can be
+undone, but a missed reorg gives no second signal.
 
 ## A Ledger Row Is Not Proof That Its Log Was Applied
 

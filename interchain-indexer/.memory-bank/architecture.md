@@ -93,6 +93,9 @@ loop per chain (`overlay.rs`) runs the sweep and reads above the confirmed
 reach up to `latest`, always (no setting since 2026-12-03);
 the per-chain `ChainProgress` holds the reach (raised before a confirmed batch
 writes) and the sweep frontier (raised after its failures are recorded).
+When a `latest` head the overlay has seen is replaced, it reads the heights
+above the last common one again and retracts the rows of the replaced blocks
+(`detect_unsafe_reorgs`, ADR-026).
 `expiry.rs` runs one clock-expiry job per bridge, ticking every
 `pull_interval_ms`. It uses two clocks per destination, never the wall clock:
 `F'`, the confirmed and final frontier (`min(sweep_frontier,

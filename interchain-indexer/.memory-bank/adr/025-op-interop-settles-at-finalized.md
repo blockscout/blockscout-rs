@@ -83,6 +83,8 @@ The PRD's "relayed (final)" begins at cross-safe, so `completed` must stay at
    hot entry, then such a re-read). The reader finds the legs of a range by
    their confirmed rows, so it would never judge that leg. A row confirmed from
    a stale read is retracted by the reader.
+   *Amended 2026-12-30:* any later read brings back a `retracted` row or leg,
+   an overlay read too (ADR-026).
 7. **The marker.** `protocol_metadata.op_interop.final` is written at every
    status. It is `true` when every active leg is confirmed and final
    (`lifecycle::settled`), so nothing the row shows can move back, and `false`
@@ -170,6 +172,8 @@ when one of these holds:
 
 ### Enforcement
 
+*Amended 2026-12-30:* two storage tests in this list were renamed (ADR-026).
+
 - Final flag, status, marker:
   `test_mark_final_flags_confirmed_legs_at_or_below_their_own_chains_frontier`,
   `test_apply_leg_keeps_the_final_flag`,
@@ -188,8 +192,8 @@ when one of these holds:
   `test_stats_gate_never_counts_an_unsettled_op_interop_message`,
   `test_completed_above_the_final_frontier_is_kept_persisted_and_uncounted`,
   `test_confirmed_upsert_wins_over_any_state`,
-  `test_op_interop_events_provisional_never_moves_confirmed_or_retracted`,
-  `test_confirmed_events_select_and_retract`,
+  `test_op_interop_events_upsert_moves_every_state_but_confirmed`,
+  `test_events_in_range_select_and_retract`,
   `test_settled_messages_are_completed_rows_without_a_false_marker`,
   `raise_finality_cursor_only_moves_forward_and_needs_a_row`.
 - The reader: `test_finality_settles_a_message_once_both_legs_are_final`,

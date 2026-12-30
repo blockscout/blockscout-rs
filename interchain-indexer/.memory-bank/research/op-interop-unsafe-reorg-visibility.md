@@ -22,6 +22,10 @@ measured; **[I]** inferred, not tested.
 
 ## Short Answer
 
+This section and the flow below describe the state before ADR-026
+(`../adr/026-op-interop-overlay-follows-block-hashes.md`), which closed the gap.
+See "How It Works Now".
+
 - The overlay follows block **numbers**, not hashes. It reads each height once
   and never notices that a block it read was replaced.
 - Two things are therefore wrong until the confirmed stream passes the height,
@@ -54,16 +58,18 @@ at a message that no longer exists.
 - `interchain-indexer-logic/src/message_buffer/persistence.rs`:
   `op_interop_events_on_conflict`, `provisional_op_interop_events`,
   `retract_op_interop_events`
-- ADR-022 (overlay and retraction), ADR-023 (expiry), ADR-025 (`finalized`)
+- ADR-022 (overlay and retraction), ADR-023 (expiry), ADR-025 (`finalized`),
+  ADR-026 (block hashes)
 
 ## Key Types / Tables / Contracts
 
 - `op_interop_events.state`: `provisional | confirmed | retracted`. The key holds
   the block hash, so the same log in two forks is two rows.
-- `OverlayState.next_from`: the next height to read. In memory only, and it only
-  rises.
-- `LatestHeader`: the decoded `latest` block. It keeps `number` and `timestamp`;
-  the node also returns `hash` and `parentHash`, which are dropped.
+- `OverlayState`, in memory only: `next_from`, the next height to read, which
+  goes back after an unsafe reorg; `heads`, the `latest` heads seen above the
+  reach; `width`, the blocks per read.
+- `LatestHeader`: the decoded `latest` block, with `number`, `hash`,
+  `parentHash` and `timestamp`.
 - `confirmed_reach`: the overlay writes nothing at or below it.
 - `sweep_frontier`: the sweep retracts nothing above it.
 - `OverlayRun`: the blocks the overlay claims to have covered. The provisional
@@ -71,7 +77,7 @@ at a message that no longer exists.
 
 ## Step-by-Step Flow
 
-### Today [V]
+### Before ADR-026 [V]
 
 1. Each tick (`pull_interval_ms`, 1 s by default) first sweeps up to
    `sweep_frontier`, then asks for the `latest` header.
@@ -88,46 +94,36 @@ at a message that no longer exists.
 After a restart the overlay starts above the `safe` head, so it reads the whole
 window again. New inclusions then appear, but old legs still wait for the sweep.
 
-### What Closing The Gap Takes [I]
+### How It Works Now
 
-Not implemented. This is the smallest set that closes both halves of the gap.
+ADR-026, with `detect_unsafe_reorgs` on (the default):
 
-1. **Signal.** Keep the number and hash of the last `latest` header, taken
-   before the logs are read. A block hash covers all its ancestors, so if that
-   block is still canonical, nothing at or below it was replaced. When the head
-   moved by one block, `parentHash` answers this with no extra request;
-   otherwise it takes one header. A head *below* the remembered one proves
-   nothing: the node may only be behind.
-2. **Re-read.** On a mismatch, read `(confirmed_reach, latest]` again in
-   `batch_size` parts and apply every log. Move the remembered header only when
-   the whole window is done, so a failed part is repeated.
-3. **Retract.** A provisional row of the window that the answer does not hold,
-   and whose height now has another hash, is retracted with the sweep's own
-   order (ADR-022 decision 8). A missing log alone is not proof: nodes can
-   answer partially.
-4. **Revive.** Let an overlay read move `retracted → provisional`, in `apply_leg`
-   and in the ledger upsert alike. An unsafe fork can flip back, and today only
-   a confirmed read revives a leg. The flush must not be allowed to do the
-   same: it could revive a row from an old entry.
-5. **Coverage.** Cut `OverlayRun` when the mismatch is found.
+1. The overlay remembers number and hash of each `latest` head above the reach,
+   before it reads the logs.
+2. Each tick it checks that the highest remembered head at or below the current
+   one is still on the chain. `latest` and its `parentHash` answer for the last
+   two heights; an older one takes one header. A replaced head is dropped with
+   everything above it, the search goes down, and `next_from` goes back. So a
+   lower head does prove a reorg when a remembered head at or below it was
+   replaced.
+3. While a remembered head is above the current one, the overlay waits.
+4. After every clean read it retracts the provisional rows whose block is gone,
+   with the sweep's code and order.
+5. Any later read brings a `retracted` leg back. The flush can do it too,
+   because it can hold the newer state.
+6. All block hashes and logs of one tick come from a node that has the tick's
+   head block.
 
-The sweep at `safe` stays as the backstop, also after a restart, which loses the
-remembered header.
-
-Weaker or costlier signals:
-
-| Signal | Why not |
-| --- | --- |
-| Check only the block hashes of stored provisional rows | Misses a message that appears at an already read height |
-| Read the whole window every tick | Closes the gap, but with a wide `eth_getLogs` every second, and more than one per tick when the window exceeds `batch_size` |
-| WebSocket logs with `removed: true` | Events are lost on a reconnect, so the re-read is needed anyway |
+The sweep at `safe` stays as the backstop. A restart loses the remembered heads,
+but the first reads after it correct the old rows.
 
 ## Invariants
 
 - The confirmed stream owns every height at or below `confirmed_reach`; the
   overlay owns the heights above it. A row retracted by the sweep or the finality
   reader is therefore below anything the overlay writes in the same run. **[I]**
-  This is what makes an overlay-only revival safe.
+  So the only retracted legs an overlay read brings back are those of unsafe
+  blocks.
 - `retract_op_interop_events` and `retract_legs` never touch a confirmed leg when
   called for provisional ones, so a confirmation racing a retraction wins.
 - Applying a log the entry already holds changes nothing and raises no version
@@ -139,16 +135,18 @@ Weaker or costlier signals:
 
 ## Failure Modes / Observability
 
-- A replaced unsafe block gives no signal when it happens. The first trace is
+- A found reorg is logged ("overlay found a replaced unsafe block") and counted
+  in `interchain_indexer_op_interop_unsafe_reorgs_total`. Retracted rows are in
   `interchain_indexer_op_interop_legs_retracted_total` and `retracted_seen_at`,
-  one `safe` lag later. So `retracted_seen_at` is a detection time, not the time
-  of the reorg.
-- `next_from` above the head for many ticks ("overlay has nothing to read") can
-  be a rollback or a node that is behind. The log line (`debug`) does not tell
-  them apart.
-- RPC nodes on different unsafe forks would make a hash-based signal flap. One
-  backend per chain (the advice in `config/op-interop/ENVs.md`) avoids it;
-  asking for the mismatch on two ticks in a row would dampen it.
+  which is a detection time, not the time of the reorg.
+- With `detect_unsafe_reorgs` off, a replaced unsafe block gives no signal until
+  the sweep, one `safe` lag later.
+- A head below the remembered ones makes the overlay wait ("overlay waits for
+  the chain to pass the heads it has seen", `debug`). This can be a rollback or
+  a node that is behind.
+- RPC nodes on different unsafe forks give refused answers, which count in
+  `interchain_indexer_op_interop_overlay_errors_total`, and delay the messages.
+  One backend per chain (the advice in `config/op-interop/ENVs.md`) avoids it.
 
 ### Window Size, Measured [V]
 
@@ -188,9 +186,10 @@ time.
 - **A source reorg shows on the message before the relay is replaced.** Once the
   source leg is retracted, the fold gives `invalidated` whatever the relay says.
 - **Coverage can be false after a reorg.** `after_tick` joins runs by number
-  only, so `OverlayRun` still claims replaced heights. A relay in a new block
-  there is unseen, and the clock can prove a provisional `expired`. It needs a
-  message at its 7-day deadline, and the confirmed relay corrects it.
+  only. A found reorg cuts the run (ADR-026). Until it is found, or with
+  detection off, `OverlayRun` still claims replaced heights, and the clock can
+  prove a provisional `expired`. It needs a message at its 7-day deadline, and
+  the confirmed relay corrects it.
 - **`expired` is sticky for provisional data.** A relay read by the overlay does
   not replace a provisional `expired`; only a confirmed one does (ADR-023). A
   wrong early retraction near the deadline would show `expired` until `safe`.
@@ -205,7 +204,7 @@ time.
 
 Update this note when:
 
-- the overlay starts to compare hashes or to re-read heights;
+- the reorg search or the settle step of the overlay changes;
 - the state rules of `op_interop_events` or `apply_leg` change;
 - the confirmation tag or `ChainProgress` changes;
 - Lagoon activates on mainnet: measure the window again.
@@ -215,6 +214,5 @@ Update this note when:
 - How often unsafe blocks are replaced on public OP Stack chains. Not measured.
 - Whether public RPCs behind a balancer serve different unsafe forks at the same
   time, and for how long.
-- Whether a mismatch should retract at once or after two ticks in a row.
 - Whether `safe` on the testnet pair always meets again after an advance, and
   how fast.

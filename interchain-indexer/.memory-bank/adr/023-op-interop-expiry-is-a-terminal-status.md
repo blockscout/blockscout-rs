@@ -140,6 +140,13 @@ the channel that attaches late evidence to an already-stored message.
    `min(sweep_frontier, final_frontier)` and its block time (ADR-025). The
    coverage clock `U` still joins `sweep_frontier`. If the overlay's run is
    cut, `expired` waits for `finalized`.
+
+   *Amended 2026-12-30:* the run is also cut when a reorg is found, outside the
+   reach lock. The provisional `expired` then pauses until the confirmed stream
+   joins the new run; the final frontier still expires messages. With
+   `detect_unsafe_reorgs` on, the assumption that a node refuses an
+   `eth_getLogs` range past its head is checked: the logs are taken only from a
+   node that has the head block (ADR-026).
 4. **The job writes through the buffer.** It puts a clock fact
    (`Message.clock_expiry`) into the existing entries with
    `alter_existing_durably` and runs one maintenance cycle. `lifecycle::status`

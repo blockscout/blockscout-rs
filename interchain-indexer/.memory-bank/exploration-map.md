@@ -125,13 +125,15 @@
   - the status fold over leg candidates (`status`, `active`, `shown`)
 - `interchain-indexer-logic/src/indexer/op_interop/sweep.rs`
   - the confirmation sweep: select provisional rows, retract in the buffer
-    (durably), then in the ledger
+    (durably), then in the ledger; `retract` is shared with the overlay
 - `interchain-indexer-logic/src/indexer/op_interop/overlay.rs`
   - the per-chain overlay loop and its tick: sweep, resolve the `latest`
     header (number and time), read above the reach, process in overlay mode
     under the reach lock; `OverlayRun`, `after_tick` and `coverage_clock`
     publish the contiguous coverage run that is the provisional expiry
     clock (ADR-022, ADR-023)
+  - it compares the block hashes of the heads it has seen, reads replaced
+    heights again and retracts the rows of replaced blocks (ADR-026)
 - `interchain-indexer-logic/src/indexer/op_interop/finality.rs`
   - the finality reader: one loop per chain, seeded from `finality_cursor`;
     reads a range at `finalized`, compares it with the confirmed ledger rows,

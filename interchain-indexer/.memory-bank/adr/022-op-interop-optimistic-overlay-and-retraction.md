@@ -32,6 +32,9 @@ The runtime (overlay loop, frontier, setting) is described below.
    *Amended 2026-12-29:* a write that says `confirmed` also moves `retracted →
    confirmed`, whoever makes it. The finality reader moves `confirmed →
    retracted` when the log is not on the final chain (ADR-025).
+   *Amended 2026-12-30:* an overlay read, or the flush after it, also moves
+   `retracted → provisional`, and the overlay also retracts the rows of
+   replaced blocks (ADR-026).
 2. **Confirmation by key.** A leg's finality comes from its own chain's
    confirmed stream, matched by `(bridge_id, chain_id, block_hash,
    log_index)` at ingestion, never by block number: a replaced block keeps its
@@ -131,6 +134,9 @@ The runtime (overlay loop, frontier, setting) is described below.
 
   No persisted cursor; each height is read once per process lifetime.
 
+  *Amended 2026-12-30:* not after a reorg: the overlay then reads the replaced
+  heights again (ADR-026).
+
   *Amended 2026-12-14:*
   - Step 2 resolves the `latest` **header** with
     `eth_getBlockByNumber("latest", false)`, for the number and its block
@@ -150,6 +156,10 @@ The runtime (overlay loop, frontier, setting) is described below.
   only by the chain's overlay under the reach lock and read by the expiry job.
   It starts above the reach read under that lock.
 
+  *Amended 2026-12-30:* the run is also cut, outside that lock, when a reorg is
+  found. There is no race: the overlay loop is its only writer while a run
+  lasts (ADR-026).
+
   *Amended 2026-12-29:* a fourth value, `final_frontier`: the highest block the
   finality reader has checked and applied. It is stored as
   `finality_cursor - 1` (ADR-025).
@@ -158,6 +168,8 @@ The runtime (overlay loop, frontier, setting) is described below.
   *Amended 2026-12-14:* this holds for data. Its contiguous coverage now also
   feeds the provisional expiry clock (ADR-023 decision 3). A process failure,
   a log without a block number, or a start cuts the run.
+  *Amended 2026-12-30:* the next tick repeats a failed step, except a
+  processing error. A found reorg also cuts the run (ADR-026).
 - **The setting:** `optimistic_overlay` (default `false`), the rollout lever
   for the frontend and the stats service.
   *Amended 2026-12-03:* removed; the overlay always runs, and a config that
@@ -223,6 +235,8 @@ The runtime (overlay loop, frontier, setting) is described below.
 - `invalidated` and relay-retracted entries stay in `pending_messages` until
   revived.
 - Retraction is detected up to one confirmation delay late.
+  *Amended 2026-12-30:* for an unsafe reorg it takes seconds, with
+  `detect_unsafe_reorgs` (ADR-026).
   *Amended 2026-12-29:* a leg already confirmed at `safe` is retracted up to one
   `finalized` delay late (ADR-025).
 - ADR-005's in-flight limitation (a failure lost before it reaches the failure
