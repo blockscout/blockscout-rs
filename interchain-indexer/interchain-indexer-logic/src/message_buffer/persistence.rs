@@ -372,13 +372,20 @@ fn crosschain_messages_overwrite_unsettled() -> OnConflict {
 /// fix repairs it. The link is the exception: it merges with `COALESCE` and is
 /// never cleared, whichever writer comes second (ADR-020).
 ///
-/// A write that says `confirmed` always wins: over `retracted` too, so a buffer
-/// entry never holds a confirmed leg whose row is not confirmed, and the
-/// finality reader, which finds the legs of a range by their confirmed rows,
-/// misses none (ADR-025). Any other write moves `provisional` only.
+/// A stored `confirmed` stays; any other state takes the incoming one.
+///
+/// - `confirmed` wins over `retracted` too, so a buffer entry never holds a
+///   confirmed leg whose row is not confirmed, and the finality reader, which
+///   finds the legs of a range by their confirmed rows, misses none (ADR-025).
+/// - `provisional` wins over `retracted`, for the flush as well: a flush with an
+///   older copy of the entry can write `retracted` over a leg the overlay has
+///   just brought back, and only the next flush repairs the row. A leg that is
+///   gone cannot come back this way: a retraction and a whole flush hold the
+///   same lock.
+///
 /// `confirmed_seen_at` is stamped by the first write that moves a stored row to
-/// `confirmed`, `retracted_seen_at` by the one that moves it to `retracted`; a
-/// row that leaves `retracted` keeps its stamp as history. A row inserted
+/// `confirmed`, `retracted_seen_at` by the first one that moves it to
+/// `retracted`; a row that leaves `retracted` keeps its stamp as history. A row inserted
 /// directly as `confirmed` keeps `confirmed_seen_at` NULL: confirmed when first
 /// seen.
 fn op_interop_events_on_conflict() -> OnConflict {
@@ -418,9 +425,8 @@ fn op_interop_events_on_conflict() -> OnConflict {
         .value(
             op_interop_events::Column::State,
             Expr::cust(format!(
-                "CASE WHEN op_interop_events.state = '{provisional}' \
-                      OR EXCLUDED.state = '{confirmed}' \
-                 THEN EXCLUDED.state ELSE op_interop_events.state END"
+                "CASE WHEN op_interop_events.state = '{confirmed}' \
+                 THEN op_interop_events.state ELSE EXCLUDED.state END"
             )),
         )
         .value(
@@ -437,7 +443,7 @@ fn op_interop_events_on_conflict() -> OnConflict {
             Expr::cust(format!(
                 "CASE WHEN op_interop_events.state = '{provisional}' \
                       AND EXCLUDED.state = '{retracted}' \
-                 THEN timezone('utc', now()) \
+                 THEN COALESCE(op_interop_events.retracted_seen_at, timezone('utc', now())) \
                  ELSE op_interop_events.retracted_seen_at END"
             )),
         )
@@ -3026,8 +3032,8 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_op_interop_events_provisional_never_moves_confirmed_or_retracted() {
-        let test_db = init_db("op_interop_events_state_never_leaves_terminal").await;
+    async fn test_op_interop_events_upsert_moves_every_state_but_confirmed() {
+        let test_db = init_db("op_interop_events_upsert_moves_every_state").await;
         let db = InterchainDatabase::new(test_db.client());
         seed_fk_prerequisites(&db).await;
 
@@ -3046,13 +3052,20 @@ mod tests {
         assert!(retracted[1].retracted_seen_at.is_some());
         assert_eq!(retracted[1].confirmed_seen_at, None);
 
-        // A retracted row stays retracted against provisional. A confirmed
-        // write is `test_confirmed_upsert_wins_over_any_state`.
-        upsert_ledger(&db, vec![state_leg(2, OpInteropEventState::Provisional)]).await;
-        let after = load_op_interop_events(&db).await;
-        assert_eq!(after[1].state, "retracted");
-        assert_eq!(after[1].retracted_seen_at, retracted[1].retracted_seen_at);
-        assert_eq!(after[1].confirmed_seen_at, None);
+        // Provisional again, retracted again, provisional again: every write
+        // counts, and the first stamp stays. A confirmed write is
+        // `test_confirmed_upsert_wins_over_any_state`.
+        for state in [
+            OpInteropEventState::Provisional,
+            OpInteropEventState::Retracted,
+            OpInteropEventState::Provisional,
+        ] {
+            upsert_ledger(&db, vec![state_leg(2, state)]).await;
+            let after = load_op_interop_events(&db).await;
+            assert_eq!(after[1].state, state.as_str());
+            assert_eq!(after[1].retracted_seen_at, retracted[1].retracted_seen_at);
+            assert_eq!(after[1].confirmed_seen_at, None);
+        }
     }
 
     #[tokio::test]

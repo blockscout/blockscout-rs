@@ -710,7 +710,7 @@ fn ledger_row_blocks(planned: &[(B256, Vec<u64>, TxPlan)]) -> BTreeSet<u64> {
 /// linked to its message (ADR-020). The flush writes the same rows later and
 /// links the delivering execution; the conflict rule never clears a link. A
 /// confirmed read sets `confirmed` from any state (ADR-025); an overlay read
-/// never moves `state` back.
+/// never moves a `confirmed` row.
 ///
 /// Key collision (two message hashes under one 64-bit key): the second
 /// message's leg rows are written too, linked to the shared `message_id` with
@@ -2986,25 +2986,33 @@ pub(super) mod tests {
         assert_eq!(message_snapshot(&db).await, messages_before);
         assert_eq!(stats_snapshot(&db).await, stats_before);
         assert_status_matches_fold(&db).await;
+    }
 
-        // An invalidated message replayed from the overlay.
-        let (_guard2, db2) = setup("op_overlay_replay_invalidated").await;
-        let buffer = new_buffer(&db2, Duration::from_secs(60));
-        let ctx = run_context(&db2, buffer.clone());
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_overlay_read_brings_a_retracted_message_back() {
+        let (_guard, db) = setup("op_overlay_read_revives").await;
+        let buffer = new_buffer(&db, Duration::from_secs(60));
+        let ctx = run_context(&db, buffer.clone());
         feed_overlay(&ctx, SOURCE, send_batch()).await;
-        buffer.run().await.unwrap();
         sweep_at(&ctx, SOURCE, SOURCE_BLOCK).await;
-        buffer.run().await.unwrap();
-        let ledger_before = ledger_snapshot(&db2).await;
-        let messages_before = message_snapshot(&db2).await;
-        let stats_before = stats_snapshot(&db2).await;
+        assert_eq!(
+            message_0(&db).await.unwrap().status,
+            MessageStatus::Invalidated
+        );
 
         feed_overlay(&ctx, SOURCE, send_batch()).await;
         buffer.run().await.unwrap();
-        assert_eq!(ledger_snapshot(&db2).await, ledger_before);
-        assert_eq!(message_snapshot(&db2).await, messages_before);
-        assert_eq!(stats_snapshot(&db2).await, stats_before);
-        assert_status_matches_fold(&db2).await;
+
+        assert_eq!(
+            message_0(&db).await.unwrap().status,
+            MessageStatus::Initiated
+        );
+        assert_eq!(
+            ledger_rows_of(&db, "sent_message").await[0].state,
+            "provisional"
+        );
+        assert_status_matches_fold(&db).await;
     }
 
     #[tokio::test]

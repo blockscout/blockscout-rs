@@ -266,8 +266,8 @@ where
 pub(crate) enum LegOutcome {
     /// The side was empty; the leg is its first candidate.
     Set,
-    /// The side already holds this very log; data overwritten (identical),
-    /// state unchanged.
+    /// The side already holds this very log; data overwritten (identical). It
+    /// was not confirmed by this read; a retracted leg can be provisional again.
     Unchanged,
     /// The side held this log as provisional or retracted; it is confirmed now.
     Confirmed,
@@ -335,10 +335,10 @@ impl Leg for DestinationLeg {
     }
 }
 
-/// The apply rule of one side, the same as the ledger upsert's: an incoming
-/// `confirmed` always wins, over `retracted` too (the fork flipped back and the
-/// block was read again); any other incoming state moves a provisional
-/// candidate only. A confirmed read cannot revive a leg the finality reader
+/// The apply rule of one side, the same as the ledger upsert's: a held
+/// `confirmed` stays, any other state takes the incoming one. So any later read
+/// brings a `retracted` leg back: the fork flipped back and the block was read
+/// again. A confirmed read cannot revive a leg the finality reader
 /// retracted: at or below the final frontier it is checked against the final
 /// chain first (ADR-025, I2).
 fn apply_leg<L: Leg>(candidates: &mut Vec<L>, mut leg: L) -> LegOutcome {
@@ -348,9 +348,8 @@ fn apply_leg<L: Leg>(candidates: &mut Vec<L>, mut leg: L) -> LegOutcome {
     {
         let held_state = held.state();
         let state = match (held_state, leg.state()) {
-            (_, OpInteropEventState::Confirmed) => OpInteropEventState::Confirmed,
-            (OpInteropEventState::Provisional, incoming) => incoming,
-            (held, _) => held,
+            (OpInteropEventState::Confirmed, _) => OpInteropEventState::Confirmed,
+            (_, incoming) => incoming,
         };
         leg.set_state(state);
         // A replay never clears the final flag.
@@ -1223,12 +1222,12 @@ mod tests {
         );
         assert_eq!(message.sources[0].state, OpInteropEventState::Confirmed);
 
-        // Retracted: an overlay read leaves it, a confirmed one revives it.
+        // Retracted: any later read brings it back.
         let mut message = Message::default();
         message.apply_source(provisional.clone());
         assert!(message.retract(&[log_of(&provisional)]));
         assert_eq!(message.apply_source(provisional), LegOutcome::Unchanged);
-        assert_eq!(message.sources[0].state, OpInteropEventState::Retracted);
+        assert_eq!(message.sources[0].state, OpInteropEventState::Provisional);
         assert_eq!(message.apply_source(confirmed), LegOutcome::Confirmed);
         assert_eq!(message.sources[0].state, OpInteropEventState::Confirmed);
         assert_eq!(message.sources.len(), 1);
