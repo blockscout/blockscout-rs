@@ -764,9 +764,9 @@ mod tests {
     #[ignore = "needs database"]
     async fn test_overlay_holds_the_reach_lock_while_it_writes() {
         let (_guard, db) = setup("op_overlay_loop_holds_reach_lock").await;
-        let mock =
-            HeadMockService::new(895_800, vec![]).with_logs(vec![ScriptedLogs::Logs(relay_logs())]);
-        // The confirmed batch below is checked against the node's block.
+        let mock = HeadMockService::new(895_800, vec![TaggedHead::Block(895_701)])
+            .with_logs(vec![ScriptedLogs::Logs(relay_logs())]);
+        // The confirmed batch below is checked against the node's final block.
         mock.set_blocks(895_701..=895_701, relay_logs());
         let ctx = overlay_context(&db, new_buffer(&db, Duration::from_secs(60)), &mock).await;
         let mut state = OverlayState {

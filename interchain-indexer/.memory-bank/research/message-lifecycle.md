@@ -641,6 +641,8 @@ ID stored in `crosschain_messages.native_id`.
   correct but can generate write amplification for long-lived partial entries
 - `BufferItemVersion` is `u16` — overflows after 65535 mutations to the same
   entry. Currently caught by `checked_add` returning an error.
+  `alter_unrecorded` and `alter_existing_durably` count only mutations that
+  changed the entry; `alter` counts every call.
 - Stale entries are offloaded AND their consolidation result (if any) is
   flushed in the same cycle. A stale partial entry gets both an upsert to
   canonical tables and a cold-tier write.

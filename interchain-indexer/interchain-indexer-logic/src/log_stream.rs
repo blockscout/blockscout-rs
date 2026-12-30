@@ -4,9 +4,13 @@ use alloy::{
     network::Ethereum,
     primitives::{B256, U64},
     providers::{DynProvider, Provider},
-    rpc::types::{Filter, Log},
+    rpc::{
+        client::BatchRequest,
+        types::{Filter, Log},
+    },
 };
-use anyhow::{Context, Error, Result};
+use alloy_json_rpc::{RpcRecv, RpcSend};
+use anyhow::{Context, Error, Result, ensure};
 use bon::Builder;
 use futures::{StreamExt, stream};
 use serde::Deserialize;
@@ -86,28 +90,68 @@ pub(crate) async fn block_timestamp(
         .transpose()
 }
 
-/// The hash of block `number`, or `None` when the node has no such block.
-pub(crate) async fn block_hash(
+/// The answer to `method` from a node that has itself finalized block `up_to`;
+/// an error from any other node.
+///
+/// A pool, or a balancer behind one URL, picks a node for every request. The
+/// node that answers can be behind the one that named the `finalized` head, and
+/// still be on a fork that head has left. So the question and the node's own
+/// `finalized` head go in one JSON-RPC batch, which one node answers.
+async fn final_answer<Params: RpcSend, Answer: RpcRecv>(
+    provider: &DynProvider<Ethereum>,
+    method: &'static str,
+    params: Params,
+    up_to: u64,
+) -> Result<Answer> {
+    let (head, answer) = {
+        let mut batch = BatchRequest::new(provider.client());
+        // The head first: what the node answers after it is as final.
+        let head = batch.add_call::<_, Option<HeadBlock>>(
+            "eth_getBlockByNumber",
+            &(HeadBlockTag::Finalized.as_str(), false),
+        )?;
+        let answer = batch.add_call::<_, Answer>(method, &params)?;
+        batch.send().await?;
+        (head.await?, answer.await?)
+    };
+    let head = head
+        .context("the node has no finalized block yet")?
+        .number
+        .to::<u64>();
+    ensure!(
+        head >= up_to,
+        "the node that answered has finalized block {head} only, not {up_to}"
+    );
+    Ok(answer)
+}
+
+/// The hash of block `number` on the final chain.
+pub(crate) async fn final_block_hash(
     provider: &DynProvider<Ethereum>,
     number: u64,
-) -> anyhow::Result<Option<B256>> {
-    let block: Option<HeadBlock> = provider
-        .raw_request(
-            "eth_getBlockByNumber".into(),
-            (format!("{number:#x}"), false),
-        )
+) -> Result<B256> {
+    let params = (format!("{number:#x}"), false);
+    let block: Option<HeadBlock> = final_answer(provider, "eth_getBlockByNumber", params, number)
         .await
-        .with_context(|| format!("failed to fetch block {number}"))?;
-    block
-        .map(|block| {
-            anyhow::ensure!(
-                block.number.to::<u64>() == number,
-                "node answered block {} for a request of block {number}",
-                block.number
-            );
-            Ok(block.hash)
-        })
-        .transpose()
+        .with_context(|| format!("failed to fetch final block {number}"))?;
+    let block = block.with_context(|| format!("the node has no block {number}"))?;
+    ensure!(
+        block.number.to::<u64>() == number,
+        "node answered block {} for a request of block {number}",
+        block.number
+    );
+    Ok(block.hash)
+}
+
+/// [`fetch_logs`] over a range of the final chain.
+pub(crate) async fn fetch_final_logs(
+    provider: &DynProvider<Ethereum>,
+    filter: &Filter,
+    from_block: u64,
+    to_block: u64,
+) -> Result<Vec<Log>> {
+    let filter = filter.clone().from_block(from_block).to_block(to_block);
+    final_answer(provider, "eth_getLogs", (filter,), to_block).await
 }
 
 /// Resolves the head block number for `tag`.
@@ -977,6 +1021,21 @@ pub(crate) mod test_support {
         }
 
         fn call(&mut self, req: RequestPacket) -> Self::Future {
+            if let RequestPacket::Batch(requests) = req {
+                let answers: Vec<_> = requests
+                    .into_iter()
+                    .map(|request| self.call(RequestPacket::Single(request)))
+                    .collect();
+                return Box::pin(async move {
+                    let mut responses = Vec::new();
+                    for answer in answers {
+                        if let ResponsePacket::Single(response) = answer.await? {
+                            responses.push(response);
+                        }
+                    }
+                    Ok(ResponsePacket::Batch(responses))
+                });
+            }
             let mut gated: Option<(Id, Vec<Log>, LogsGate)> = None;
             let result = match req.as_single() {
                 Some(request) => {
@@ -1199,7 +1258,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_head_mock_serves_its_canonical_chain() {
-        let mock = HeadMockService::new(100, vec![]);
+        let mock = HeadMockService::new(100, vec![TaggedHead::Block(100)]);
         let log = Log {
             block_number: Some(11),
             block_hash: Some(B256::repeat_byte(0xAB)),
@@ -1211,14 +1270,14 @@ mod tests {
         let provider = mock.provider();
 
         assert_eq!(
-            block_hash(&provider, 10).await.unwrap(),
-            Some(filler_hash(10))
+            final_block_hash(&provider, 10).await.unwrap(),
+            filler_hash(10)
         );
         assert_eq!(
-            block_hash(&provider, 11).await.unwrap(),
-            Some(B256::repeat_byte(0xAB))
+            final_block_hash(&provider, 11).await.unwrap(),
+            B256::repeat_byte(0xAB)
         );
-        assert_eq!(block_hash(&provider, 13).await.unwrap(), None);
+        assert!(final_block_hash(&provider, 13).await.is_err());
         assert_eq!(block_timestamp(&provider, 11).await.unwrap(), Some(77));
         assert_eq!(block_timestamp(&provider, 12).await.unwrap(), Some(12));
 
@@ -1241,24 +1300,34 @@ mod tests {
         // A second call over the same range is a reorg.
         mock.set_blocks(10..=12, vec![]);
         assert_eq!(
-            block_hash(&provider, 11).await.unwrap(),
-            Some(filler_hash(11))
+            final_block_hash(&provider, 11).await.unwrap(),
+            filler_hash(11)
         );
     }
 
     #[tokio::test]
-    async fn test_block_hash_reads_the_minimal_block() {
-        let mock = HeadMockService::new(100, vec![]);
+    async fn test_final_answers_need_a_node_that_has_finalized_the_block() {
+        let mock = HeadMockService::new(100, vec![TaggedHead::Block(5)]);
         mock.set_block_timestamp(5, 1);
+        mock.set_block_timestamp(6, 1);
         let provider = mock.provider();
+        let filter = Filter::new();
+        let logs = |to| fetch_final_logs(&provider, &filter, 4, to);
 
         assert_eq!(
-            block_hash(&provider, 5).await.unwrap(),
-            Some(B256::with_last_byte(1))
+            final_block_hash(&provider, 5).await.unwrap(),
+            B256::with_last_byte(1)
         );
-        assert_eq!(block_hash(&provider, 6).await.unwrap(), None);
+        assert!(final_block_hash(&provider, 6).await.is_err());
+        assert_eq!(logs(5).await.unwrap().len(), 1);
+        assert!(logs(6).await.is_err());
+
+        mock.set_tagged_head(TaggedHead::Null);
+        assert!(final_block_hash(&provider, 5).await.is_err());
+        assert!(logs(5).await.is_err());
+        mock.set_tagged_head(TaggedHead::Block(5));
         mock.set_block_error(true);
-        assert!(block_hash(&provider, 5).await.is_err());
+        assert!(final_block_hash(&provider, 5).await.is_err());
     }
 
     /// A stream that only does realtime work: catch-up starts below its own

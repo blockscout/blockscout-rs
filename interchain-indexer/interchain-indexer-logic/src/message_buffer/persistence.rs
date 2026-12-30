@@ -695,8 +695,8 @@ pub(super) async fn settled_op_interop_messages(
 }
 
 /// Marks the given rows in state `from` `retracted` and stamps
-/// `retracted_seen_at` (UTC). A row in another state is left alone. Never a
-/// delete. Returns the rows changed. The sweep passes `Provisional`, the
+/// `retracted_seen_at` (UTC), unless the row has the stamp of an earlier
+/// retraction. A row in another state is left alone. Never a delete. Returns the rows changed. The sweep passes `Provisional`, the
 /// finality reader `Confirmed`.
 pub(super) async fn retract_op_interop_events(
     db: &impl ConnectionTrait,
@@ -718,7 +718,7 @@ pub(super) async fn retract_op_interop_events(
                 )
                 .col_expr(
                     op_interop_events::Column::RetractedSeenAt,
-                    Expr::cust("timezone('utc', now())"),
+                    Expr::cust("COALESCE(retracted_seen_at, timezone('utc', now()))"),
                 )
                 .col_expr(
                     op_interop_events::Column::UpdatedAt,

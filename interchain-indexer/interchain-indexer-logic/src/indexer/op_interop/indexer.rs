@@ -1129,9 +1129,9 @@ pub(super) mod tests {
         db: &InterchainDatabase,
         buffer: Arc<MessageBuffer<Message>>,
     ) -> RunContext {
-        // The mock knows the fixture blocks: a confirmed batch at or below the
-        // final frontier is checked against it.
-        let mock = HeadMockService::new(0, vec![]);
+        // The mock knows the fixture blocks as final: a confirmed batch at or
+        // below the final frontier is checked against it.
+        let mock = HeadMockService::new(0, vec![TaggedHead::Block(895_701)]);
         mock.set_blocks(498_922..=498_922, send_batch());
         mock.set_blocks(895_701..=895_701, relay_logs());
         let provider = mock.provider();

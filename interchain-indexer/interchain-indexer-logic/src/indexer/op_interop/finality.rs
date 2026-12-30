@@ -16,7 +16,8 @@
 //!   (Exception: legs confirmed before the upgrade.)
 //! - **I2.** After the frontier passed a block, no confirmed write at or below
 //!   it is accepted without a check against the final chain
-//!   ([`check_on_final_chain`]).
+//!   ([`check_on_final_chain`]). Only a node that has itself finalized the
+//!   blocks in question speaks for that chain (`log_stream::final_answer`).
 //! - **I3.** The cursor moves only after every log of the range is durable in
 //!   the buffer or in a settled row, the canonical rows are flushed, and the
 //!   ledger is corrected. A ledger row is never proof that its log was applied.
@@ -43,12 +44,14 @@ use alloy::{
     providers::{DynProvider, Provider},
     rpc::types::Log,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use thiserror::Error;
 
 use crate::{
     indexer::{failure_ledger::interval::narrowed_width, metrics::LOG_STREAM_HEAD_BLOCK},
-    log_stream::{HeadBlockTag, block_hash, fetch_logs, resolve_head_block, widened_width},
+    log_stream::{
+        HeadBlockTag, fetch_final_logs, final_block_hash, resolve_head_block, widened_width,
+    },
     message_buffer::{Key, LedgerEvent, confirmed_op_interop_events, retract_op_interop_events},
     protocol_metadata::OpInteropEventState,
     secret::sanitize_transport_error,
@@ -124,10 +127,10 @@ pub(super) enum TickOutcome {
     Failed { stage: &'static str },
 }
 
-/// Refuses `logs` unless they are of the chain the node serves, as far as
-/// `up_to`: the highest block among them at or below it must have the node's
-/// hash. One `eth_getLogs` answer comes from one chain, so the highest block
-/// vouches for the lower ones. No request when no log is that low.
+/// Refuses `logs` unless they are of the final chain, as far as `up_to`: the
+/// highest block among them at or below it must have the final chain's hash.
+/// One `eth_getLogs` answer comes from one chain, so the highest block vouches
+/// for the lower ones. No request when no log is that low.
 pub(super) async fn check_on_final_chain(
     provider: &DynProvider<Ethereum>,
     logs: &[Log],
@@ -141,17 +144,15 @@ pub(super) async fn check_on_final_chain(
     else {
         return Ok(());
     };
-    let hash = block_hash(provider, highest)
-        .await?
-        .with_context(|| format!("the node has no block {highest}"))?;
+    let hash = final_block_hash(provider, highest).await?;
     for log in logs.iter().filter(|log| log.block_number == Some(highest)) {
         let log_hash = log
             .block_hash
             .with_context(|| format!("a log of block {highest} has no block hash"))?;
         ensure!(
             log_hash == hash,
-            "a log of block {highest} is not on the node's chain: its block hash is \
-             {log_hash}, the node's is {hash}"
+            "a log of block {highest} is not on the final chain: its block hash is \
+             {log_hash}, the final one is {hash}"
         );
     }
     Ok(())
@@ -349,7 +350,7 @@ async fn settle_range(
     }
 }
 
-/// The range's logs, checked to be of the node's chain.
+/// The range's logs, from a node that has finalized the whole range.
 pub(super) async fn read_range(
     ctx: &RunContext,
     chain: &OpInteropChainConfig,
@@ -358,7 +359,7 @@ pub(super) async fn read_range(
 ) -> Result<FinalRead, FinalityError> {
     let fetch = async {
         let filter = ctx.registry.filter_for_chain(chain.chain_id)?;
-        let logs = fetch_logs(chain.provider.clone(), &filter, from, to).await?;
+        let logs = fetch_final_logs(&chain.provider, &filter, from, to).await?;
         check_on_final_chain(&chain.provider, &logs, to).await?;
         anyhow::Ok(logs)
     };
@@ -371,8 +372,8 @@ pub(super) async fn read_range(
     })
 }
 
-/// The range block by block, each by its canonical hash. A node without the
-/// block answers an error, not an empty list. Logs of another block are
+/// The range block by block, each by its final hash. A node without the block
+/// answers an error, not an empty list. Logs of another block are
 /// refused, and so is an answer without a log that the range answer `read`
 /// holds for the same block: a node that ignores `blockHash` can also answer
 /// an empty list.
@@ -387,9 +388,7 @@ pub(super) async fn read_range_strictly(
         let mut logs = Vec::new();
         let mut hashes = HashMap::new();
         for number in from..=to {
-            let hash = block_hash(&chain.provider, number)
-                .await?
-                .with_context(|| format!("the node has no block {number}"))?;
+            let hash = final_block_hash(&chain.provider, number).await?;
             let block_logs = chain
                 .provider
                 .get_logs(&filter.clone().at_block_hash(hash))
@@ -438,67 +437,72 @@ async fn confirmed_rows(
 
 /// Compares the read with the confirmed rows of the range. A confirmed row
 /// whose log the read does not hold is a suspect: it needs a strict read
-/// before anything is written. With one, a suspect on the canonical block of
-/// its height is kept; every other one is an orphan.
+/// before anything is written. With one, a suspect is an orphan, unless its
+/// block is the final one of its height: then the node left the log out, and
+/// going on would lose it if it was never applied (I3). The filter covers every
+/// kind of row, whatever the config, so there is no other reason.
 pub(super) async fn compare(
     ctx: &RunContext,
     chain_id: i64,
     read: &FinalRead,
 ) -> Result<Comparison, FinalityError> {
-    let compare = async {
-        let rows = confirmed_rows(ctx, chain_id, read).await?;
-        let mut canonical: HashSet<(B256, u64)> = read
-            .logs
-            .iter()
-            .filter_map(|log| Some((log.block_hash?, log.log_index?)))
-            .collect();
+    let rows = confirmed_rows(ctx, chain_id, read)
+        .await
+        .map_err(at_stage("compare"))?;
+    let canonical: HashSet<(B256, u64)> = read
+        .logs
+        .iter()
+        .filter_map(|log| Some((log.block_hash?, log.log_index?)))
+        .collect();
 
-        let mut suspects = Vec::new();
-        for row in rows {
-            let key = (
-                B256::try_from(row.block_hash.as_slice())
-                    .context("a ledger row holds a malformed block hash")?,
-                u64::try_from(row.log_index).context("a ledger row holds a negative log index")?,
-            );
-            if !canonical.contains(&key) {
-                suspects.push((key, row));
-            }
+    let mut suspects = Vec::new();
+    for row in rows {
+        let key = ledger_key(&row).map_err(at_stage("compare"))?;
+        if !canonical.contains(&key) {
+            suspects.push((key, row));
         }
-        if !suspects.is_empty() && read.strict.is_none() {
-            return Ok(Comparison::NeedsStrictRead);
+    }
+    let hashes = match &read.strict {
+        Some(hashes) => hashes,
+        None if suspects.is_empty() => {
+            return Ok(Comparison::Verdict(Verdict {
+                canonical,
+                orphans: Vec::new(),
+            }));
         }
-
-        let mut kept = 0usize;
-        let mut orphans = Vec::new();
-        for (key, row) in suspects {
-            let canonical_hash = u64::try_from(row.block_number)
-                .ok()
-                .and_then(|number| read.strict.as_ref()?.get(&number).copied())
-                .context("no canonical hash for a ledger row of the range")?;
-            if key.0 == canonical_hash {
-                canonical.insert(key);
-                kept += 1;
-            } else {
-                orphans.push(Orphan {
-                    row,
-                    canonical_hash,
-                });
-            }
-        }
-        if kept > 0 {
-            tracing::warn!(
-                bridge_id = ctx.bridge_id,
-                chain_id,
-                from_block = read.from,
-                to_block = read.to,
-                count = kept,
-                "confirmed OP interop rows are on the final chain but the node's answer does not \
-                 hold them; keeping them (is their contract still configured?)"
-            );
-        }
-        anyhow::Ok(Comparison::Verdict(Verdict { canonical, orphans }))
+        None => return Ok(Comparison::NeedsStrictRead),
     };
-    compare.await.map_err(at_stage("compare"))
+
+    let mut orphans = Vec::new();
+    for ((block_hash, log_index), row) in suspects {
+        let canonical_hash = u64::try_from(row.block_number)
+            .ok()
+            .and_then(|number| hashes.get(&number).copied())
+            .context("no canonical hash for a ledger row of the range")
+            .map_err(at_stage("compare"))?;
+        if block_hash == canonical_hash {
+            return Err(at_stage("strict")(anyhow!(
+                "the node left out log {log_index} of block {} ({block_hash}) that the ledger \
+                 holds as {}",
+                row.block_number,
+                row.event_kind
+            )));
+        }
+        orphans.push(Orphan {
+            row,
+            canonical_hash,
+        });
+    }
+    Ok(Comparison::Verdict(Verdict { canonical, orphans }))
+}
+
+/// `(block_hash, log_index)` of a ledger row.
+fn ledger_key(row: &LedgerEvent) -> Result<(B256, u64)> {
+    Ok((
+        B256::try_from(row.block_hash.as_slice())
+            .context("a ledger row holds a malformed block hash")?,
+        u64::try_from(row.log_index).context("a ledger row holds a negative log index")?,
+    ))
 }
 
 /// Applies **every** log of the range, whatever the ledger holds.
@@ -694,7 +698,7 @@ mod tests {
         },
         log_stream::{
             LogBatch, ScanDirection,
-            test_support::{HeadMockService, LogsGate, ScriptedLogs, TaggedHead, filler_hash},
+            test_support::{HeadMockService, LogsGate, ScriptedLogs, TaggedHead},
         },
         message_buffer::MessageBuffer,
     };
@@ -1472,27 +1476,182 @@ mod tests {
         assert_eq!(row.stats_processed, 1);
     }
 
+    /// The node leaves the late facts out of both answers, although their block
+    /// is on the final chain. Above the frontier a fact is only a ledger row, so
+    /// a reader that passed it would never put it into `extra`.
     #[tokio::test]
     #[ignore = "needs database"]
-    async fn test_finality_keeps_rows_of_an_uncovered_contract() {
-        let stand = stand("op_finality_uncovered", vec![], vec![]).await;
-        let uncovered: Vec<Log> = send_batch()
-            .into_iter()
-            .map(|mut log| {
-                log.block_hash = Some(filler_hash(SEND_BLOCK));
-                log
-            })
-            .collect();
-        confirm(&stand, SOURCE, uncovered).await;
-
-        settle_chain(&stand, SOURCE).await;
+    async fn test_finality_strict_read_refuses_an_answer_without_a_log_of_the_ledger() {
+        let logs = late_logs(vec![late_send(), late_expire(), late_refund()]);
+        let stand = late_stand("op_finality_strict_ledger", logs.clone()).await;
+        confirm(&stand, SOURCE, late_send()).await;
+        confirm(&stand, SOURCE, late_expire()).await;
+        confirm(&stand, SOURCE, late_refund()).await;
+        let before = snapshot(&stand).await;
+        let refund_block = late_refund()[0].block_number.unwrap();
+        stand.source.set_answer_by_hash(refund_block, vec![]);
 
         assert_eq!(
-            states_of(&stand.db, "sent_message").await,
-            state_rows(&[(SEND_BLOCK, "confirmed")])
+            tick_once(&stand, SOURCE).await,
+            TickOutcome::Failed { stage: "strict" }
         );
-        assert_eq!(cursor_of(&stand, SOURCE).await, head_of(SOURCE) + 1);
+        assert_eq!(snapshot(&stand).await, before);
+
+        // The node is repaired: the same range is read again.
+        stand.source.set_blocks(refund_block..=refund_block, logs);
+        settle_chain(&stand, SOURCE).await;
+        assert!(op_interop(&row(&stand).await).get("refund").is_some());
+    }
+
+    /// A pool that sends the first request of a second to `first` and the rest
+    /// to `second`.
+    fn pool(first: &HeadMockService, second: &HeadMockService) -> DynProvider<Ethereum> {
+        let nodes = [1, 100]
+            .into_iter()
+            .map(|max_rps| crate::NodeConfig {
+                name: format!("node-{max_rps}"),
+                http_url: crate::Secret::new("http://localhost".to_string()),
+                credential_header: None,
+                max_rps,
+                error_threshold: 1,
+                cooldown_threshold: 1,
+                cooldown: Duration::from_secs(60),
+                multicall_batching_wait: Duration::ZERO,
+            })
+            .collect();
+        crate::build_layered_provider_from_services(
+            vec![first.clone(), second.clone()],
+            nodes,
+            Default::default(),
+        )
+    }
+
+    /// `finalized` comes from a node on the final chain, the logs from one that
+    /// is still on the old fork at that height and has not finalized it.
+    #[rstest::rstest]
+    #[case::it_has_the_dropped_relay("op_finality_lagging_dropped", true)]
+    #[case::it_lacks_the_new_relay("op_finality_lagging_new", false)]
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_finality_refuses_a_node_that_has_not_finalized_the_range(
+        #[case] name: &str,
+        #[case] dropped: bool,
+    ) {
+        let (old, new) = if dropped {
+            (relay_logs(), vec![])
+        } else {
+            (vec![], relay_logs())
+        };
+        let mut stand = stand(name, send_batch(), new).await;
+        confirm(&stand, SOURCE, send_batch()).await;
+        confirm(&stand, DESTINATION, old.clone()).await;
+        settle_chain(&stand, SOURCE).await;
+        let good = stand.destination.clone();
+        let (frontier, head) = (frontier_of(DESTINATION), head_of(DESTINATION));
+        let lagging = HeadMockService::new(0, vec![TaggedHead::Block(frontier)]);
+        lagging.set_blocks(frontier + 1..=head, old);
+        let provider = pool(&good, &lagging);
+        stand
+            .ctx
+            .chains
+            .iter_mut()
+            .find(|chain| chain.chain_id == DESTINATION)
+            .unwrap()
+            .provider = provider;
+
+        assert_eq!(
+            tick_once(&stand, DESTINATION).await,
+            TickOutcome::Failed { stage: "fetch" }
+        );
+        assert!(
+            lagging
+                .calls()
+                .iter()
+                .any(|(method, _)| method == "eth_getLogs"),
+            "the lagging node was asked"
+        );
+        assert_eq!(cursor_of(&stand, DESTINATION).await, frontier + 1);
+
+        stand.set_mock(DESTINATION, good);
+        settle_chain(&stand, DESTINATION).await;
+        if dropped {
+            assert_uncounted(&stand, MessageStatus::Initiated).await;
+        } else {
+            assert_settled(&stand).await;
+        }
+    }
+
+    /// The reader has dropped the relay; a retry then reads its block from a
+    /// node that is still on the old fork.
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_finality_a_late_read_from_a_lagging_node_is_refused() {
+        let mut stand = stand("op_finality_lagging_retry", send_batch(), vec![]).await;
+        confirm(&stand, SOURCE, send_batch()).await;
+        confirm(&stand, DESTINATION, relay_logs()).await;
+        settle_chain(&stand, SOURCE).await;
+        settle_chain(&stand, DESTINATION).await;
         assert_uncounted(&stand, MessageStatus::Initiated).await;
+
+        let lagging = HeadMockService::new(0, vec![TaggedHead::Block(frontier_of(DESTINATION))]);
+        lagging.set_blocks(RELAY_BLOCK..=RELAY_BLOCK, relay_logs());
+        stand.set_mock(DESTINATION, lagging);
+        let late = LogBatch {
+            from_block: RELAY_BLOCK,
+            to_block: RELAY_BLOCK,
+            direction: ScanDirection::Retry,
+            logs: relay_logs(),
+        };
+        assert!(stand.ctx.process(DESTINATION, &late).await.is_err());
+
+        stand.buffer.run().await.unwrap();
+        assert_uncounted(&stand, MessageStatus::Initiated).await;
+        assert_eq!(
+            states_of(&stand.db, "relayed_message").await,
+            state_rows(&[(RELAY_BLOCK, "retracted")])
+        );
+    }
+
+    /// Swept, confirmed again, then dropped by the final chain: the row keeps
+    /// the time of the first retraction.
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_finality_a_second_retraction_keeps_the_first_time() {
+        let stand = stand("op_finality_retracted_twice", vec![], vec![]).await;
+        feed_overlay(&stand.ctx, SOURCE, send_batch()).await;
+        stand.buffer.run().await.unwrap();
+        sweep::sweep(&stand.ctx, SOURCE, SEND_BLOCK).await.unwrap();
+        let first = row_of(&stand.db, SOURCE, sent_hash(), 1).await;
+        assert!(first.retracted_seen_at.is_some());
+
+        confirm(&stand, SOURCE, send_batch()).await;
+        settle_chain(&stand, SOURCE).await;
+
+        let last = row_of(&stand.db, SOURCE, sent_hash(), 1).await;
+        assert_eq!(last.state, "retracted");
+        assert!(last.confirmed_seen_at.is_some());
+        assert_eq!(last.retracted_seen_at, first.retracted_seen_at);
+    }
+
+    /// A range that fails after its logs reached the buffer is applied again on
+    /// every tick. The entry's version is a persisted `u16`, so a repeat that
+    /// changes nothing must not raise it.
+    #[tokio::test]
+    #[ignore = "needs database"]
+    async fn test_finality_a_repeated_range_does_not_raise_the_version() {
+        let stand = stand("op_finality_version", send_batch(), relay_logs()).await;
+        confirm(&stand, SOURCE, send_batch()).await;
+        confirm(&stand, DESTINATION, relay_logs()).await;
+        let mut versions = Vec::new();
+        for _ in 0..3 {
+            run_steps(&stand, SOURCE, 7).await;
+            versions.push(pending_rows(&stand.db).await[0].payload["version"].clone());
+        }
+        assert!(versions[0].is_u64(), "{versions:?}");
+        assert!(
+            versions.iter().all(|version| *version == versions[0]),
+            "{versions:?}"
+        );
     }
 
     #[tokio::test]
@@ -1705,7 +1864,12 @@ mod tests {
     fn header_requests(mock: &HeadMockService) -> usize {
         mock.calls()
             .iter()
-            .filter(|(method, _)| method == "eth_getBlockByNumber")
+            .filter(|(method, params)| {
+                method == "eth_getBlockByNumber"
+                    && params[0]
+                        .as_str()
+                        .is_some_and(|block| block.starts_with("0x"))
+            })
             .count()
     }
 

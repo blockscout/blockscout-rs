@@ -50,17 +50,27 @@ The PRD's "relayed (final)" begins at cross-safe, so `completed` must stay at
      `retracted`.
    - It skips the legs of messages that are already settled. Their ledger rows
      are still written, and their facts still reach the stored row.
-4. **Trust in an answer.** The hash of the highest log's block is checked
-   against the node before any write. If a confirmed row of the range is missing
+4. **Trust in an answer.** Only a node that has itself finalized a block speaks
+   for the final chain at its height. A pool, or a balancer behind one URL,
+   picks a node for every request, so the node that answers can be behind the
+   one that named the `finalized` head, on a fork that head has left. So the
+   logs of a range, and every by-number header, are asked in one JSON-RPC batch
+   with that node's own `finalized` head, and refused when it is lower
+   (`log_stream::final_answer`). The next tick repeats the range.
+   The hash of the highest log's block is checked the same way before any write.
+   If a confirmed row of the range is missing
    from the answer, the reader reads the whole range again, block by block by
    hash, before it writes. Every log of that read must carry the hash that was
    asked for, and every log the range answer holds for that hash must be in it.
    A node that ignores `blockHash` answers for another block or with an empty
    list; the attempt then fails before any write and is repeated at the next
-   tick. A row that is on the canonical block but not in the answer is kept, with
-   a WARN (its contract may no longer be configured).
+   tick. So does a row that is on the canonical block but not in the answer: the
+   filter covers every kind of row (a config without one of the four contracts
+   does not start), so the node left the log out, and a log that is only a
+   ledger row (a late fact, decision 8) would be lost.
 5. **Late confirmed writes.** A confirmed batch with a log at or below the final
-   frontier is checked against the final chain first. A batch from a stale fork
+   frontier is checked against the final chain first, by the same rule: a node
+   that has not finalized the block cannot confirm it. A batch from a stale fork
    fails and goes to the failure ledger. A bridge-wide read/write lock
    (`confirmed_writes`) orders these writes with the reader's comparison. No RPC
    call is made under the write lock.
@@ -143,13 +153,17 @@ The PRD's "relayed (final)" begins at cross-safe, so `completed` must stay at
   `test_finality_null_header_in_the_strict_read_changes_nothing`,
   `test_finality_strict_read_refuses_the_logs_of_another_block`,
   `test_finality_strict_read_refuses_an_answer_without_a_log_of_the_range`,
+  `test_finality_strict_read_refuses_an_answer_without_a_log_of_the_ledger`,
+  `test_finality_refuses_a_node_that_has_not_finalized_the_range`,
+  `test_final_answers_need_a_node_that_has_finalized_the_block`,
   `test_finality_resumes_after_a_stop`,
   `test_finality_resumes_with_only_the_other_side_stored`,
   `test_finality_and_the_sweep_agree`,
   `test_finality_applies_facts_only_from_final_blocks`,
   `test_finality_an_orphaned_fact_never_reaches_extra`,
   `test_finality_orphan_without_an_entry_keeps_the_row`,
-  `test_finality_keeps_rows_of_an_uncovered_contract`,
+  `test_finality_a_repeated_range_does_not_raise_the_version`,
+  `test_finality_a_second_retraction_keeps_the_first_time`,
   `test_finality_a_block_it_cannot_process_holds_the_cursor`,
   `test_finality_window_narrows_and_widens`, `test_finality_seed`,
   `test_finality_seed_fails_without_a_finalized_head`,
@@ -170,9 +184,9 @@ The PRD's "relayed (final)" begins at cross-safe, so `completed` must stay at
 - Confirmed writes:
   `test_process_refuses_a_stale_batch_at_or_below_the_final_frontier`,
   `test_process_above_the_final_frontier_asks_for_no_header`,
+  `test_finality_a_late_read_from_a_lagging_node_is_refused`,
   `test_process_repeats_the_check_when_the_frontier_rises`,
   `test_finality_sees_a_confirmed_write_made_during_its_fetch`,
-  `test_block_hash_reads_the_minimal_block`,
   `test_head_mock_serves_its_canonical_chain`.
 - Expiry: `test_decide_due_table`, `test_missing_entry_decision_table`,
   `test_expiry_between_the_final_and_the_sweep_frontier_is_provisional`,
@@ -203,7 +217,8 @@ The PRD's "relayed (final)" begins at cross-safe, so `completed` must stay at
 - Stats lag by the `safe → finalized` gap, about 20 minutes on the testnet pair.
   While `finalized` stalls, nothing settles and no new OP interop `completed` is
   counted.
-- More writes. Each advance adds one `eth_getLogs` and at most one header. A
+- More writes. Each advance adds one `eth_getLogs` and at most one
+  header, both with the node's `finalized` head in the batch. A
   confirmed batch at or below the final frontier (a retry, a catch-up) adds at
   least one header request.
 - `message_expired` and `refund` appear in `extra` about 20 minutes later.
@@ -214,19 +229,22 @@ The PRD's "relayed (final)" begins at cross-safe, so `completed` must stay at
 - Not closed:
   - messages settled and legs confirmed before the upgrade, at blocks the
     reader never reads;
-  - an incomplete `eth_getLogs` answer for a range with no old row, or a log
-    that is missing from both the range answer and the answer by hash;
+  - a log that the node leaves out of its answers and that the ledger does not
+    hold;
+  - a node whose own `finalized` is on a wrong chain (its op-node does not
+    follow op-supernode), and a balancer that splits a batch between nodes;
   - a source orphaned at the end of one window and re-included in the next shows
     `invalidated` until the next range;
   - a retry, a catch-up or a restart that reads a block after its message
     settled leaves a one-sided `pending_messages` row. Status and stats stay
     correct (gotcha "A One-Sided Replay Of A Finalized OP Interop Message…");
   - a reorg below `finalized`;
-  - a range that fails for days *after* its logs reached the buffer (settle,
-    flush, retract or cursor) re-applies them on every tick. Each apply bumps
-    the entry's `u16` version, which runs out in at most about 9 days at one
-    tick per 12 s. A log that cannot be decoded or planned does not do this:
-    nothing is applied then.
+  - a send that a reorg moves while its destination is out of the config: the
+    new log is skipped like any message to an unconfigured chain, and the
+    message stays `invalidated` until that block is read again with the
+    destination configured.
+- Every RPC must accept a JSON-RPC batch of two requests. Without it nothing of
+  that chain settles (stage `fetch`).
 - Rollout: the first start on this build asks every chain of the bridge for its
   `finalized` head. One chain without an answer fails the start, and the bridge
   stays `Failed` until it is started again. Stop the old build gracefully: if a

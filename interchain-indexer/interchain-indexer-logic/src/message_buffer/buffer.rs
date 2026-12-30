@@ -158,17 +158,22 @@ impl<T: Consolidate + Default> MessageBuffer<T> {
     /// entry itself before its own cursor moves (the OP finality reader,
     /// ADR-025): an unrecorded block cannot hold `realtime_cursor` back, so a
     /// lost hot entry would not be re-read.
+    ///
+    /// `mutator` returns whether it changed the entry; only a changed entry is
+    /// touched (version bump). Such a caller can apply the same data on every
+    /// tick, and the version is a persisted `u16` that never goes back.
     pub async fn alter_unrecorded(
         &self,
         key: Key,
-        mutator: impl FnOnce(&mut T) -> Result<()>,
+        mutator: impl FnOnce(&mut T) -> Result<bool>,
     ) -> Result<()>
     where
         T: Default,
     {
         let mut entry = self.get_mut_or_default(key).await?;
-        mutator(&mut entry.inner)?;
-        entry.touch()?;
+        if mutator(&mut entry.inner)? {
+            entry.touch()?;
+        }
         Ok(())
     }
 
@@ -626,14 +631,15 @@ mod tests {
         buffer
             .alter_unrecorded(key, |m: &mut DummyMessage| {
                 m.counter += 1;
-                Ok(())
+                Ok(true)
             })
             .await
             .unwrap();
+        buffer.alter_unrecorded(key, |_m| Ok(false)).await.unwrap();
 
         let entry = buffer.inner.get(&key).expect("entry must exist");
         assert_eq!(entry.inner.counter, 1);
-        assert_eq!(entry.version, 1, "the version is bumped");
+        assert_eq!(entry.version, 1, "the version is bumped by the change only");
         assert!(entry.touched_blocks.is_empty(), "no block is recorded");
     }
 

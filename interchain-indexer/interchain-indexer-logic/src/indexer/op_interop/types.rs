@@ -194,7 +194,7 @@ impl DestinationLeg {
 /// must be `#[serde(default)]` and come with a test that an old-form payload
 /// still deserializes: a payload that fails to deserialize fails the block
 /// that touched it, forever.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Message {
     /// Every distinct `SentMessage` log seen for this message, by
     /// `(block_hash, log_index)`, in arrival order: a re-included source is a

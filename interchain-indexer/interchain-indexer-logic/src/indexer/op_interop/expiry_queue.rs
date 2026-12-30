@@ -290,7 +290,8 @@ impl ExpiryQueue {
     }
 
     /// `MessageBuffer::alter_unrecorded` with the queue kept in step and the
-    /// final flag applied (see [`Self::alter`]).
+    /// final flag applied (see [`Self::alter`]). A leg or a fact the entry
+    /// already holds changes nothing.
     pub(super) async fn alter_unrecorded(
         &self,
         buffer: &MessageBuffer<Message>,
@@ -301,11 +302,12 @@ impl ExpiryQueue {
         let result = buffer
             .alter_unrecorded(key, |message| {
                 before = Some(self.placement(key.message_id));
+                let held = message.clone();
                 self.mark_final(message);
                 f(message);
                 self.mark_final(message);
                 self.sync(message);
-                Ok(())
+                Ok(*message != held)
             })
             .await;
         self.restore_after_failure(key, before, &result);
@@ -1021,7 +1023,9 @@ mod tests {
         for _ in 0..70_000 {
             if ctx
                 .expiry
-                .alter_unrecorded(&ctx.buffer, key, |_| {})
+                .alter_unrecorded(&ctx.buffer, key, |m| {
+                    m.sources[0].nonce += U256::from(1);
+                })
                 .await
                 .is_err()
             {

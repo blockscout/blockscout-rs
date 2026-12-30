@@ -3940,14 +3940,31 @@ look fine, but messages with a leg on that chain are no longer counted.
 range` names the chain, the range and the stage. The reader writes nothing to
 `indexer_failures`; it repeats the same range until it succeeds.
 
-Stage `strict` on every tick can mean a node that answers `eth_getLogs` by
-`blockHash` wrongly (the logs of another block, or an empty list). The error text
-names the block. Point the chain at another node; nothing was written meanwhile.
+Stage `fetch` on every tick can mean:
+
+- an RPC that does not accept a JSON-RPC batch;
+- `the node that answered has finalized block X only`: a node of the pool, or
+  one behind the balancer, that stays behind. Take it out.
+
+Stage `strict` on every tick can mean a node that leaves out logs, or answers
+`eth_getLogs` by `blockHash` wrongly (the logs of another block, or an empty
+list). The error text names the block. Point the chain at another node; nothing
+was written meanwhile.
 
 A failure after the logs reached the buffer (stage `settle`, `flush`, `retract`
-or `cursor`) re-applies them on every tick. Each apply bumps the entry's `u16`
-version, which runs out in at most about 9 days at one tick per 12 s. See
-ADR-025.
+or `cursor`) re-applies them on every tick. That is safe for any time: a repeat
+that changes nothing does not raise the entry's `u16` version
+(`MessageBuffer::alter_unrecorded`). See ADR-025.
+
+## The Head And The Data Can Come From Two Nodes
+
+Every request picks a node of the pool again, and one URL can be a balancer too.
+A check of an answer against another answer of the same pool proves only that
+the two agree: a node that is still on an old fork agrees with itself. The
+health check does not help near the tip (`max_block_lag`, 100 blocks), nor in a
+pool of one. When a decision cannot be undone, ask for the data and for the head
+it depends on in one JSON-RPC batch, which one node answers
+(`log_stream::final_answer`, ADR-025 decision 4).
 
 ## A Ledger Row Is Not Proof That Its Log Was Applied
 
