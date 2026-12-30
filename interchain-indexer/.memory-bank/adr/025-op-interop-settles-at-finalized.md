@@ -233,6 +233,9 @@ The PRD's "relayed (final)" begins at cross-safe, so `completed` must stay at
     hold;
   - a node whose own `finalized` is on a wrong chain (its op-node does not
     follow op-supernode), and a balancer that splits a batch between nodes;
+  - a node that runs the entries of a batch out of order, which JSON-RPC allows
+    (op-geth and reth run them one after another), and leaves the old fork
+    between reading the logs and its `finalized` head;
   - a source orphaned at the end of one window and re-included in the next shows
     `invalidated` until the next range;
   - a retry, a catch-up or a restart that reads a block after its message

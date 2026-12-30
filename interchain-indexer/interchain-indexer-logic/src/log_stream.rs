@@ -105,7 +105,9 @@ async fn final_answer<Params: RpcSend, Answer: RpcRecv>(
 ) -> Result<Answer> {
     let (head, answer) = {
         let mut batch = BatchRequest::new(provider.client());
-        // The head first: what the node answers after it is as final.
+        // The head first: what the node answers after it is as final. JSON-RPC
+        // does not promise that order, but op-geth and reth run the entries of a
+        // batch one after another (ADR-025).
         let head = batch.add_call::<_, Option<HeadBlock>>(
             "eth_getBlockByNumber",
             &(HeadBlockTag::Finalized.as_str(), false),
