@@ -212,7 +212,8 @@ pub struct OpInteropIdentifier {
 /// The journal state of an `op_interop_events` row and, from the overlay on,
 /// of a buffered message leg; rendered as a leg's `safety` in
 /// `extra.op_interop`. A confirmed read moves any state to `Confirmed`; the
-/// sweep moves `Provisional -> Retracted`; only the final re-read moves
+/// sweep and the overlay move `Provisional -> Retracted`; an overlay read moves
+/// `Retracted -> Provisional` (ADR-026); only the final re-read moves
 /// `Confirmed -> Retracted` (ADR-025).
 ///
 /// `Confirmed` is the default: every row and leg stored before the overlay

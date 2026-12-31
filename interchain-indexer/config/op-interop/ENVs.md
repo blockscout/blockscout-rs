@@ -1,6 +1,6 @@
 # ENVs — `config/op-interop`
 
-OP Stack native interop only, in four independent two-chain sets, each its own dependency set and bridge. The indexer reads `L2ToL2CrossDomainMessenger` messages between the two chains of a set, up to the `safe` block tag (fixed in code). Every RPC must return `blockTimestamp` on the logs of `eth_getLogs`: the indexer reads no block headers, and a block whose logs lack it fails and stays unindexed until the RPC returns the field.
+OP Stack native interop only, in four independent two-chain sets, each its own dependency set and bridge. The indexer reads `L2ToL2CrossDomainMessenger` messages between the two chains of a set, up to the `safe` block tag (fixed in code). Every RPC must return `blockTimestamp` on the logs of `eth_getLogs`: the indexer takes no log data from block headers, and a block whose logs lack it fails and stays unindexed until the RPC returns the field.
 
 - [Devnet set](#devnet-set): OP Labs `sepolia-devnet-4` (chain `420130019`) and `sepolia-devnet-5` (chain `420130020`), `bridge_id` `2004`. Lagoon is active; a test message was sent there, but it could not be executed on the destination. Superseded by the staging set: on 2026-12-01 neither RPC accepted connections.
 - [Demo set](#demo-set): OP Labs `interop-demo-0` (chain `420120232`) and `interop-demo-1` (chain `420120233`), `bridge_id` `2005`. Carries real traffic in both directions.
@@ -496,27 +496,34 @@ resets; nothing trickles through. Measured 2026-12-11 from one IP:
 
 The two endpoints do not share a budget. A caught-up chain at the default
 `PULL_INTERVAL_MS` `1000` makes, per minute, ~60 `eth_getBlockByNumber("safe")`,
-~60 overlay `eth_blockNumber`, ~60 pool health probes (`eth_blockNumber`,
-outside `max_rps`; see the gotcha "`max_rps` Does Not Cover The Pool's Health
-Probes"), one overlay `eth_getLogs` per new block (~30 on OP Sepolia, ~60 on
-Unichain Sepolia) and one realtime `eth_getLogs` per `safe` advance. The
+~60 overlay `eth_getBlockByNumber("latest")`, ~60 pool health probes
+(`eth_blockNumber`, outside `max_rps`; see the gotcha "`max_rps` Does Not Cover
+The Pool's Health Probes"), one overlay `eth_getLogs` per new block (~30 on OP
+Sepolia, ~60 on Unichain Sepolia), one more header when the head moved by two or
+more blocks since the last tick (about none on OP Sepolia, at most ~60 a minute
+on Unichain Sepolia) and one realtime `eth_getLogs` per `safe` advance. The
 finality reader adds ~5 `eth_getBlockByNumber("finalized")` a minute, and per advance of
 `finalized` one `eth_getLogs` and at most one header request (more while it
 catches up, and one request pair per block if it has to re-read a range by
-hash). That is
-~210 of OP Sepolia's 300 calls and ~60 of Unichain Sepolia's 100 `eth_getLogs`;
-a 12.75-hour stand run on these files drew no HTTP 429 on either chain. A
-catch-up adds up to 60 `eth_getLogs` a minute (one window per pull interval),
-so on Unichain Sepolia a catch-up longer than about 40 windows (~20000 blocks,
-~5.5 hours of chain) is expected to overrun the `eth_getLogs` quota; three
-429s in a row put the chain's only node into a 60 s cooldown, after which the
-window has reset. `max_rps` `5` is a per-second limiter and cannot express a
-per-minute or per-method quota: 5 a second is OP Sepolia's whole quota before
-the health probes. The quota is per egress IP, so two deployments that index
-these chains from one IP (for example this set and `config/full-testnet`)
-share it. OP Labs documents its public endpoints as rate limited and not meant
-for production: a production deployment should use a dedicated provider per
-chain, still one backend per chain.
+hash). Each overlay `eth_getLogs`, and each extra header of the overlay, is a
+JSON-RPC batch of two calls, and the endpoint is expected to count both.
+Measured on 2026-12-30 for 80 minutes, from a host 200 ms away: ~230 of OP
+Sepolia's 300 calls a minute, ~280 calls with ~55 of the 100 `eth_getLogs` on
+Unichain Sepolia, no HTTP 429. A catch-up adds up to 60 `eth_getLogs` a minute
+(one window per pull interval). On OP Sepolia that comes close to the quota: 276
+calls a minute were measured, and a nearer host makes more. On Unichain Sepolia a
+catch-up longer than about 40 windows (~20000 blocks, ~5.5 hours of chain) is
+expected to overrun the `eth_getLogs` quota. Three 429s in a row put the chain's
+only node into a 60 s cooldown, after which the window has reset. `max_rps` `5`
+is a per-second limiter and cannot express a per-minute or per-method quota: 5 a
+second is OP Sepolia's whole quota before the health probes. The quota is per
+egress IP, so two deployments that index these chains from one IP (for example
+this set and `config/full-testnet`) share it. OP Labs documents its public
+endpoints as rate limited and not meant for production: a production deployment
+should use a dedicated provider per chain, still one backend per chain. Behind a
+balancer some nodes are a block or two behind; the overlay refuses the answer of
+a node that does not have the newest block another node has just named, and the
+next tick asks again. On Unichain Sepolia that was 1 to 2 % of the reads.
 
 ### Config files
 
@@ -645,6 +652,7 @@ Applies to whichever set is loaded. The values are the defaults.
 ```bash
 INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__PULL_INTERVAL_MS=1000
 INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__BATCH_SIZE=500
+INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__DETECT_UNSAFE_REORGS=true
 INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__EXPIRY_WINDOW_SECS=604800
 INTERCHAIN_INDEXER__OP_INTEROP_INDEXER__EXPIRY_CHECK_INTERVAL_SECS=60
 ```
@@ -653,6 +661,14 @@ The optimistic overlay always runs: it also reads above `safe` and shows
 messages as provisional within seconds; it roughly doubles `eth_getLogs` per
 chain. On the Lagoon devnets, whose tags have stalled for days, every relayed
 message stays `pending_finality`.
+
+The overlay also reacts to a replaced unsafe block, usually within seconds: it
+reads the replaced heights again and corrects their messages. It takes longer when
+the chain falls below every block the overlay has seen, for example soon after a
+start: then the overlay waits until the chain has grown back, at most until `safe`
+passes the blocks. With `DETECT_UNSAFE_REORGS=false` the messages are corrected
+only when `safe` passes the blocks, minutes later. Remove this variable before a
+rollback to a release that does not have it: an unknown setting stops the start.
 
 The overlay also drives `expired`. At the head a message with no valid relay
 expires within seconds of its deadline (about one destination block plus two

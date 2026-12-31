@@ -102,6 +102,10 @@ message is counted only once both legs are final, and no cursor rewind,
 because the reader has its own cursor. A reorg below `finalized` stays outside
 the model.
 
+*Amended 2026-12-30:* above `safe` the overlay now reads replaced heights again,
+so "the overlay never re-reads a height it has passed" (amendment of
+2026-12-16) no longer holds there (ADR-026).
+
 ### 2. Fetch logs only
 
 No receipts and no block headers. Block hash and block timestamp come from the
@@ -114,6 +118,9 @@ data: the finality reader and late confirmed batches compare an `eth_getLogs`
 answer with the node's block hash, and the reader can read a range by
 `blockHash` (ADR-025). The overlay and the expiry job already read block times
 from headers (ADR-022, ADR-023, amendments 2026-12-14).
+
+*Amended 2026-12-30:* the overlay also fetches headers to compare block hashes
+(ADR-026).
 
 ### 3. Grammar pinned in code, versioned by `(address, block)`
 

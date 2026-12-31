@@ -357,8 +357,10 @@ docs still describe them.
     the current fold, not the rules that were in force at the time.
     *Update 2026-12-29:* the finality reader can also move a row
     `confirmed → retracted` and `retracted → confirmed` (ADR-025). Only the
-    last retraction time is kept, so such a timeline can no longer be rebuilt
+    first retraction time is kept, so such a timeline can no longer be rebuilt
     in full.
+    *Update 2026-12-30:* an overlay read can move `retracted → provisional`
+    (ADR-026).
   - `anvil_reorg` mines its replacement blocks with a single timestamp, so a
     stand built on it cannot show an `init_timestamp` change.
   - Supersim has no op-node, batcher, derivation or supernode: its `safe` is

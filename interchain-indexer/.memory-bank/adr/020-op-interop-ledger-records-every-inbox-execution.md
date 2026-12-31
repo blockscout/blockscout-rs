@@ -54,6 +54,9 @@
      (`provisional → confirmed | retracted`), and each move stamps its
      detection time once.
    - A revival or re-relay is a new row, because its block hash differs.
+   - *Amended 2026-12-30:* a `retracted` row of the same block can become
+     `provisional` or `confirmed` again. An upsert keeps only `confirmed`
+     against an incoming state (ADR-025, ADR-026).
    - `crosschain_messages.status` is a cache of a pure fold over a message's
      rows.
    - *Amended 2026-11-26 by ADR-022:* the confirmation sweep writes

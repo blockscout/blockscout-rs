@@ -21,13 +21,14 @@ use super::{
     version::OpInteropEvent,
 };
 
-/// At most this many rows per sweep; the rest waits for the next call. Bounds
-/// the time `alter_existing_durably` holds the maintenance lock.
+/// At most this many rows per sweep; the rest waits for the next call. Also the
+/// chunk of `retract`. Bounds the time `alter_existing_durably` holds the
+/// maintenance lock.
 pub(super) const SWEEP_BATCH: i64 = 1000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct SweepOutcome {
-    /// Selected provisional rows, every one `retracted` when the sweep returns
+    /// The given provisional rows, every one `retracted` when the call returns
     /// `Ok`: the in-sweep flush retracts the leg rows of the entries, the
     /// ledger step the rest. Equals what `legs_retracted_total` counts.
     pub(super) retracted: u64,
@@ -39,46 +40,56 @@ pub(super) struct SweepOutcome {
 /// that is outside every open failed range (ADR-022, ADR-005). `frontier` is
 /// the end of the last confirmed realtime range whose failures are recorded,
 /// never the RPC tag head.
+pub(super) async fn sweep(ctx: &RunContext, chain_id: i64, frontier: u64) -> Result<SweepOutcome> {
+    let rows = select(ctx, chain_id, frontier).await?;
+    retract(ctx, chain_id, &rows).await
+}
+
+/// Retracts the given provisional rows, in chunks of `SWEEP_BATCH`: the buffer
+/// entries, one flush, the ledger. Used by the sweep, and by the overlay for the
+/// rows of replaced blocks (ADR-026).
 ///
 /// Order is the durability rule: the buffer step persists the retracted entries,
 /// then one maintenance cycle flushes them (the canonical row and the entries'
 /// leg rows, in one transaction), and only then are the ledger rows marked
-/// `retracted`. Cold entries are restored only on demand and the sweep no longer
-/// selects a row once it is `retracted`, so without the flush a stop after the
-/// ledger step would leave the canonical row showing the retracted leg forever.
-/// A failure before the ledger step leaves the rows provisional and the next
-/// sweep repeats.
-pub(super) async fn sweep(ctx: &RunContext, chain_id: i64, frontier: u64) -> Result<SweepOutcome> {
-    let rows = select(ctx, chain_id, frontier).await?;
-    if rows.is_empty() {
-        return Ok(SweepOutcome::default());
-    }
-    let entries = retract_in_buffer(ctx, &rows).await?;
-    if entries > 0 {
-        ctx.buffer
-            .run()
-            .await
-            .context("failed to flush the retracted OP interop entries")?;
-    }
-    retract_in_ledger(ctx, chain_id, &rows).await?;
+/// `retracted`. Cold entries are restored only on demand and nothing selects a
+/// row once it is `retracted`, so without the flush a stop after the ledger step
+/// would leave the canonical row showing the retracted leg forever. A failure
+/// before the ledger step leaves the rows provisional and the caller's next run
+/// repeats.
+pub(super) async fn retract(
+    ctx: &RunContext,
+    chain_id: i64,
+    rows: &[LedgerEvent],
+) -> Result<SweepOutcome> {
+    let mut outcome = SweepOutcome::default();
+    for rows in rows.chunks(SWEEP_BATCH as usize) {
+        let entries = retract_in_buffer(ctx, rows).await?;
+        if entries > 0 {
+            ctx.buffer
+                .run()
+                .await
+                .context("failed to flush the retracted OP interop entries")?;
+        }
+        retract_in_ledger(ctx, chain_id, rows).await?;
 
-    let mut by_kind: HashMap<&str, u64> = HashMap::new();
-    for row in &rows {
-        *by_kind.entry(row.event_kind.as_str()).or_default() += 1;
+        let mut by_kind: HashMap<&str, u64> = HashMap::new();
+        for row in rows {
+            *by_kind.entry(row.event_kind.as_str()).or_default() += 1;
+        }
+        for (event_kind, count) in by_kind {
+            metrics::OP_INTEROP_LEGS_RETRACTED_TOTAL
+                .with_label_values(&[
+                    ctx.bridge_id.to_string().as_str(),
+                    chain_id.to_string().as_str(),
+                    event_kind,
+                ])
+                .inc_by(count);
+        }
+        outcome.retracted += rows.len() as u64;
+        outcome.entries += entries;
     }
-    for (event_kind, count) in by_kind {
-        metrics::OP_INTEROP_LEGS_RETRACTED_TOTAL
-            .with_label_values(&[
-                ctx.bridge_id.to_string().as_str(),
-                chain_id.to_string().as_str(),
-                event_kind,
-            ])
-            .inc_by(count);
-    }
-    Ok(SweepOutcome {
-        retracted: rows.len() as u64,
-        entries,
-    })
+    Ok(outcome)
 }
 
 /// Step 1: the provisional rows at or below `frontier`.

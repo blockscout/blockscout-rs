@@ -52,7 +52,7 @@ use crate::{
     log_stream::{
         HeadBlockTag, fetch_final_logs, final_block_hash, resolve_head_block, widened_width,
     },
-    message_buffer::{Key, LedgerEvent, confirmed_op_interop_events, retract_op_interop_events},
+    message_buffer::{Key, LedgerEvent, op_interop_events_in_range, retract_op_interop_events},
     protocol_metadata::OpInteropEventState,
     secret::sanitize_transport_error,
 };
@@ -430,9 +430,16 @@ async fn confirmed_rows(
 ) -> Result<Vec<LedgerEvent>> {
     let from = i64::try_from(read.from).context("block number does not fit i64")?;
     let to = i64::try_from(read.to).context("block number does not fit i64")?;
-    confirmed_op_interop_events(ctx.db.db.as_ref(), ctx.bridge_id, chain_id, from, to)
-        .await
-        .context("failed to select the confirmed OP interop rows")
+    op_interop_events_in_range(
+        ctx.db.db.as_ref(),
+        ctx.bridge_id,
+        chain_id,
+        OpInteropEventState::Confirmed,
+        from,
+        to,
+    )
+    .await
+    .context("failed to select the confirmed OP interop rows")
 }
 
 /// Compares the read with the confirmed rows of the range. A confirmed row
@@ -497,7 +504,7 @@ pub(super) async fn compare(
 }
 
 /// `(block_hash, log_index)` of a ledger row.
-fn ledger_key(row: &LedgerEvent) -> Result<(B256, u64)> {
+pub(super) fn ledger_key(row: &LedgerEvent) -> Result<(B256, u64)> {
     Ok((
         B256::try_from(row.block_hash.as_slice())
             .context("a ledger row holds a malformed block hash")?,
