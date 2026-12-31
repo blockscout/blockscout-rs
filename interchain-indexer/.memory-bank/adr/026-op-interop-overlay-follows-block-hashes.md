@@ -75,11 +75,13 @@ also happen without a lower head.
 
    A leg that is gone cannot come back this way: a retraction and a whole flush
    hold the same lock.
-6. **A found reorg cuts the coverage run** (ADR-023 decision 3). The
-   provisional `expired` pauses until the confirmed stream joins the new run.
-   The final frontier still expires messages. A failed settle step does not cut
-   the run, because the blocks it covers were applied. But the next tick reads
-   the range again, and a new run starts there, with the same pause.
+6. **A found reorg cuts the coverage run** (ADR-023 decision 3), and the next
+   read starts a new one. The provisional `expired` uses a run only when no block
+   lies between it and the confirmed stream. So after a reorg it usually pauses
+   until the confirmed stream has come that far. The final frontier still expires
+   messages. A failed settle step does not cut the run, because the blocks it
+   covers were applied. But the next tick reads the range again and starts a new
+   run there, under the same rule.
 7. **A read that fails halves the window**, for example because of too many
    results. A good one doubles it, up to `batch_size`.
 8. **The setting `detect_unsafe_reorgs`** is on by default. When it is off,
